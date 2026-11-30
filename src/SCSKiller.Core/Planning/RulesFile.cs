@@ -32,8 +32,8 @@ public sealed class RulesFile
     /// <summary>ff7: <see cref="RootSig.BuildUe"/>; bindless / spaceBindless: the UE 4 forks' bindless tables; avalancheSrvs:
     /// SRV tables of 128 when a shader carries Avalanche's bindless marker (<see cref="RootSig.MaxSrvsFor"/>); dagor /
     /// dagorCbvRanges: built from each shader's header (<see cref="Dagor.DagorRootSig"/>), constant buffers as root CBVs or in
-    /// tables.</summary>
-    public static readonly IReadOnlySet<string> RsShapes = new HashSet<string> { "ff7", "bindless", "spaceBindless", "avalancheSrvs", "dagor", "dagorCbvRanges", "snowdrop" };
+    /// tables; unity: built from the shaders' own resource counts (<see cref="Unity.UnityRootSig"/>).</summary>
+    public static readonly IReadOnlySet<string> RsShapes = new HashSet<string> { "ff7", "bindless", "spaceBindless", "avalancheSrvs", "dagor", "dagorCbvRanges", "snowdrop", "unity" };
 
     /// <summary>avalancheGlobal: Avalanche's fork's global root signature when the libraries carry its marker
     /// (<see cref="RtCollections.GlobalFor"/>); ue5Shape: only for libraries of 5.1's binding shape
@@ -159,7 +159,7 @@ public sealed class RulesFile
                 return "bad samplers";
             var samplers = RootSig.StaticSamplers(r);
             if (rs.Select != null && (!Needs("rs.select.v1") || !rs.Select.All(s => s != null && RsShapes.Contains(s)))) return "bad select";
-            var shapes = rs.Select?.Count(s => s is "ff7" or "dagor" or "dagorCbvRanges" or "snowdrop") ?? 0;
+            var shapes = rs.Select?.Count(s => s is "ff7" or "dagor" or "dagorCbvRanges" or "snowdrop" or "unity") ?? 0;
             if (rs.ByStages != null)
             {
                 if (!Needs("rs.desc.v1") || rs.Stock != null || rs.Select != null || rs.Re != null || rs.ByStages.Length == 0) return "bad byStages";

@@ -47,7 +47,7 @@ public static unsafe partial class RootSig
     internal const uint Unbounded = uint.MaxValue;
     const uint Append = uint.MaxValue;
     static readonly Stage[] Order = [Stage.Pixel, Stage.Vertex, Stage.Mesh, Stage.Amplification, Stage.Geometry, Stage.Hull, Stage.Domain]; // compute is alone
-    static uint Vis(Stage s) => s switch { Stage.Vertex => 1, Stage.Hull => 2, Stage.Domain => 3, Stage.Geometry => 4, Stage.Pixel => 5, Stage.Amplification => 6, Stage.Mesh => 7, _ => 0 };
+    internal static uint Vis(Stage s) => s switch { Stage.Vertex => 1, Stage.Hull => 2, Stage.Domain => 3, Stage.Geometry => 4, Stage.Pixel => 5, Stage.Amplification => 6, Stage.Mesh => 7, _ => 0 };
     static readonly (Stage, uint)[] Deny = [(Stage.Vertex, 0x2), (Stage.Geometry, 0x10), (Stage.Pixel, 0x20), (Stage.Amplification, 0x100), (Stage.Mesh, 0x200)]; // hull/domain never denied
     static uint DenyBit(Stage s) => s switch { Stage.Vertex => 0x2, Stage.Hull => 0x4, Stage.Domain => 0x8, Stage.Geometry => 0x10, Stage.Pixel => 0x20, Stage.Amplification => 0x100, _ => 0x200 };
 
@@ -76,6 +76,7 @@ public static unsafe partial class RootSig
         if (Selects(r, "dagor")) return Dagor.DagorRootSig.Build(stages);
         if (Selects(r, "dagorCbvRanges")) return Dagor.DagorRootSig.Build(stages, cbvRanges: true);
         if (Selects(r, "snowdrop")) return Snowdrop.SnowdropRootSig.Build(stages);
+        if (Selects(r, "unity")) return Unity.UnityRootSig.Build(stages);
         return Selects(r, "ff7") ? BuildUe(stages) : BuildStock(r, rs.Stock!, stages, meshTier, maxSrvs, nvExtension);
     }
 
