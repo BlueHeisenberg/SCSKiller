@@ -4,6 +4,13 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**New on Windows**
+
+- Unity games: their root signatures are now rebuilt from their shaders' own resource counts, so the app
+  compiles their shaders from the game files instead of only the ones a recording showed. Measured on Dofus 3
+  (Unity 6000.3.16f1, D3D12): the rule reproduces all 1,095 of the recording's root signatures byte for byte,
+  and the plan covers 1,565 pipelines where it covered 411.
+
 ## [1.4.9] - 2026-11-21
 
 **Fixed**

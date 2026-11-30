@@ -422,6 +422,14 @@
       "stageSets": [["VS"], ["VS", "PS"], ["CS"]]
     },
     {
+      "id": "unity-d3d12",
+      "requires": ["rs.select.v1", "stagesets.v1"],
+      "match": {"family": "Unity"},
+      "rootSignature": {"select": ["unity"]},
+      "stageSets": [["VS"], ["VS", "PS"]],
+      "verified": true
+    },
+    {
       "id": "re-pragmata",
       "requires": ["rs.re.v1", "rs.samplers.v1"],
       "match": {"family": "RE Engine", "fork": "PRAGMATA"},
