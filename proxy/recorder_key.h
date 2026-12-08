@@ -6,6 +6,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "sha1.h"
 
 // A folder on a local volume. Wine's GetVolumePathNameW fails on a \\?\unix\ path (ERROR_INVALID_NAME): under Wine that
 // is the Linux app's own folder, taken as local.
@@ -79,9 +80,13 @@ inline std::wstring recorder_dir(const std::wstring& dir) {
     return installed + L"\\SCSKiller";
 }
 
+// Not bcrypt's SHA-1: its first use in a process waits for the loader with bcrypt's lock held, and a dll that uses bcrypt in
+// its DllMain (steamclient64.dll) waits for that lock with the loader's. The proxy's thread at attach (nd_find) makes a key
+// while the game starts Steam.
 inline std::wstring key_hex(const void* p, size_t n) {
     UCHAR h[20];
-    if (BCryptHash(BCRYPT_SHA1_ALG_HANDLE, nullptr, 0, (PUCHAR)p, (ULONG)n, h, 20)) return L"";
+    Sha1 s;
+    s.add(p, n), s.done(h);
     wchar_t hex[41] = {};
     for (int i = 0; i < 20; ++i) swprintf(hex + 2 * i, 3, L"%02x", h[i]);
     return hex;

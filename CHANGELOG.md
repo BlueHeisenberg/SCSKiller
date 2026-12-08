@@ -4,6 +4,11 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Windows: With the recorder in its folder, a game no longer hangs at start now and then, with no window and no message.
+- Windows: Assassin's Creed Black Flag Resynced can be recorded again.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**

@@ -7762,12 +7762,43 @@ static int recycle11_rows(const std::wstring& d) {
     return 0;
 }
 
+// `selftest attachlock` (no GPU): the thread the proxy starts at its attach, beside a dll whose attach uses bcrypt: a game
+// starts Steam right after its static imports. A thread that waits for the loader while it holds bcrypt's lock hangs both.
+// Each child loads the proxy, then fakenext.dll a little later than the child before.
+static int attach_lock(const std::wstring& exe, const std::wstring& dir, const wchar_t* child) {
+    if (child) {
+        if (!LoadLibraryW((dir + L"d3d12.dll").c_str())) return 1;
+        LARGE_INTEGER f, t0, t;
+        QueryPerformanceFrequency(&f), QueryPerformanceCounter(&t0);
+        do QueryPerformanceCounter(&t);
+        while ((t.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart < _wtoi(child));
+        return LoadLibraryW((dir + L"fakenext.dll").c_str()) ? 0 : 1;
+    }
+    SetEnvironmentVariableW(L"SCSKILLER_SELFTEST_ATTACHLOCK", L"1");
+    int hung = 0;
+    for (int us = 0; us < 2000; us += 50) {
+        std::wstring cmd = L"\"" + exe + L"\" attachlock " + std::to_wstring(us);
+        STARTUPINFOW si{sizeof si};
+        PROCESS_INFORMATION pi{};
+        CHECK(CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
+        DWORD rc = 1;
+        if (WaitForSingleObject(pi.hProcess, 5000) == WAIT_TIMEOUT) ++hung, TerminateProcess(pi.hProcess, 1), rc = 0;
+        else GetExitCodeProcess(pi.hProcess, &rc);
+        CloseHandle(pi.hThread), CloseHandle(pi.hProcess);
+        CHECK(!rc);
+    }
+    if (hung) return printf("FAIL: attachlock: %d of 40 starts hung\n", hung), 1;
+    printf("attachlock OK\n");
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
     std::wstring a(32768, L'\0');  // a run from a path past MAX_PATH (\\?\) loads the proxy beside it
     a.resize(GetModuleFileNameW(nullptr, a.data(), (DWORD)a.size()));
     std::wstring dir = a.substr(0, a.find_last_of(L'\\') + 1);
     if (argc > 1 && !wcscmp(argv[1], L"sysdxgi")) return sys_dxgi_rows();  // no proxy: never stamped
     if (argc > 1 && !wcscmp(argv[1], L"load")) return LoadLibraryW((dir + L"d3d12.dll").c_str()) ? 0 : 1;  // the proxy beside it, no device: never stamped
+    if (argc > 1 && !wcscmp(argv[1], L"attachlock")) return attach_lock(a, dir, argc > 2 ? argv[2] : nullptr);  // the same
     if (argc > 1 && !wcscmp(argv[1], L"admission")) return admission_rules();  // no proxy: values only
     if (argc > 1 && !wcscmp(argv[1], L"warmmemory")) return warm_memory_rules();  // no proxy: values only
     // The proxy records only for the exe the app checked (its stamp in scskiller.cfg); here the selftest is the app. None
