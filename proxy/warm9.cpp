@@ -4,7 +4,8 @@
 // game's exe name beside the same d3d9.dll, creates each of the game's shaders through it (scskiller_gen.db: 'B' blobs, then
 // '7' items, u32 stage (1 VS, 2 PS) + sha1[20], Dx9/Dx9Plan.cs) and draws once with each, so DXVK builds its Vulkan pipeline
 // libraries (DXVK 3.2.1: a shader's library is queued to its workers when it is created, and a draw that uses it before they
-// got to it builds it at once) and the driver caches them under the game's name, as it does DXVK's own cache files.
+// got to it builds it at once) and the driver caches them under the game's name, as it does DXVK's own cache files. A batch
+// is created whole before its draws, so the workers build it in parallel.
 // The draw is a degenerate triangle on a 64x64 target: no pixel is shaded, and a D3D9 program has no unbounded loop (loop
 // and rep counts are integer constants, at most 255), so nothing of the game's code runs for long.
 //
@@ -279,12 +280,17 @@ int child(DWORD parent, const Opts& o) {
         for (ULONGLONG t = GetTickCount64(); q->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE;)
             if (GetTickCount64() - t > 1) Sleep(1);
     };
-    const long long batch_size = 64;
+    // The whole batch is created first: DXVK queues each shader's library to its compiler threads as it is made, so they
+    // build the batch side by side on the CPU's cores. Each draw then finds its library built, or waits for it (or builds it,
+    // when no worker got to it yet). A draw straight after each create had DXVK's submission thread build them one by one.
+    const long long batch_size = 256;
+    struct Draw { IDirect3DVertexShader9* vs; IDirect3DPixelShader9* ps; };
     while (i < total) {
         if (stop && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) { stopped = true; break; }
         const long long end = std::min(total, i < o.careful_to ? i + 1 : i + batch_size);
         sh->batch = i;
         std::vector<IUnknown*> made;
+        std::vector<Draw> draws;
         for (long long k = i; k < end; ++k) {
             sh->at = k;
             if (o.skip.count(k)) { ++skipped; continue; }
@@ -295,15 +301,19 @@ int child(DWORD parent, const Opts& o) {
                 IDirect3DVertexShader9* s = nullptr;
                 if (FAILED(dev->CreateVertexShader(code, &s)) || !s) { ++failed; continue; }
                 made.push_back(s);
-                dev->SetVertexShader(s);
-                dev->SetPixelShader(sm3(b->second) ? ps30 : ps20);
+                draws.push_back({s, sm3(b->second) ? ps30 : ps20});
             } else {
                 IDirect3DPixelShader9* s = nullptr;
                 if (FAILED(dev->CreatePixelShader(code, &s)) || !s) { ++failed; continue; }
                 made.push_back(s);
-                dev->SetPixelShader(s);
-                dev->SetVertexShader(sm3(b->second) ? vs30 : vs11);
+                draws.push_back({sm3(b->second) ? vs30 : vs11, s});
             }
+        }
+        // sh->at stays on the batch's last item: a crash or hang from here on may be any of its shaders' (a worker's build or
+        // the submission thread's), so the parent retries the whole batch one at a time
+        for (const Draw& d : draws) {
+            dev->SetVertexShader(d.vs);
+            dev->SetPixelShader(d.ps);
             dev->BeginScene();
             dev->DrawPrimitiveUP(D3DPT_TRIANGLELIST, 1, tri, 4 * sizeof(float));
             dev->EndScene();

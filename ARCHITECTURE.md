@@ -56,8 +56,9 @@ relays progress and handles pause, stop and the heartbeat.
 
 **scskiller_warm9.exe** (`proxy/warm9.cpp`, x86 and x64). A DirectX 9 plan's warm. It stages a copy of itself named like the
 game's exe beside DXVK's `d3d9.dll` and the game's `dxvk.conf`, and that copy creates every planned shader on a hidden
-D3D9 device and draws it once, so DXVK compiles its pipeline into the driver's Vulkan cache. The parent restarts a
-child that crashed or hung, from that batch one item at a time, and skips the item that crashes alone. See
+D3D9 device and draws it once, so DXVK compiles its pipeline into the driver's Vulkan cache. It creates a batch of 256
+whole before drawing it, so DXVK's compiler threads build the batch in parallel. The parent restarts a child that
+crashed or hung, from that batch one item at a time, and skips the item that crashes alone. See
 [DirectX 9](#directx-9-nvidia-through-dxvk).
 
 **Selftest** (`proxy/selftest.cpp`, `probe11.cpp`, `layout11.cpp`). Checks the recorder end to end on the real GPU and
@@ -543,8 +544,9 @@ keyed on the exe's file name, so the game is moved onto DXVK and the warm fills 
   bytes, when the setting "Compile DirectX 9 games through DXVK" goes off, when anti-cheat or VAC shows up, or on
   uninstall.
 - **Warm**. `scskiller_warm9.exe` of the game's bitness runs on that same DLL and the game's `dxvk.conf`, under the
-  game's exe name. DXVK compiles a shader's pipeline at its first draw, so each shader is drawn once with a fixed
-  partner, as degenerate triangles behind an event query. A Steam game's DXVK reads Steam's cache folder, so its warm runs
+  game's exe name. DXVK queues a shader's pipeline library to its compiler threads when the shader is made and builds it
+  at its first draw at the latest, so each batch of 256 is made first, then each shader drawn once with a fixed partner,
+  as degenerate triangles behind an event query. A Steam game's DXVK reads Steam's cache folder, so its warm runs
   under the same variables (`DxvkSteamDir`), as for DirectX 11.
 - **Not measured yet** on an NVIDIA GPU: how many of the game's own pipelines the warm hits. DXVK's pipeline key also
   holds state the warm can't know (vertex layout, render target formats, blend). What the warm brings is the shaders'
