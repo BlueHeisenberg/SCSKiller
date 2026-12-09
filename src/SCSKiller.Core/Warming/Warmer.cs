@@ -529,8 +529,9 @@ sealed class WarmRun : IWarmRun
     {
         _host = host;
         _stuckAfter = stuckAfter;
-        // a Vulkan warm writes the driver's Vulkan cache: under a redirect (Steam's shader pre-caching) there, else in the vendor's own folder
-        var redirect = OperatingSystem.IsWindows() && o.Vulkan && (Vulkan.VulkanPlan.CachePath(env, vendor.Vendor) ?? Vulkan.VulkanPlan.DefaultCache(vendor.Vendor)) is { } path
+        // a Vulkan warm writes the driver's Vulkan cache: under a redirect (Steam's shader pre-caching) there, else in the vendor's own
+        // folder. So does a DirectX 9 warm, through DXVK
+        var redirect = OperatingSystem.IsWindows() && (o.Vulkan || Dx9.Dx9Plan.IsWork(workDir)) && (Vulkan.VulkanPlan.CachePath(env, vendor.Vendor) ?? Vulkan.VulkanPlan.DefaultCache(vendor.Vendor)) is { } path
             && Directory.Exists(path) ? path : null;
         long Usage()
         {

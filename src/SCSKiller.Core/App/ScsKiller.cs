@@ -4556,8 +4556,9 @@ public sealed partial class ScsKiller : IScsKiller
         var keys = OwnKeys(g, rec);
         if (AppCache is IntelAppCache) keys.RemoveWhere(k => IntelAppCache.Key(k) == null);   // another vendor's, learned before a GPU switch: no Intel key yet
         var exe = Path.GetFileName(g.ExePath);
-        // a Vulkan game's cache is its Vulkan keys' files, or under Steam's redirect Steam's folder (SteamGlFiles)
-        if (Games.FirstOrDefault(s => s.Game.Id == g.Id)?.Engine is { } e && VulkanPlan.IsVulkan(e))
+        // a Vulkan game's cache is its Vulkan keys' files, or under Steam's redirect Steam's folder (SteamGlFiles); a DirectX 9
+        // game's DXVK writes the same
+        if (Games.FirstOrDefault(s => s.Game.Id == g.Id)?.Engine is { } e && (VulkanPlan.IsVulkan(e) || Dx9Vulkan(e)))
             return (keys, AppCache == null || keys.Any(AppCacheFiles.IsVulkanKey) || SteamGlFiles(g, e).Count > 0 ? null
                 : FindsDriverCache);
         if (AppCache is NvidiaAppCache nv && NvidiaNameKeys().Where(x => x.Sole && x.Game.Id == g.Id).Select(x => x.Key).ToList() is { Count: > 0 } sole)

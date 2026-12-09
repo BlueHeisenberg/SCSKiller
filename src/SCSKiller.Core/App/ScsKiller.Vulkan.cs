@@ -770,12 +770,16 @@ public sealed partial class ScsKiller
         return r.CacheKeys.RemoveWhere(k => old.Contains(k) && !present.Contains(k)) > 0;
     }
 
+    /// <summary>A DirectX 9 game on Windows: its DXVK (<see cref="Dx9.DxvkD3D9"/>) writes NVIDIA's Vulkan cache, in Steam's
+    /// folder of its app under Steam's redirect (<see cref="DxvkSteamDir"/>). Also once its DXVK is out: the files stay the game's.</summary>
+    static bool Dx9Vulkan(EngineInfo? engine) => OperatingSystem.IsWindows() && Dx9.Dx9Reader.Is(engine);
+
     /// <summary>A Vulkan game's files in Steam's cache folder of its app for this vendor (<see cref="SteamGlCache"/>), where Steam's
     /// pre-caching points the driver: what the game and the warm write (<see cref="SteamGlAppName"/>, also AMD's file name) and
     /// Steam's download and merge. Nothing else of Steam's folder, and none through a link.</summary>
     List<FileInfo> SteamGlFiles(Game g, EngineInfo? engine)
     {
-        if (!VulkanRoute(g, engine) || SteamGlCache(g) is not { } dir || GameFiles.FinalPath(dir) is not { } final
+        if (!VulkanRoute(g, engine) && !Dx9Vulkan(engine) || SteamGlCache(g) is not { } dir || GameFiles.FinalPath(dir) is not { } final
             || !SamePath(final, dir)) return [];
         try
         {
