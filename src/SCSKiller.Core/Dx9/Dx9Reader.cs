@@ -44,7 +44,10 @@ public sealed class Dx9Reader : IEngineReader
     {
         if (!Directory.Exists(game.InstallDir) || ApiOf(game) is not { } api) return null;
         var found = 0;
-        Walk(game, detect: true, (_, _, _, _, _) => found++, () => found >= DetectEnough, default);
+        var read = Walk(game, detect: true, (_, _, _, _, _) => found++, () => found >= DetectEnough, default);
+        // the quick look stopped at its budget: the rest may hold them all, in a pack bigger than the files read first (The
+        // Darkness II's are past 512 MB of smaller files). Read once per build: Detect's result is kept until the install changes
+        if (found == 0 && read >= DetectBudget) Walk(game, detect: false, (_, _, _, _, _) => found++, () => found > 0, default);
         // run by a DXVK and nothing to compile from its files: the Vulkan recording route (the carver's answer) is the game's
         if (found == 0 && api == ApiDxvk) return null;
         return new EngineInfo(Family, Dx9Engines.Name(game), null, api, false, found == 0 ? NoShaders : null);

@@ -53,6 +53,7 @@ public static class Dx9Engines
         if (Has("*.gro")) return "Serious Engine";
         if (Has("all_*.bundle")) return "Diesel";
         if (Has("*.rpack")) return "Chrome Engine";
+        if (AnyDir(root, "Cache.Windows") && Any(Path.Combine(root, "Cache.Windows"), "*.toc", Top)) return "Evolution Engine";   // Digital Extremes: The Darkness II
         if (Beside("acsetup.cfg") || Has("*.ags")) return "Adventure Game Studio";
         if (Beside("mmfs2.dll")) return "Clickteam Fusion";
         if (AnyDir(root, "Adobe AIR") || Has("*.swf") && AnyDir(root, "META-INF")) return "Adobe AIR";

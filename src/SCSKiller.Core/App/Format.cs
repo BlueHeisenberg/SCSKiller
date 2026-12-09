@@ -100,9 +100,11 @@ public static class Format
         : $"1% low {e.Low1PctFps:0} fps" + (unsplit || e.D3D11 ? "" : " · " + (e.Stutters == 0 ? "no stutters" : $"{e.Stutters:N0} stutter{(e.Stutters == 1 ? "" : "s")}"));
 
     /// <summary>"Carved DXBC", "Unity 2022.3.10"; just the family (or <paramref name="family"/>) when the reader found no
-    /// version: Carved and FromSoft say "-", Unity "?".</summary>
+    /// version: Carved and FromSoft say "-", Unity "?". A DirectX 9 game's is its engine's name alone (the API shows
+    /// apart), "Unknown engine" when no file named it.</summary>
     public static string Engine(EngineInfo e, string? family = null) =>
-        e.Version is "" or "-" or "?" ? family ?? e.Family : $"{family ?? e.Family} {e.Version}";
+        e.Family == Dx9.Dx9Reader.Family ? e.Version is "" or "-" or "?" or Dx9.Dx9Engines.Generic ? "Unknown engine" : e.Version
+        : e.Version is "" or "-" or "?" ? family ?? e.Family : $"{family ?? e.Family} {e.Version}";
 
     public const string MergingStage = "Handing the compile to the game's cache";
     public const string WritingStage = "Finishing: writing into the game's cache";
