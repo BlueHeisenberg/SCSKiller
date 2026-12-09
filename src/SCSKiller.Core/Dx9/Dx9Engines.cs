@@ -34,6 +34,8 @@ public static class Dx9Engines
         bool Beside(string pattern) => Any(exeDir, pattern, Top);
         if (Unity.UnityReader.Find(game) != null || AnyDir(exeDir, "*_Data") && Beside("*.exe") && Any(exeDir, "mainData")) return "Unity";
         if (Has("*.upk") || Has("*ShaderCache*.upk") || Has("*.xxx") && AnyDir(root, "CookedPC*")) return "Unreal Engine 3";
+        // Irrational's Vengeance (BioShock, BioShock 2): baked packages under ContentBaked\pc
+        if (AnyDir(root, "ContentBaked") && (Has("*.blk") || Has("*.bsm"))) return "Unreal Engine 2.5";
         if (Has("*.ukx") || Has("*.utx") && Has("*.u")) return "Unreal Engine 2";
         if (Has("*_dir.vpk") || Has("*.vcs") || Has("shaderapidx9.dll")) return "Source";
         if (Has("*.sdp") || Has("shaderpackage*")) return "Gamebryo";

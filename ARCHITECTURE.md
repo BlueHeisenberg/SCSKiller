@@ -522,8 +522,8 @@ NVIDIA's DirectX 9 driver keeps no shader cache on disk, so nothing can be compi
 keyed on the exe's file name, so the game is moved onto DXVK and the warm fills that cache.
 
 - **Reading** (`Dx9/`). `Dx9Reader` takes a game whose exe imports `d3d9.dll` (`CarvedReader.Api`) or a Unity game on
-  D3D9, ahead of `Carved/`, and a 32-bit game whose exe imports both `d3d9.dll` and `d3d11.dll` (`AlsoD3D11`: Batman:
-  Arkham City), as DirectX 11's compile takes no 32-bit game; its page says to play it with DirectX 11 off. `Dx9Carver` finds Direct3D 9 programs (vs/ps 1.1 to 3.0) stored raw in any file: compiled
+  D3D9, ahead of `Carved/`, and a 32-bit game whose exe and own DLLs import `d3d9.dll` and `d3d11.dll`, `d3d10.dll` or `d3d10_1.dll` (`AlsoNewer`:
+  Batman: Arkham City, BioShock), as the later API's compile takes no 32-bit game; its page says to play it with that API off. `Dx9Carver` finds Direct3D 9 programs (vs/ps 1.1 to 3.0) stored raw in any file: compiled
   effects, Source's `.vcs`, Gamebryo's `.sdp`, XNA's `.xnb`, packs and the exe itself. `Dx9Bytecode` checks each token
   stream whole, so random data and other binaries give none (0 in 4.7 GB measured). `Dx9Unpack` opens the compressed
   containers by their own headers: zlib streams, zip entries, Unreal Engine 3 packages (zlib or LZO blocks, `Lzo1x`)
