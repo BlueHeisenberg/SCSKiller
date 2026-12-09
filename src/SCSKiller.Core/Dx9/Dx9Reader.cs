@@ -10,7 +10,8 @@ namespace SCSKiller.Core.Dx9;
 
 /// <summary>DirectX 9 games, whatever their engine (<see cref="Dx9Engines"/> names it for the label): every Direct3D 9
 /// program (<see cref="Dx9Bytecode"/>) stored in the install, raw (<see cref="Dx9Carver"/>) or inside a compressed
-/// container (<see cref="Dx9Unpack"/>), and a Unity build's d3d9 shader segments (<see cref="UnityReader.D3D9Segments"/>).
+/// container (<see cref="Dx9Unpack"/>) or an Evolution Engine pack (<see cref="EvolutionCache"/>), and a Unity build's d3d9
+/// shader segments (<see cref="UnityReader.D3D9Segments"/>).
 /// The exe and the game's own DLLs are read too: DirectX 9 games often link fxc's headers.
 /// A DirectX 9 game compiles on NVIDIA through DXVK (<see cref="DxvkD3D9"/>), whose Vulkan pipeline libraries the driver
 /// caches by exe name: NVIDIA's own DirectX 9 driver keeps no shader cache (measured, Planner.Dx9AmdReason).
@@ -135,7 +136,7 @@ public sealed class Dx9Reader : IEngineReader
                 else
                 {
                     using var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                    bytes = Dx9Unpack.Decode(h, container);
+                    bytes = EvolutionCache.ParseId(container) is { } entry ? EvolutionCache.Read(h, entry) : Dx9Unpack.Decode(h, container);
                 }
                 if (bytes == null) continue;
                 foreach (var (sha, at) in group)
@@ -204,6 +205,7 @@ public sealed class Dx9Reader : IEngineReader
     {
         using var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var length = RandomAccess.GetLength(h);
+        if (EvolutionCache.TocOf(path) is { } toc) return ScanEvolution(path, h, length, toc, hit, budget, ct);
         var state = new Dx9Unpack.FileState(DecodeBudget);
         long read = 0, rawEnd = 0;
         for (long start = 0; start < length && read < budget;)
@@ -224,6 +226,33 @@ public sealed class Dx9Reader : IEngineReader
                 (id, bytes) => Dx9Carver.Carve(bytes, (o, p) => hit(path, id, o, bytes.AsSpan(o, p.Length), p)), ct);
             if (start + n >= length) break;
             start += n - Dx9Bytecode.MaxBytes;
+        }
+        return read;
+    }
+
+    /// <summary>An Evolution Engine pack, entry by entry through its table of contents: a raw entry's programs at their offset
+    /// in the pack, a compressed one's in its decoded bytes (<see cref="EvolutionCache.Id"/>). Media entries, by name, and the
+    /// texture packs aren't read (The Darkness II's hold no program: 2.6 GB); returns the bytes read.</summary>
+    static long ScanEvolution(string path, Microsoft.Win32.SafeHandles.SafeFileHandle h, long length, string toc, Hit hit, long budget, CancellationToken ct)
+    {
+        if (Path.GetFileNameWithoutExtension(path).Contains("Texture", StringComparison.OrdinalIgnoreCase)) return 0;
+        long read = 0, decoded = 0;
+        foreach (var e in EvolutionCache.Entries(toc, length))
+        {
+            if (read >= budget || decoded >= DecodeBudget) break;
+            ct.ThrowIfCancellationRequested();
+            if (Dx9Unpack.Media.Contains(Path.GetExtension(e.Name)) || NotShaders.Contains(Path.GetExtension(e.Name))) continue;
+            var bytes = EvolutionCache.Read(h, e);
+            read += e.Stored;
+            if (bytes == null) continue;
+            if (e.Raw)
+            {
+                Dx9Carver.Carve(bytes, (o, p) => hit(path, null, e.Offset + o, bytes.AsSpan(o, p.Length), p));
+                continue;
+            }
+            decoded += bytes.Length;
+            var id = EvolutionCache.Id(e);
+            Dx9Carver.Carve(bytes, (o, p) => hit(path, id, o, bytes.AsSpan(o, p.Length), p));
         }
         return read;
     }

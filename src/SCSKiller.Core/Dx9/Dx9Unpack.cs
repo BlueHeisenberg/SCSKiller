@@ -31,7 +31,7 @@ public static class Dx9Unpack
         id.IndexOf('@') is var at and > 0 && long.TryParse(id.AsSpan(at + 1), out var off) ? (id[..at], off) : null;
 
     /// <summary>Entries of an archive that never hold shaders, by extension: their bytes aren't decoded.</summary>
-    static readonly HashSet<string> Media = new(StringComparer.OrdinalIgnoreCase)
+    internal static readonly HashSet<string> Media = new(StringComparer.OrdinalIgnoreCase)
     {
         ".dds", ".tga", ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".psd", ".ktx", ".wav", ".ogg", ".mp3", ".wma", ".xma",
         ".bik", ".bk2", ".avi", ".wmv", ".mp4", ".ttf", ".otf", ".fsb", ".bnk", ".wem", ".xwb", ".xsb", ".flac", ".txt", ".lua", ".xml",

@@ -525,9 +525,12 @@ keyed on the exe's file name, so the game is moved onto DXVK and the warm fills 
   effects, Source's `.vcs`, Gamebryo's `.sdp`, XNA's `.xnb`, packs and the exe itself. `Dx9Bytecode` checks each token
   stream whole, so random data and other binaries give none (0 in 4.7 GB measured). `Dx9Unpack` opens the compressed
   containers by their own headers: zlib streams, zip entries, Unreal Engine 3 packages (zlib or LZO blocks, `Lzo1x`)
-  and LZMA (Source). Unity's DirectX 9 subprograms come from the Unity reader (`UnityReader.D3D9Segment`). `Dx9Engines`
-  names the engine for the label only: every engine is read the same way. A game with no program in its files builds
-  them at run time and stays unsupported.
+  and LZMA (Source). `EvolutionCache` reads Digital Extremes' Evolution Engine packs (The Darkness II) through the
+  `.toc` beside each `.cache`: 96-byte entries, compressed ones in blocks of LZF (4-byte big-endian sizes) or Oodle
+  (not decoded, left zero), as LotusLib reads them. Unity's DirectX 9 subprograms come from the Unity reader
+  (`UnityReader.D3D9Segment`). `Dx9Engines` names the engine for the label only: every engine is read the same way.
+  When the first 512 MB read hold no program the whole install is read. A game with no program in its files builds them
+  at run time and stays unsupported.
 - **Plan** (`Dx9Plan`, platform `D3D9 (DXVK)`). Every vertex and pixel shader once, as `'7'` items (stage and SHA-1),
   in `scskiller_gen.db` after their `'B'` blobs, and `scskiller_d3d9.txt` marks the work folder for `Warmer.StartDx9`.
   It runs on Windows, on NVIDIA only (AMD's DirectX 9 cache wants the game's own draws, `Planner.Dx9AmdReason`).
