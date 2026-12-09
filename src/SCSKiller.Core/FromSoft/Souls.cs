@@ -125,7 +125,7 @@ public static class Souls
             case "ZSTD":
                 return Compression.Decompress(data.ToArray(), size, CompressionMethod.Zstd);
             default:
-                throw new NotSupportedException($"DCX codec {codec}");
+                throw new NotSupportedException(codec == "EDGE" ? "DCX codec EDGE" : "unknown DCX codec");
         }
     }
 

@@ -409,7 +409,16 @@ public sealed partial class ScsKiller : IScsKiller
     /// background runs regardless.</summary>
     public bool Background { get; set; }
     public int? ThreadsOverride { get; set; }
-    public IProgress<string>? Log { get; set { field = value; Download.Log = value; } }
+    public IProgress<string>? Log
+    {
+        get;
+        set
+        {
+            field = value;
+            Download.Log = value;
+            if ((_reader as UnrealReader ?? (_reader as EngineReaders)?.Get<UnrealReader>()) is { } unreal) unreal.Log = value;
+        }
+    }
     /// <summary>After a scan, queue a "when idle" plan rebuild (no warm) for each warmed game whose plan an older planner
     /// built, or with other rules than the game gets now (<see cref="Planner.Version"/>, <see cref="RulesFile.Hash"/>): it
     /// tells whether the new plan compiles anything the warm didn't. The app sets it; the CLI doesn't (its queue waits for
@@ -2583,7 +2592,7 @@ public sealed partial class ScsKiller : IScsKiller
     public static double? Coverage(PlanStats? p) => p is { StageSets: > 0 } ? (double)(p.StageSets - p.LeftOut) / p.StageSets : null;
 
     /// <summary><see cref="Coverage"/> as a whole percent a player reads: floored, and never 100 while anything is left out.</summary>
-    public static int? CoveragePercent(PlanStats? p) => Coverage(p) is { } c ? Math.Min((int)Math.Floor(c * 100), p!.LeftOut > 0 ? 99 : 100) : null;
+    public static int? CoveragePercent(PlanStats? p) => Coverage(p) is { } c ? Math.Min((int)Math.Floor(c * 100), p!.LeftOut > 0 || p.UnreadLibraries > 0 ? 99 : 100) : null;
 
     /// <summary>The game page's coverage ring, one measure in every state: <see cref="Coverage"/> (1 when the stage sets
     /// aren't counted) times the plan's items the last warm left in the cache (less the ones the driver refused, that crash it
@@ -2597,7 +2606,7 @@ public sealed partial class ScsKiller : IScsKiller
         n -= s.LastWarmUnsupported ?? 0;
         if (n <= 0) return null;
         var cached = Math.Max(0, n - (Rejected(s.LastWarmFailed, s.LastWarmCrashed) ?? 0) - (s.LastWarmDriverSkipped ?? 0) - (s.LastWarmUnbuilt ?? 0) - (s.LastWarmInvalid ?? 0));
-        return (int)(covered * (Int128)100 * cached / ((Int128)sets * n));
+        return Math.Min((int)(covered * (Int128)100 * cached / ((Int128)sets * n)), p.UnreadLibraries > 0 ? 99 : 100);
     }
 
     /// <summary>A plan of a game that may run on either API whose DirectX 12 side has nothing to compile (no recording, no
@@ -2644,6 +2653,11 @@ public sealed partial class ScsKiller : IScsKiller
     /// pipelines (<see cref="PlanStats.DescriptorHeap"/>).</summary>
     public static string LeftOutValue(PlanStats p)
     {
+        if (p.Unread > 0)
+        {
+            var unread = $"{p.Unread:N0} in shader files SCSKiller can't read yet";
+            return p.LeftOut > p.Unread ? LeftOutValue(p with { LeftOut = p.LeftOut - p.Unread, Unread = 0 }) + ", " + unread : unread;
+        }
         if (p.DescriptorHeap > 0)
             return $"{p.LeftOut:N0} (" + (p.LeftOut > p.DescriptorHeap ? $"{p.LeftOut - p.DescriptorHeap:N0} ray tracing, {p.DescriptorHeap:N0} " : "")
                 + "using descriptor heaps, which the driver reads only from the game's own shader cache)";
@@ -2662,7 +2676,7 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>A plan from a recording whose root signatures the engine version's rule didn't rebuild: only the stage sets
     /// the recording showed are planned (PlanBuilder's learned lookup, no rule fallback), most of the rest not seen yet.</summary>
-    public static bool LearnedOnly(PlanStats? p) => p is { Recorded: > 0, RootSigRuleVerified: false, RuleFallback: null or 0 } && p.Uncovered * 2 < p.LeftOut;
+    public static bool LearnedOnly(PlanStats? p) => p is { Recorded: > 0, RootSigRuleVerified: false, RuleFallback: null or 0 } && p.Uncovered * 2 < p.LeftOut - p.Unread;
 
     /// <summary>An Unreal plan whose root signatures come from the engine version's rule that no recording has confirmed.</summary>
     public static bool RuleUnconfirmed(GameState s) => s is { Plan: { Recorded: 0, RootSigRuleVerified: false }, Engine.Family: "Unreal" };
@@ -2670,6 +2684,9 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>The game page's coverage headline after its verb ("Covers", "Will cover").</summary>
     public static string CoverageWhat(GameState s, int pct, bool recordOn) => pct < 100 ? $" about {pct}% of the shader combinations found in this game"
         : RuleUnconfirmed(s) ? " the shader combinations found in the game" + (recordOn ? ". A recording confirms them." : "") : " all the shader combinations found in this game";
+
+    /// <summary>The coverage headline's sentence while some of the game's shader libraries don't read (<see cref="PlanStats.UnreadLibraries"/>); null otherwise.</summary>
+    public static string? CoverageUnread(GameState s) => s.Plan is { UnreadLibraries: > 0 } ? "Some of its shader files can't be read yet." : null;
 
     /// <summary>The game page's shader count: a DirectX 11-only plan's own (<see cref="PlanStats.D3D11Shaders"/>), else every
     /// platform's in the game files.</summary>
@@ -6484,7 +6501,12 @@ public sealed partial class ScsKiller : IScsKiller
         try
         {
             using var sampler = new Timer(_ => Sample(), null, 1000, 1000);
-            using (ContentStamps.Cached(Store.GameDir(g.Id))) index = _reader.Index(g, engine, log, new Reporter<(int Done, int Total)>(r => ReadProgress(g.Id, r.Done, r.Total)), ct);
+            using (ContentStamps.Cached(Store.GameDir(g.Id)))
+            using (var rebuilt = UnrealReader.RebuildCache(Store.GameDir(g.Id)))
+            {
+                index = _reader.Index(g, engine, log, new Reporter<(int Done, int Total)>(r => ReadProgress(g.Id, r.Done, r.Total)), ct);
+                if (!ct.IsCancellationRequested) rebuilt.Prune();
+            }
         }
         finally
         {
@@ -11100,16 +11122,19 @@ public sealed partial class ScsKiller : IScsKiller
         YieldPlanCheck();
     }
 
-    public void CompileMax(string gameId)
-    {
-        lock (_lock) _maxNext.Add(gameId);
-        Compile(gameId);
-    }
+    public void CompileMax(string gameId) => CompileByUser(gameId, max: true);
 
-    public void Compile(string gameId)
+    public void Compile(string gameId) => CompileByUser(gameId, max: false);
+
+    void CompileByUser(string gameId, bool max)
     {
         if (PairHoldsCache(gameId, compiling: true) is { } why) throw new InvalidOperationException(why);
-        lock (_lock) _rtOnlyNext.Remove(gameId);
+        lock (_lock)
+        {
+            _rtOnlyNext.Remove(gameId);
+            if (max) _maxNext.Add(gameId);
+            else _maxNext.Remove(gameId);   // a stopped Max compile resumes as Max from the queue, not from a plain Compile
+        }
         Compile(gameId, pair: false);
         // one behind another compile starts when whoever clicked may be gone
         string? ahead;
@@ -11925,7 +11950,11 @@ public sealed partial class ScsKiller : IScsKiller
                     Store.SaveGame(id, rec);
                 }
                 var planCaps = PlanCaps(id, rec);
-                var plan = await Yielding(Lowered(Threads(), Low(), () => _planner.Build(game, engine, index, Prepared(), planCaps, checking ? Path.Combine(Store.GameDir(id), "check") : Store.GameDir(id), Log, ct, Maximum(rec) || maxOnce, rec.PlanRayTracing), checking));
+                var plan = await Yielding(Lowered(Threads(), Low(), () =>
+                {
+                    using var rebuilt = UnrealReader.RebuildCache(Store.GameDir(id));
+                    return _planner.Build(game, engine, index, Prepared(), planCaps, checking ? Path.Combine(Store.GameDir(id), "check") : Store.GameDir(id), Log, ct, Maximum(rec) || maxOnce, rec.PlanRayTracing);
+                }, checking));
                 if (checking)
                 {
                     var into = Path.Combine(Store.GameDir(id), Path.GetFileName(plan.FilePath));
@@ -12050,6 +12079,7 @@ public sealed partial class ScsKiller : IScsKiller
             (Plan Plan, byte[]? Hold, long AmdLeftOut)? statics = null;   // once a compile: its pass 1 runs GPU processes
             Task<int> Materialize() => Lowered(Threads(), Low(), () =>
             {
+                using var rebuilt = UnrealReader.RebuildCache(Store.GameDir(id));
                 statics ??= StaticsPlan(game, rec, engine, rec.Plan!, Threads(), ct);
                 var plan = statics.Value.Plan;
                 amdLeftOut = statics.Value.AmdLeftOut;

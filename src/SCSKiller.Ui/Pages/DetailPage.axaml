@@ -317,6 +317,7 @@
                         </c:FlowPanel>
                     </Grid>
                     <TextBlock Text="{Binding CoverageHeadline}" Classes="Secondary" TextWrapping="Wrap" IsVisible="{Binding HasRuleNote}" />
+                    <TextBlock Text="{Binding UnreadNote}" Classes="Secondary" TextWrapping="Wrap" IsVisible="{Binding HasUnreadNote}" />
 
                     <Expander x:Name="DetailsExpander" Header="Details" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                         <ItemsControl ItemsSource="{Binding Details}" ItemTemplate="{StaticResource DetailRow}">

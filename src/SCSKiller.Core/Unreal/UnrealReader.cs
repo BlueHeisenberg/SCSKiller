@@ -2,6 +2,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -30,6 +31,7 @@ using SCSKiller.Core.App;
 using SCSKiller.Core.Carved;
 using SCSKiller.Core.Games;
 using SCSKiller.Core.Planning;
+using SCSKiller.Core.Unreal.Dematerialized;
 
 namespace SCSKiller.Core.Unreal;
 
@@ -76,6 +78,8 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             if (key.Count > 0) s = Survey(paks, eg, project, key);
         }
         if (newer == null && s.Registry > 24) newer = PastNewest; // FAssetRegistryVersion past 5.8's (24)
+        if (newer != null && Log is { } newerLog && logged.TryAdd($"{game.Id}|newer", 0))
+            newerLog.Report(FormattableString.Invariant($"{game.Name}: Unreal {newer}: container version {TocOf(paks)}, asset registry version {s.Registry?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unread"}"));
         if (newer == null && fork == null && upTo > baseGame) baseGame = Refine(baseGame, upTo, s.Registry, s.LibraryToc, paks, key, game.ExePath, ref guessed);
         else if (newer == null && fork == null && baseGame == EGame.GAME_UE5_5 && HasVerseCells(paks, key)) baseGame = EGame.GAME_UE5_6;
         if (newer == null && fork == null && RegistryEngine(s.Registry) is { } r && r != baseGame) guessed = true; // the registry names another version
@@ -107,6 +111,10 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             AftermathOff: UnrealRhi.AftermathOff(amConfigs, project, amLaunch, userDir, gdk), KeyMissing: keyMissing, KeyOptional: keyOptional, Game: game.Id, FeatureLevel: level,
             Note: !encrypted && s.Encrypted.Count > 0 ? ScsKiller.ArchivesOpenNote(closed - s.Encrypted.Count, closed) : null);   // a rule may name the game (RuleMatch.Games), any build
     }
+
+    /// <summary>The app's log, for lines once per game and cause.</summary>
+    public IProgress<string>? Log { get; set { field = value; logged.Clear(); } }   // a log set later (the CLI's app.log tee) gets the lines again
+    readonly ConcurrentDictionary<string, byte> logged = new();
 
     /// <summary>The engine loads Aftermath from Engine\Binaries\ThirdParty\NVIDIA\NVaftermath (some games in a version folder below it).</summary>
     internal static bool ShipsAftermath(string paks)
@@ -548,6 +556,8 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         var byHash = new Dictionary<string, (string Sha, string Platform)>(); // library hash -> shader
         var undecodable = 0;
         string? why = null;
+        var unread = new List<(UnreadLibrary Library, HashSet<string> Lost)>();   // ShaderIndex.Unread, before the shaders other libraries gave
+        var read = new HashSet<(string Platform, string Id)>();   // by library hash, or archive key (version 1)
         var opener = new LibraryOpener();
         using var content = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
         var libraries = Libraries(provider).ToList();
@@ -558,9 +568,17 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         var shadowed = Shadowed(libraries.Select(l => l.File));
         var copied = shadowed.Values.ToHashSet(ReferenceEqualityComparer.Instance);   // a winner with other copies: its maps carry ShaderMap.Copy too
         var at = -1;
-        foreach (var lib in libraries.Concat(NamelessLibraries(provider, log, game.Name)))
+        var all = libraries.Concat(NamelessLibraries(provider, log, game.Name)).ToList();
+        var lastShown = -1;
+        void Shown(int lib, long done, long of)   // a whole percent over the libraries, each one's groups splitting its share
+        {
+            var pc = (int)Math.Min(100, (lib * 100L + (of == 0 ? 0 : done * 100 / of)) / Math.Max(1, all.Count));
+            if (Interlocked.Exchange(ref lastShown, pc) != pc) progress?.Report((pc, 100));
+        }
+        foreach (var lib in all)
         {
             var sw = Stopwatch.StartNew();
+            Shown(at + 1, 0, 1);
             var buffer = ++at < tied.Count && tied[at] ? new MemoryStream() : null;
             void Content(string line)
             {
@@ -578,17 +596,45 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
                 group.Clear();
             }
             var winner = shadowed.GetValueOrDefault(lib.File);
+            if (lib.Undecodable && lib.File.Size is <= 0 or > LargeHeaderMax)
+            {
+                if (winner == null) unread.Add((new(lib.Name, lib.Platform, "too big to read", null), []));
+                Done();
+                continue;
+            }
             using var arc = opener.Open(provider, lib.File, out var error);
-            if (error != null) { log?.Report($"{lib.File.Path}: unreadable, skipped ({error.Message})"); Done(); continue; }
-            if (arc == null) { log?.Report($"{lib.File.Path}: unsupported shader archive layout, skipped"); Done(); continue; }
+            if (error != null || arc == null)
+            {
+                log?.Report(error != null ? $"{lib.File.Path}: unreadable, skipped ({error.Message})" : $"{lib.File.Path}: unsupported shader archive layout, skipped");
+                if (winner == null) unread.Add((new(lib.Name, lib.Platform, error != null ? "unreadable" : "unsupported layout", null), []));
+                Done();
+                continue;
+            }
+            if (lib.Undecodable)
+            {
+                var what = lib.Missing ? "chunk missing or too big" : "code that doesn't decompress";
+                log?.Report(FormattableString.Invariant($"{game.Name}: {lib.Name}: {arc.Count} shaders, {what}, {(lib.Platform == UnknownFormat ? "format not known" : lib.Platform)}, skipped"));
+                unread.Add((new(lib.Name, lib.Platform, what, 0),
+                    Enumerable.Range(0, arc.Count).Select(i => (arc.Hashes ?? arc.Keys) is { } hs && i < hs.Length ? hs[i] : $"{lib.Name}#{i}").ToHashSet()));
+                Done();
+                continue;
+            }
             var sha = new string[arc.Count];
-            var (bad, failed) = (0, 0);
+            var (bad, failed, missing) = (0, 0, 0);
+            long groupsDone = 0;
             Parallel.ForEach(arc.Codes, ReaderLoops.Options(ct), work =>
             {
                 using var gate = ReadGate.Enter(ct);
+                Shown(at, Interlocked.Increment(ref groupsDone), arc.Codes.Length);
                 IEnumerable<(int, byte[])> codes;
                 try { codes = work(); }
-                catch (InvalidDataException e) { Interlocked.Increment(ref failed); Interlocked.CompareExchange(ref why, e.Message, null); return; }
+                catch (InvalidDataException e)
+                {
+                    Interlocked.Increment(ref failed);
+                    if (e.Data.Contains(ChunkMissing)) Interlocked.Increment(ref missing);
+                    Interlocked.CompareExchange(ref why, e.Message, null);
+                    return;
+                }
                 foreach (var (i, code) in codes)
                 {
                     var (h, container) = Hash(code);
@@ -603,8 +649,14 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
                 }
             });
             undecodable += failed;
+            if (failed > 0 && winner == null)
+                unread.Add((new(lib.Name, lib.Platform, missing == failed ? "chunk missing or too big" : "code that doesn't decompress", 0),
+                    Enumerable.Range(0, sha.Length).Where(i => sha[i] == null).Select(i => (arc.Hashes ?? arc.Keys) is { } hs && i < hs.Length ? hs[i] : $"{lib.Name}#{i}").ToHashSet()));
             if (!platforms.Contains(lib.Platform)) platforms.Add(lib.Platform);
             Content($"{lib.Name}/{lib.Platform}\n");
+            if ((arc.Hashes ?? arc.Keys) is { } ids)
+                for (var i = 0; i < Math.Min(ids.Length, sha.Length); i++)
+                    if (sha[i] != null) read.Add((lib.Platform, ids[i]));
             if (arc.Keys is { } keys)
                 for (var i = 0; i < keys.Length; i++)
                     if (sha[i] != null) byKey[keys[i]] = (sha[i], lib.Platform);
@@ -648,9 +700,13 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         maps.AddRange(ShippedPipelines(provider, byHash, log));
         maps.AddRange(UserPipelines(game, byHash, log));
         var hash = Convert.ToHexStringLower(content.GetHashAndReset());
+        // a shader another library of its platform gave isn't lost, nor one counted for an earlier library of it
+        var counted = read;
+        var lost = unread.Select(u => u.Library.Shaders == null ? u.Library : u.Library with { Shaders = u.Lost.Count(h => counted.Add((u.Library.Platform, h))) })
+            .Where(u => u.Shaders != 0).ToList();
         return new ShaderIndex(hash, platforms, shaders, maps,
             LegacyHashes: legacy != null && Convert.ToHexStringLower(legacy.GetHashAndReset()) is var old && old != hash ? [old] : null,
-            OtherCopies: others.Count > 0 ? others : null);
+            OtherCopies: others.Count > 0 ? others : null, Unread: lost.Count > 0 ? lost : null);
     }
 
     /// <summary>The graphics PSOs of the game's shipped pipeline caches (<see cref="StablePipelineCache"/>), one exact map each,
@@ -1165,15 +1221,22 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         public void Reload() { }
     }
 
-    sealed record Library(GameFile File, string Name, string Platform);
+    /// <summary>Undecodable: a nameless library whose sampled code doesn't decompress, only counted (<see cref="ShaderIndex.Unread"/>);
+    /// Missing: because a sampled group's chunk is in no container on disk.</summary>
+    sealed record Library(GameFile File, string Name, string Platform, bool Undecodable = false, bool Missing = false);
 
     /// <summary>One opened library: shader map hashes, map -> (offset, count) into Indices, and per-shader code producers
     /// (IoStore groups decompress several shaders at once).</summary>
     internal sealed record Archive(string[] MapHashes, (int Off, int Num)[] Maps, uint[] Indices, int Count, Func<IEnumerable<(int, byte[])>>[] Codes,
         string[]? Keys = null, // version 1: each shader's archive hash (packages reference it); no maps
         string[]? Hashes = null, // each shader's library hash (FSHAHash), which pipeline caches name it by
-        SafeFileHandle? Pak = null) : IDisposable // the pak Codes read from (OpenLarge)
+        SafeFileHandle? Pak = null, // the pak Codes read from (OpenLarge)
+        uint? Tail = null) : IDisposable // version 3: the u32 that ends the file, 1 on a dematerialized (SM6) library
     {
+        // the maps' ranges and the shader indices come from the game's file: one out of range isn't read
+        readonly bool fits = Maps.Length == MapHashes.Length && Maps.All(m => m.Off >= 0 && m.Num >= 0 && (long)m.Off + m.Num <= Indices.Length)
+            && Indices.All(i => i < (uint)Count) ? true : throw new InvalidDataException("shader library: a shader map or shader index is out of range");
+
         public void Dispose() => Pak?.Dispose();
     }
 
@@ -1193,9 +1256,10 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
 
     /// <summary>FPakPlatformFile::GetPakOrderFromPakFilePath (Saved 1, Content 3, Content\Paks\&lt;Project&gt;-* 4) plus 100 per _P
     /// patch level.</summary>
-    static long MountOrder(GameFile f)
+    static long MountOrder(GameFile f) => f is VfsEntry { Vfs: AbstractVfsReader vfs } ? MountOrder(vfs) : 0;
+
+    static long MountOrder(AbstractVfsReader vfs)
     {
-        if (f is not VfsEntry { Vfs: AbstractVfsReader vfs }) return 0;
         var folder = Path.GetDirectoryName(vfs.Path)?.Split('\\', '/') is [.., var project, var content, var paks]
             && content.Equals("Content", StringComparison.OrdinalIgnoreCase) && paks.Equals("Paks", StringComparison.OrdinalIgnoreCase)
             ? vfs.Name.StartsWith(project + "-", StringComparison.OrdinalIgnoreCase) ? 4 : 3
@@ -1204,6 +1268,12 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     }
 
     static string Container(GameFile f) => f is VfsEntry v ? v.Vfs.Path : f.Path;
+
+    /// <summary>The containers to read a library's shader group chunks from: its own, whose chunks its group sizes describe, then
+    /// in the engine's order (<see cref="Shadowed"/>'s). Several can hold a chunk id (a mod's copy of a group), and the provider
+    /// lists its containers in an order that varies between runs.</summary>
+    internal static List<T> Holders<T>(IEnumerable<T> readers, IVfsReader? own) where T : AbstractVfsReader =>
+        [.. readers.OrderByDescending(r => ReferenceEquals(r, own)).ThenByDescending(MountOrder).ThenByDescending(r => r.Path.Replace('\\', '/').ToLowerInvariant(), StringComparer.Ordinal)];
 
     static long ReadOrder(GameFile f) => f is VfsEntry { Vfs: AbstractVfsReader v } ? v.ReadOrder : 0;
 
@@ -1235,7 +1305,9 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         var es31Named = Libraries(provider).Any(l => l.Platform == Es31);
         foreach (var r in provider.MountedVfs.OfType<IoStoreReader>().OrderBy(r => r.Path, StringComparer.Ordinal))
         {
-            var found = new List<(FIoStoreEntry Entry, string Name, bool? Dxil)>();
+            var found = new List<(FIoStoreEntry Entry, string Name, bool? Dxil, bool Undecodable, uint? Tail)>();
+            var missing = new HashSet<FIoStoreEntry>();   // undecodable for a group chunk no container on disk holds
+            var unopened = new HashSet<FIoStoreEntry>();
             for (var i = 0; i < r.TocResource.ChunkIds.Length; i++)
             {
                 var id = r.TocResource.ChunkIds[i];
@@ -1245,35 +1317,48 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
                 var shown = $"{gameName}: {name}";   // the game's name keeps the line in its problem report (ProblemReport.LogLines)
                 if (!seen.Add(id))   // read from an earlier container; still one of this container's libraries for the pair
                 {
-                    found.Add((entry, name, null));
+                    found.Add((entry, name, null, false, null));
                     continue;
                 }
                 if (entry.Size is <= 0 or > LargeHeaderMax)
                 {
                     log?.Report($"{shown}: a {Format.Bytes(entry.Size)} shader library chunk, skipped");
-                    found.Add((entry, name, null));
+                    found.Add((entry, name, null, false, null));
+                    unopened.Add(entry);
                     continue;
                 }
+                Archive? arc = null;
                 try
                 {
-                    using var arc = Open(provider, entry);
-                    found.Add((entry, name, arc == null ? null : DxilLibrary(arc)));
+                    arc = Open(provider, entry);
+                    if (arc == null) unopened.Add(entry);
+                    found.Add((entry, name, arc == null ? null : DxilLibrary(arc), false, arc?.Tail));
                 }
                 catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
                 {
                     log?.Report($"{shown}: unreadable shader library chunk, skipped ({e.GetType().Name})");   // the message may hold a path
-                    found.Add((entry, name, null));
+                    found.Add((entry, name, null, arc != null && e is InvalidDataException, arc?.Tail));
+                    if (arc != null && e.Data.Contains(ChunkMissing)) missing.Add(entry);
+                    if (arc == null) unopened.Add(entry);
                 }
+                finally { arc?.Dispose(); }
             }
-            var pair = es31Named && found.Count == 2 && found.Count(f => f.Dxil == true) == 1 && found.Count(f => f.Dxil == false) == 1;
-            foreach (var (entry, name, dxil) in found)
+            // a version-3 library whose code doesn't decompress is the SM6 half when its last u32 says dematerialized (1)
+            var pair = es31Named && found.Count == 2 && found.Count(f => f.Dxil == true || f.Undecodable && f.Tail == 1) == 1 && found.Count(f => f.Dxil == false) == 1;
+            foreach (var (entry, name, dxil, undecodable, _) in found)
                 if (dxil == true) yield return new Library(entry, name, "PCD3D_SM6");
                 else if (dxil == false && pair) yield return new Library(entry, name, Es31);
                 else if (dxil == false) log?.Report($"{gameName}: {name}: a DXBC shader library chunk, skipped (its format isn't named)");
+                else if (undecodable) yield return new Library(entry, name, pair ? "PCD3D_SM6" : UnknownFormat, true, missing.Contains(entry));
+                else if (unopened.Contains(entry)) yield return new Library(entry, name, UnknownFormat, true);
         }
     }
 
     const string Es31 = "PCD3D_ES3_1";
+
+    /// <summary>A nameless library whose sampled code doesn't decompress: DXIL or DXBC isn't known, so it is only counted
+    /// (<see cref="ShaderIndex.Unread"/>), never read.</summary>
+    internal const string UnknownFormat = "unknown format";
 
     /// <summary>true: every sampled shader is DXIL 6.x; false: most are DXBC (an SM5 or ES3_1 library carries a few DXIL
     /// 6.0 ones); null: neither, or no shaders. The sample spreads over the library's groups.</summary>
@@ -1281,11 +1366,14 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     {
         int n = 0, dxil = 0, groups = Math.Min(16, arc.Codes.Length);
         for (var g = 0; g < groups; g++)
+        {
+            using var gate = ReadGate.Enter();   // a dematerialized group rebuilds whole for its sample
             foreach (var (_, code) in arc.Codes[(int)((long)g * arc.Codes.Length / groups)]().Take(4))
             {
                 n++;
                 if (Dxbc.DxilShaderModel(Hash(code).Item2.Span) is { Major: 6 }) dxil++;
             }
+        }
         return n == 0 ? null : dxil == n ? true : dxil * 2 < n ? false : null;
     }
 
@@ -1330,11 +1418,11 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     internal static long? LibraryEnd(byte[] b, int width, bool ioStore) => Layout(b, width, ioStore)?.End;
 
     /// <summary>Where the header of a library laid out as in <see cref="LibraryEnd"/> ends, and where its code does.</summary>
-    static (long Header, long End)? Layout(byte[] b, int width, bool ioStore)
+    static (long Header, long End)? Layout(byte[] b, int width, bool ioStore, int groupEntry = 16)
     {
         // element sizes: hashes, hashes, then IoStore: chunk ids, map entries, code entries, group entries, indices;
         // pak era: map entries, code entries (FShaderCodeEntry, packed: u64 offset, u32 size, u32 uncompressed size, u8), preloads, indices
-        int[] sizes = ioStore ? [width, width, 12, 8, 8, 16, 4] : [width, width, 16, 17, 16, 4];
+        int[] sizes = ioStore ? [width, width, 12, 8, 8, groupEntry, 4] : [width, width, 16, 17, 16, 4];
         long p = 4, code = 0;
         for (var i = 0; i < sizes.Length; i++)
         {
@@ -1352,11 +1440,13 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     internal static Archive? Open(AbstractVfsFileProvider provider, GameFile file)
     {
         if (file is FPakEntry { Size: > int.MaxValue } big) return OpenLarge(big, provider.Versions.Game);
-        var arc = ReadLibrary(file.Path, file.Read(), provider.Versions.Game);
+        var bytes = file.Read();
+        if (bytes.Length >= 4 && BitConverter.ToUInt32(bytes) == 3) return OpenV3(provider, file, bytes);
+        var arc = ReadLibrary(file.Path, bytes, provider.Versions.Game);
         switch (arc.SerializedShaders)
         {
             case null: // version 1 (UE 4.2x before 4.25), which CUE4Parse doesn't parse
-                return OpenV1(file.Read());
+                return OpenV1(bytes);
             case FSerializedShaderArchive lib: // pak era: every shader's (compressed) code is inline in the file
                 return new Archive(lib.ShaderMapHashes.Select(h => h.ToString().ToLowerInvariant()).ToArray(),
                     lib.ShaderMapEntries.Select(e => ((int)e.ShaderIndicesOffset, (int)e.NumShaders)).ToArray(), lib.ShaderIndices, lib.ShaderEntries.Length,
@@ -1368,31 +1458,288 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
                         return [(i, code)];
                     })).ToArray(), Hashes: lib.ShaderHashes.Select(h => h.ToString().ToLowerInvariant()).ToArray());
             case FIoStoreShaderCodeArchive io: // UE5 IoStore: code lives in shader-group IoChunks, each compressed as a whole
-                var readers = provider.MountedVfs.OfType<IoStoreReader>().ToList();
-                return new Archive(io.ShaderMapHashes.Select(h => h.ToString().ToLowerInvariant()).ToArray(),
-                    io.ShaderMapEntries.Select(e => ((int)e.ShaderIndicesOffset, (int)e.NumShaders)).ToArray(), io.ShaderIndices, io.ShaderEntries.Length,
-                    io.ShaderGroupEntries.Select((g, gi) => (Func<IEnumerable<(int, byte[])>>)(() =>
-                    {
-                        if (gi >= io.ShaderGroupIoHashes.Length || (ulong)g.ShaderIndicesOffset + g.NumShaders > (ulong)io.ShaderIndices.Length)
-                            throw new InvalidDataException($"shader group {gi}: its chunk id or shader indices are out of range");
-                        var id = io.ShaderGroupIoHashes[gi];
-                        // the group entry's sizes and offsets come from the game's file: checked before anything is sized by them
-                        if (g.UncompressedSize > MaxShaderGroup || g.CompressedSize > g.UncompressedSize && g.CompressedSize > MaxShaderGroup
-                            || readers.FirstOrDefault(r => r.DoesChunkExist(id)) is not { } holder || !holder.TryResolve(id, out var at) || at.Length > (ulong)MaxShaderGroup)
-                            throw new InvalidDataException($"shader group {gi}: its chunk is missing or past {Format.Bytes(MaxShaderGroup)}");
-                        var raw = holder.Read(id);
-                        if (raw.Length < g.CompressedSize) throw new InvalidDataException($"shader group {gi}: {raw.Length} bytes, not {g.CompressedSize}");
-                        var group = g.CompressedSize == g.UncompressedSize ? raw : Decompress(raw[..(int)g.CompressedSize], (int)g.UncompressedSize);
-                        var members = io.ShaderIndices.Skip((int)g.ShaderIndicesOffset).Take((int)g.NumShaders)
-                            .Select(s => s < io.ShaderEntries.Length ? (s: (int)s, o: (long)io.ShaderEntries[s].UncompressedOffsetInGroup) : throw new InvalidDataException($"shader group {gi}: shader {s} out of range"))
-                            .OrderBy(x => x.o).ToList();
-                        if (members.Any(m => m.o > group.Length)) throw new InvalidDataException($"shader group {gi}: a shader starts past the group");
-                        return members.Select((m, k) => (m.s, group[(int)m.o..(int)Math.Min(group.Length, k + 1 < members.Count ? members[k + 1].o : group.Length)])).ToList();
-                    })).ToArray(), Hashes: io.ShaderHashes.Select(h => h.ToString().ToLowerInvariant()).ToArray());
+                return IoStoreArchive(provider, file, io.ShaderMapHashes, io.ShaderMapEntries, io.ShaderIndices, io.ShaderEntries, io.ShaderGroupIoHashes,
+                    io.ShaderGroupEntries.Select(g => (g.ShaderIndicesOffset, g.NumShaders, g.UncompressedSize, g.CompressedSize)).ToArray(), io.ShaderHashes);
             default:
                 return null;
         }
     }
+
+    /// <summary>An IoStore library's <see cref="Archive"/>: each shader group's code is an IoChunk of a mounted container,
+    /// compressed as a whole.</summary>
+    static Archive IoStoreArchive(AbstractVfsFileProvider provider, GameFile file, FSHAHash[] mapHashes, FIoStoreShaderMapEntry[] maps, uint[] indices,
+        FIoStoreShaderCodeEntry[] codes, FIoChunkId[] groupIds, (uint ShaderIndicesOffset, uint NumShaders, uint UncompressedSize, uint CompressedSize)[] groups, FSHAHash[] hashes,
+        bool dematerialized = false)
+    {
+        var readers = Holders(provider.MountedVfs.OfType<IoStoreReader>(), (file as VfsEntry)?.Vfs);
+        return new Archive(mapHashes.Select(h => h.ToString().ToLowerInvariant()).ToArray(),
+            maps.Select(e => ((int)e.ShaderIndicesOffset, (int)e.NumShaders)).ToArray(), indices, codes.Length,
+            groups.Select((g, gi) => (Func<IEnumerable<(int, byte[])>>)(() =>
+            {
+                if (gi >= groupIds.Length || (ulong)g.ShaderIndicesOffset + g.NumShaders > (ulong)indices.Length)
+                    throw new InvalidDataException($"shader group {gi}: its chunk id or shader indices are out of range");
+                var id = groupIds[gi];
+                // the group entry's sizes and offsets come from the game's file: checked before anything is sized by them
+                if (g.UncompressedSize > MaxShaderGroup || g.CompressedSize > g.UncompressedSize && g.CompressedSize > MaxShaderGroup
+                    || readers.FirstOrDefault(r => r.DoesChunkExist(id)) is not { } holder || !holder.TryResolve(id, out var at) || at.Length > (ulong)MaxShaderGroup)
+                    throw new InvalidDataException($"shader group {gi}: its chunk is missing or past {Format.Bytes(MaxShaderGroup)}") { Data = { [ChunkMissing] = true } };
+                byte[] raw;
+                // a truncated or corrupt container throws the reader's own exceptions: bad data, the group is unread
+                try { raw = holder.Read(id); }
+                catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or InvalidDataException))
+                {
+                    throw new InvalidDataException($"shader group {gi}: its chunk doesn't read ({e.GetType().Name})", e);
+                }
+                if (raw.Length < g.CompressedSize) throw new InvalidDataException($"shader group {gi}: {raw.Length} bytes, not {g.CompressedSize}");
+                if (dematerialized) return Rebuilt(provider, file, raw, g.CompressedSize, g.UncompressedSize, indices.Skip((int)g.ShaderIndicesOffset).Take((int)g.NumShaders), codes, gi);
+                var group = g.CompressedSize == g.UncompressedSize ? raw : Decompress(raw[..(int)g.CompressedSize], (int)g.UncompressedSize);
+                var members = indices.Skip((int)g.ShaderIndicesOffset).Take((int)g.NumShaders)
+                    .Select(s => s < codes.Length ? (s: (int)s, o: (long)codes[s].UncompressedOffsetInGroup) : throw new InvalidDataException($"shader group {gi}: shader {s} out of range"))
+                    .OrderBy(x => x.o).ToList();
+                if (members.Any(m => m.o > group.Length)) throw new InvalidDataException($"shader group {gi}: a shader starts past the group");
+                return members.Select((m, k) => (m.s, group[(int)m.o..(int)Math.Min(group.Length, k + 1 < members.Count ? members[k + 1].o : group.Length)])).ToList();
+            })).Select(produce => dematerialized ? FailsTheScope(produce) : produce).ToArray(), Hashes: hashes.Select(h => h.ToString().ToLowerInvariant()).ToArray());
+    }
+
+    /// <summary>A dematerialized group that fails for any reason (its chunk, its members, its rebuild) keeps the read's
+    /// <see cref="RebuiltGroups"/> from pruning.</summary>
+    static Func<IEnumerable<(int, byte[])>> FailsTheScope(Func<IEnumerable<(int, byte[])>> produce) => () =>
+    {
+        try { return produce(); }
+        catch (InvalidDataException e)
+        {
+            // a chunk no container holds (or past the group budget) has no bytes, so no cache file of its own to keep
+            if (!e.Data.Contains(ChunkMissing) && RebuildScope.Value is { } cache) cache.Failed = true;
+            throw;
+        }
+    };
+
+    /// <summary>In an <see cref="InvalidDataException"/>'s Data: a shader group whose chunk no mounted container holds.</summary>
+    const string ChunkMissing = "chunk missing";
+
+    /// <summary>A version-3 IoStore library (Fortnite after its UE 6.0 update): version 1's layout with 8-byte hashes, except
+    /// that each shader group entry has a fifth u32 after its compressed size and one more u32 ends the file: 1 on a
+    /// dematerialized library (Fortnite's SM6 ones, whose code doesn't decompress without a preset dictionary), else 0. Every count is checked against the file before CUE4Parse sizes an array by it,
+    /// and the layout must end exactly there; else not read.</summary>
+    internal static Archive? OpenV3(AbstractVfsFileProvider provider, GameFile file, byte[] b)
+    {
+        if (Layout(b, 8, ioStore: true, groupEntry: 20)?.End != b.Length - 4) return null;
+        var ar = new FByteArchive(file.Path, b, provider.Versions) { Position = 4 };
+        var mapHashes = ar.ReadArray(() => new FSHAHash(ar, 8));
+        var hashes = ar.ReadArray(() => new FSHAHash(ar, 8));
+        var groupIds = ar.ReadArray<FIoChunkId>();
+        var maps = ar.ReadArray<FIoStoreShaderMapEntry>();
+        var codes = ar.ReadArray<FIoStoreShaderCodeEntry>();
+        var groups = ar.ReadArray(() =>
+        {
+            var g = (ar.Read<uint>(), ar.Read<uint>(), ar.Read<uint>(), ar.Read<uint>());
+            ar.Position += 4;
+            return g;
+        });
+        var tail = BitConverter.ToUInt32(b, b.Length - 4);
+        return IoStoreArchive(provider, file, mapHashes, maps, ar.ReadArray<uint>(), codes, groupIds, groups, hashes, tail == 1) with { Tail = tail };
+    }
+
+    /// <summary>A dematerialized group's shaders, each rebuilt into the code the engine would hand D3D12 (wrapper, DXBC
+    /// container, wrapper); a shader's position in its column group is its entry's offset in group. A rebuild whose
+    /// checksum differs from the stored one fails the group.</summary>
+    static List<(int, byte[])> Rebuilt(AbstractVfsFileProvider provider, GameFile file, byte[] raw, uint compressed, uint size, IEnumerable<uint> members,
+        FIoStoreShaderCodeEntry[] codes, int gi)
+    {
+        var list = members.ToList();
+        var at = list.Select(s => s < codes.Length && codes[s].ShaderGroupIndex == gi ? (s: (int)s, k: codes[s].UncompressedOffsetInGroup)
+                : throw new InvalidDataException($"shader group {gi}: shader {s} out of range or in another group"))
+            .ToLookup(x => x.k, x => x.s);
+        var cache = RebuildScope.Value;
+        var key = cache == null ? null : Convert.ToHexStringLower(SHA1.HashData(raw.AsSpan(0, (int)compressed))) + RebuiltVersion;
+        byte[][] all;
+        try { all = cache?.Load(key!, list.Count) ?? RebuildGroup(provider, file, raw, compressed, size, gi); }
+        catch (InvalidDataException) when (cache != null) { cache.Failed = true; throw; }   // a read with a failed group prunes nothing
+        if (at.Any(x => x.Key >= (ulong)all.Length)) throw new InvalidDataException($"shader group {gi}: a shader past the group's {all.Length}");
+        cache?.Save(key!, all);
+        return [.. at.SelectMany(x => { var code = Code(all[x.Key]); return x.Select(s => (s, code)); })];
+    }
+
+    /// <summary>Every shader of a dematerialized group, by its position in the group: wrapper, rebuilt DXBC container, wrapper.</summary>
+    static byte[][] RebuildGroup(AbstractVfsFileProvider provider, GameFile file, byte[] raw, uint compressed, uint size, int gi)
+    {
+        var (smat, cant) = Materials(provider, file) ?? throw new InvalidDataException($"shader group {gi}: a dematerialized library without its materialization chunk");
+        try
+        {
+            var budget = new RebuildBudget(MaxShaderGroup, RebuildBudget.DefaultOperands);
+            var cg = new ColumnGroup(compressed == size ? raw[..(int)size] : smat.DecodeGroup(raw.AsSpan(0, (int)compressed), (int)size), cant, budget);
+            if (cg.ShaderCount > MaxRebuiltShaders) throw new InvalidDataException($"shader group {gi}: {cg.ShaderCount} shaders");
+            var all = new byte[cg.ShaderCount][];
+            long total = 0;
+            for (var k = 0; k < all.Length; k++)
+            {
+                var sh = cg.Next();
+                var c = Materializer.Container(sh, cant, budget: budget);
+                if (!Materializer.Matches(sh, c)) throw new InvalidDataException($"shader group {gi}: shader {k} doesn't rebuild to its checksum");
+                all[k] = Rebuilt(sh.Prefix, c, sh.Suffix);
+                if ((total += all[k].Length) > MaxShaderGroup) throw new InvalidDataException($"shader group {gi}: rebuilt past {Format.Bytes(MaxShaderGroup)}");
+            }
+            if (!cg.AllConsumed) throw new InvalidDataException($"shader group {gi}: columns left unread");
+            return all;
+        }
+        catch (NotSupportedException e) { throw new InvalidDataException($"shader group {gi}: {e.Message}", e); }
+    }
+
+    /// <summary>A rebuilt shader's code: a u32 prefix length, then wrapper prefix, DXBC container, wrapper suffix. The
+    /// length lets a cache read find the container and check its digest; it is cut off before the code is handed on.</summary>
+    static byte[] Rebuilt(byte[] prefix, byte[] container, byte[] suffix)
+    {
+        var b = new byte[4 + prefix.Length + container.Length + suffix.Length];
+        BinaryPrimitives.WriteInt32LittleEndian(b, prefix.Length);
+        prefix.CopyTo(b, 4);
+        container.CopyTo(b, 4 + prefix.Length);
+        suffix.CopyTo(b, 4 + prefix.Length + container.Length);
+        return b;
+    }
+
+    /// <summary>A cached shader whose container's stored digest matches its bytes, else false: a corrupt file is rebuilt.</summary>
+    static bool Intact(byte[] b)
+    {
+        if (b.Length < 4 || BinaryPrimitives.ReadInt32LittleEndian(b) is var p && (p < 0 || p > b.Length - 4 - 32)) return false;
+        var c = b.AsSpan(4 + p);
+        if (!c.StartsWith("DXBC"u8) || BinaryPrimitives.ReadUInt32LittleEndian(c[24..]) is var n && (n < 32 || n > c.Length)) return false;
+        return Dxbc.Checksum(c[..(int)n]).AsSpan().SequenceEqual(c.Slice(4, 16));
+    }
+
+    static byte[] Code(byte[] b) => b[4..];
+
+    /// <summary>Bumped when the rebuild's output can change: older cache files are then never read.</summary>
+    const string RebuiltVersion = "-3";
+
+    static readonly AsyncLocal<RebuiltGroups?> RebuildScope = new();
+
+    /// <summary>Rebuilt dematerialized groups kept in the game folder's "rebuilt" folder, keyed by the SHA-1 of the group's stored
+    /// bytes, for the reads inside the returned scope: a plan's and a compile's own reads, and a second copy of a library,
+    /// take them from there instead of rebuilding.</summary>
+    public static RebuiltGroups RebuildCache(string gameDir) => new(Path.Combine(gameDir, "rebuilt"));
+
+    public sealed class RebuiltGroups : IDisposable
+    {
+        readonly string dir;
+        readonly RebuiltGroups? outer;
+        readonly ConcurrentDictionary<string, bool> used = new();
+
+        /// <summary>A group in this scope didn't rebuild: <see cref="Prune"/> then deletes nothing.</summary>
+        internal volatile bool Failed;
+
+        internal RebuiltGroups(string dir)
+        {
+            (this.dir, outer) = (dir, RebuildScope.Value);
+            RebuildScope.Value = this;
+        }
+
+        public void Dispose() => RebuildScope.Value = outer;
+
+        /// <summary>The group's shaders if a cache file holds them: its own key and the group's shader count inside, every
+        /// length within the group's budget, and every container's digest matching its bytes. Else null, and it is rebuilt.
+        /// A local writer to the data folder can still swap in other verified containers: accepted, it can change the folder anyway.</summary>
+        internal byte[][]? Load(string key, int count)
+        {
+            var path = Path.Combine(dir, key);
+            try
+            {
+                using var z = new ZLibStream(File.OpenRead(path), CompressionMode.Decompress);
+                using var r = new BinaryReader(z);
+                // the key's length prefix first: a swapped file's string is never read past the key's own length
+                if (z.ReadByte() != key.Length) return null;
+                var stored = new byte[key.Length];
+                z.ReadExactly(stored);
+                if (!stored.AsSpan().SequenceEqual(Encoding.ASCII.GetBytes(key)) || r.ReadInt32() != count || count > MaxRebuiltShaders) return null;
+                var all = new byte[count][];
+                long left = MaxShaderGroup;
+                for (var k = 0; k < all.Length; k++)
+                {
+                    var len = r.ReadInt32();
+                    if (len < 0 || len > left) return null;
+                    left -= len;
+                    all[k] = new byte[len];
+                    z.ReadExactly(all[k]);
+                    if (!Intact(all[k])) return null;
+                }
+                if (z.ReadByte() != -1) return null;
+                used[key] = true;
+                return all;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or FormatException) { return null; }   // a missing or broken one is rebuilt
+        }
+
+        internal void Save(string key, byte[][] all)
+        {
+            if (!used.TryAdd(key, true)) return;
+            var path = Path.Combine(dir, key);
+            var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(dir);
+                using (var z = new ZLibStream(File.Create(temp), CompressionLevel.Fastest))
+                using (var w = new BinaryWriter(z))
+                {
+                    w.Write(key);
+                    w.Write(all.Length);
+                    foreach (var a in all) { w.Write(a.Length); w.Write(a); }
+                }
+                File.Move(temp, path, overwrite: true);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { try { File.Delete(temp); } catch (Exception f) when (f is IOException or UnauthorizedAccessException) { } }
+        }
+
+        /// <summary>After a whole read in which every group rebuilt: drops this cache's own files it didn't use (groups an
+        /// update replaced, a stopped write's temp file). A link in place of the folder is left alone.</summary>
+        public void Prune()
+        {
+            if (Failed) return;
+            try
+            {
+                var info = new DirectoryInfo(dir);
+                if (!info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint)) return;
+                foreach (var f in info.EnumerateFiles())
+                    if (Owned.IsMatch(f.Name) && !used.ContainsKey(f.Name) && !f.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                        try { f.Delete(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+
+        static readonly Regex Owned = new(@"^[0-9a-f]{40}-[0-9]+(\.[0-9a-f]{32}\.tmp)?$", RegexOptions.CultureInvariant);
+    }
+
+    const int MaxRebuiltShaders = 1 << 16;
+
+    static readonly ConditionalWeakTable<AbstractVfsFileProvider, Lazy<(Smat, Cant)?>> MaterialsByProvider = new();
+
+    /// <summary>The canonical table and group dictionary dematerialized libraries need: the SMAT chunk in global.utoc, a
+    /// container Mount() doesn't list, beside the library's own container. Read once per provider.</summary>
+    static (Smat, Cant)? Materials(AbstractVfsFileProvider provider, GameFile file) =>
+        MaterialsByProvider.GetValue(provider, p => new Lazy<(Smat, Cant)?>(() =>
+        {
+            if ((file as VfsEntry)?.Vfs.Path is not { } container || Path.GetDirectoryName(container) is not { } dir) return null;
+            var path = Path.Combine(dir, "global.utoc");
+            if (!File.Exists(path)) return null;
+            try
+            {
+                using var global = Toc(path, p.Versions);
+                for (var i = 0; i < global.TocResource.ChunkIds.Length; i++)
+                {
+                    var id = global.TocResource.ChunkIds[i];
+                    if (id.ChunkType != (byte)EIoChunkType5.ShaderCodeLibrary || !global.TryResolve(id, out var at) || at.Length > (ulong)MaxSmatChunk) continue;
+                    var b = global.Read(id);
+                    if (!Smat.IsSmat(b)) continue;
+                    var smat = Smat.Read(b);
+                    return (smat, Cant.Read(smat.Table));
+                }
+                return null;
+            }
+            catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or InvalidDataException))
+            {
+                throw new InvalidDataException($"global.utoc: unreadable ({e.GetType().Name})", e);
+            }
+        })).Value;
+
+    const long MaxSmatChunk = 256L << 20;
 
     /// <summary>The largest shader group an IoStore library's entry may ask for (UE writes them up to a few MB).</summary>
     const long MaxShaderGroup = 256L << 20;
@@ -1592,7 +1939,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             }
             catch (Exception e) when (e is not OutOfMemoryException) { }
         // an Oodle block the managed decoder couldn't read, which stands in for the native one on such a CPU
-        var detail = new InvalidDataException($"cannot decompress {count} -> {size} bytes with Oodle/LZ4/Zlib/Zstd (starts {Convert.ToHexString(s[..Math.Min(8, count)])})");
+        var detail = new InvalidDataException($"cannot decompress {count} -> {size} bytes with Oodle/LZ4/Zlib/Zstd ({(OodleBlock(s) ? "Oodle" : ZlibBlock(s) ? "Zlib" : ZstdBlock(s) ? "Zstd" : "no known")} header)");
         var why = !OodleBlock(s) ? null : !Codecs.NativeOodle ? Codecs.NoNativeOodle : Codecs.OodleMissing ? Codecs.NoOodleDll : null;
         throw why == null ? detail : new InvalidDataException(why, detail);   // the user sees only why (Codecs.Reason)
     }
@@ -1600,12 +1947,15 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     // Oodle's LZ block header: low 6 bits 0x0C (version 4), then a compressor id below 13
     static bool OodleBlock(ReadOnlySpan<byte> b) => b.Length >= 2 && (b[0] & 0x3F) == 0x0C && (b[1] & 0x7F) < 13;
 
+    static bool ZlibBlock(ReadOnlySpan<byte> b) => b.Length >= 2 && (b[0] & 0x0F) == 8 && (b[0] << 8 | b[1]) % 31 == 0;
+
+    static bool ZstdBlock(ReadOnlySpan<byte> b) => b.Length >= 4 && BinaryPrimitives.ReadUInt32LittleEndian(b) == 0xFD2FB528;
+
     // Oodle only behind its header: it rejects any other start, and the native library prints an error line on stdout
     // (Linux) for each such call.
     internal static CompressionMethod[] InOrder(ReadOnlySpan<byte> b)
     {
-        bool zlib = b.Length >= 2 && (b[0] & 0x0F) == 8 && (b[0] << 8 | b[1]) % 31 == 0, zstd = b.Length >= 4 && BinaryPrimitives.ReadUInt32LittleEndian(b) == 0xFD2FB528;
-        return [.. new[] { (CompressionMethod.Oodle, OodleBlock(b)), (CompressionMethod.Zlib, zlib), (CompressionMethod.Zstd, zstd) }
+        return [.. new[] { (CompressionMethod.Oodle, OodleBlock(b)), (CompressionMethod.Zlib, ZlibBlock(b)), (CompressionMethod.Zstd, ZstdBlock(b)) }
             .Where(c => c.Item2 || c.Item1 != CompressionMethod.Oodle).OrderBy(c => !c.Item2).Select(c => c.Item1), CompressionMethod.LZ4];
     }
 
@@ -1743,8 +2093,8 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     {
         var exePath = game.ExePath;
         (upTo, fromContainers, guessed, newer) = (0, false, false, null);
-        var toc = GameFiles.EnumerateFiles(paks, "*.utoc").Select(TocVersion).DefaultIfEmpty(0).Max();
-        if (toc > 10) { (fromContainers, newer) = (true, PastNewest); return Newest; }
+        var toc = TocOf(paks);
+        if (toc > 11) { (fromContainers, newer) = (true, PastNewest); return Newest; }
         // a studio branch may keep the UE4 name it started with after moving to UE5: the containers or packages tell then
         if (File.Exists(exePath) && GameFiles.DetectAntiCheat(game) == AntiCheat.None && BuildStringOf(game) is (var major, var minor)
             && !(major == 4 && (toc >= 4 || PackagesAreUe5(paks))))
@@ -1752,7 +2102,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         fromContainers = true;
         // EIoStoreTocVersion (IoStore.h, Latest at each release tag): 2 = 4.26, 3 = 4.27 (High on Life), 5 = 5.0-5.3 (the UE5
         // default: 5.1), 6 = 5.4 (REANIMAL, Darwin's Paradox: their shaders use 5.4's root constants), 8 = 5.5-5.8 (Refine
-        // tells which), 9 (AddedSourceHashes) and 10 (ContainerEncryptionMethod) = after 5.8 (Fortnite: 10, planned as 5.8)
+        // tells which), 9 (AddedSourceHashes), 10 (ContainerEncryptionMethod) and 11 = after 5.8 (Fortnite: 10, then 11 with its UE 6.0 update, planned as 5.8)
         upTo = toc switch { 4 or 5 => EGame.GAME_UE5_3, 7 or 8 => Newest, _ => 0 };
         if (toc > 0)
             return toc switch { <= 2 => EGame.GAME_UE4_26, 3 => EGame.GAME_UE4_27, <= 5 => EGame.GAME_UE5_1, 6 => EGame.GAME_UE5_4, <= 8 => EGame.GAME_UE5_5, _ => Newest };
@@ -1972,6 +2322,8 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     static bool IsGlobalCache(GameFile f) => f.Extension == "bin" && f.Name.StartsWith("GlobalShaderCache-", StringComparison.OrdinalIgnoreCase);
 
     static int TocVersion(string utoc) => TocHeader(utoc)[16]; // FIoStoreTocHeader: 16-byte magic, then uint8 Version
+
+    static int TocOf(string paks) => GameFiles.EnumerateFiles(paks, "*.utoc").Select(TocVersion).DefaultIfEmpty(0).Max();
 
     /// <summary>A .utoc header CUE4Parse can be handed: it sizes its arrays by the header's counts before reading them (the
     /// compression method names on the stack).</summary>

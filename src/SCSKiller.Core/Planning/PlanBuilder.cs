@@ -1920,14 +1920,25 @@ sealed class PlanBuilder
                 : recBlobs.TryGetValue(h, out var b) ? Carved.Dxbc.DxilShaderModel(b) : null)
             .Max();
         if (index.LeftOut?.Values.Sum() is > 0 and var readerOut) stats["reader_left_out"] = readerOut;
+        // a library of unknown format (Unreal: nameless, nothing decodes) counts against any D3D12 plan
+        var unread = (index.Unread ?? []).Where(u => u.Platform == Unreal.UnrealReader.UnknownFormat ? dx12 : plat != "" && (OnPlatform(u.Platform) || u.Platform == plat2)).ToList();
+        // a D3D11 plan counts no stage sets: its unread libraries only keep the percent below 100
+        var unread11 = dx12 || n11 == 0 ? 0 : (index.Unread ?? []).Count(u => plat11?.Split('/').Contains(u.Platform) == true);
+        if (unread.Count > 0)
+        {
+            stats["unread_library"] = (int)Math.Min(int.MaxValue / 4, unread.Sum(u => (long)(u.Shaders ?? 0)));   // the stage set sums stay in int
+            log?.Report(FormattableString.Invariant($"{game.Name}: {unread.Count} shader libraries not read, {stats["unread_library"]:N0} of their shaders counted as stage sets left out: ")
+                + string.Join(", ", unread.Select(u => $"{u.Library} ({u.Platform}, {u.Why}, {(u.Shaders is { } n ? n.ToString("N0", System.Globalization.CultureInfo.InvariantCulture) : "count not known")})")));
+        }
         var plan = new Plan(game.Id, index.ContentHash, string.Join(" + ", new[] { plat, plat2 ?? "", n11 > 0 ? $"D3D11 {plat11 ?? "DXBC"}" : "" }.Where(p => p != "")), caps.Profile,
             new PlanStats(pipelines + replayable.Count, items.Count + synthesized.Count + rtItems.Count + hitGroupItems.Count, synthesized.Count, usedRs.Count, dx12 && (verified || embeddedRs > 0 || mapRoots),
                 unitsBy[(int)Provenance.Exact], unitsBy[(int)Provenance.Inferred], unitsBy[(int)Provenance.Guessed], layoutCoverage, n11, packNew,
                 stats.GetValueOrDefault("rs_uncovered"), rtLibs - rtUnbuilt, inlineOnly || engine.NoRtPipelines || !rayTracing ? 0 : rtLibs - rtCovered - rtUnbuilt,
-                StageSets: seen.Count + stats.GetValueOrDefault("reader_left_out") + stats.GetValueOrDefault("cross_product") + unpaired - stats.GetValueOrDefault("rs_unserializable") - stats.GetValueOrDefault(ViShadingRate) - stats.GetValueOrDefault(PsRowsUnlinked) - stats.GetValueOrDefault(PsStencilRef), LeftOut: new[] { CryNoFormat, "reader_left_out", "no_rs", "no_template", "no_gs_template", "rs_uncovered", "own_rs_uncovered", "rs_unknown", "stream_output" }.Sum(stats.GetValueOrDefault),
+                StageSets: seen.Count + stats.GetValueOrDefault("reader_left_out") + stats.GetValueOrDefault("unread_library") + stats.GetValueOrDefault("cross_product") + unpaired - stats.GetValueOrDefault("rs_unserializable") - stats.GetValueOrDefault(ViShadingRate) - stats.GetValueOrDefault(PsRowsUnlinked) - stats.GetValueOrDefault(PsStencilRef), LeftOut: new[] { CryNoFormat, "reader_left_out", "unread_library", "no_rs", "no_template", "no_gs_template", "rs_uncovered", "own_rs_uncovered", "rs_unknown", "stream_output" }.Sum(stats.GetValueOrDefault),
                 MiddlewareSharedItems: packShared, RtStateObjects: replayable.Count, RtInline: rtInline,
                 RsRule: RootSig.RuleFor(engine)?.Id, BuiltOk: builtOk, BuiltN: builtN, D3D11Draws: items11.Count, Variants: synthCopies.Count + itemCopies.Count + replays.Count - pipelines,
-                CacheBudgetLeftOut: cacheLeftOut, RecordedOnly: !pairs, MaxShaderModel: maxSm?.ToString(), RuleFallback: RuleFallback(builtOk, builtN) ? ruleFallback ? fallbackSets : 0 : null),
+                CacheBudgetLeftOut: cacheLeftOut, RecordedOnly: !pairs, MaxShaderModel: maxSm?.ToString(), RuleFallback: RuleFallback(builtOk, builtN) ? ruleFallback ? fallbackSets : 0 : null,
+                Unread: stats.GetValueOrDefault("unread_library"), UnreadLibraries: unread.Count + unread11),
             Path.Combine(outDir, "plan.bin"));
         budget.Check();
         long written = 0;

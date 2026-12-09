@@ -409,7 +409,8 @@ public sealed class ReEngineReader(string dataDir, Func<string, byte[]?>? downlo
         catch (Exception e) when (e is InvalidDataException or IOException or ZstdSharp.ZstdException) { return null; }
     }
 
-    static string Name(uint m) => string.Concat(BitConverter.GetBytes(m).Select(c => c is >= 0x20 and < 0x7F ? ((char)c).ToString() : $"\\x{c:x2}"));
+    // a format tag is letters and digits, zero-padded: anything else may be file data, never shown
+    static string Name(uint m) => Encoding.ASCII.GetString(BitConverter.GetBytes(m)).TrimEnd('\0') is { Length: > 0 } t && t.All(char.IsAsciiLetterOrDigit) ? t : "other";
 
     static readonly Regex Capability = new(@"^\s*Capability\s*=\s*DirectX(1[12])", RegexOptions.Multiline | RegexOptions.IgnoreCase);
 

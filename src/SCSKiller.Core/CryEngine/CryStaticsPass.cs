@@ -128,10 +128,9 @@ public sealed class CryStaticsPass
             Counts["pass1.processes"] = inBatch.Count(b => b.Count > 0);
 
             var rowsOf = new List<(string StageId, int Batch, int K, string Why)>();
-            // a layout row's nearest game record: lengths, the first differing offset and 32 bytes of each from just before it
+            // a layout row's nearest game record: lengths and the first differing offset
             string Near(CryStatics.Str r) => game[r.StageId].Select(g => (G: g.Shape, At: g.Shape.AsSpan().CommonPrefixLength(r.Shape))).MaxBy(x => x.At) is var (g, off) && g != null
-                ? $" ours={r.Shape.Length} game={g.Length} at={off} ours@={Around(r.Shape, off)} game@={Around(g, off)}" : "";
-            static string Around(byte[] b, int at) => Convert.ToHexStringLower(b.AsSpan(Math.Max(0, at - 8))[..Math.Min(32, b.Length - Math.Max(0, at - 8))]);
+                ? $" ours={r.Shape.Length} game={g.Length} at={off}" : "";
             var results = new (Dictionary<int, List<CryStatics.Str>> Got, Dictionary<int, string> Rejected)?[batchList.Count];
             var lanes = Enumerable.Range(0, Math.Max(1, Lanes)).Select(lane => Task.Run(async () =>
             {

@@ -94,6 +94,10 @@ public sealed record ShaderMap(string Hash, string Library, string Platform, IRe
 /// depth-stencil format, all DXGI, and how many of the game's pipeline records have it. Guess: the layout is a best guess.</summary>
 public sealed record MapState(IReadOnlyList<Planning.PsoDb.LayoutElem>? Layout, uint Topology, IReadOnlyList<uint> Rt, uint Dsv, int Records, bool Guess = false);
 
+/// <summary>A shader library the reader found but couldn't read whole: Why, and Shaders, its shaders no other library gave
+/// (null: not known, the library didn't open).</summary>
+public sealed record UnreadLibrary(string Library, string Platform, string Why, int? Shaders);
+
 public sealed record ShaderIndex(
     string ContentHash,     // changes when the game's shader libraries change (game patch) -> plans built on it are stale
     IReadOnlyList<string> Platforms,                     // e.g. PCD3D_SM5, PCD3D_SM6
@@ -102,7 +106,8 @@ public sealed record ShaderIndex(
     IReadOnlyDictionary<string, byte[]>? RootSignatures = null,   // every ShaderInfo.RootSignature's blob (or its RTS0 part), by that SHA-1: the planner's coverage check reads them
     IReadOnlyList<string>? LegacyHashes = null,   // ContentHash as earlier versions may have taken it (UnrealReader: tied copies in another order); none: only ContentHash
     IReadOnlyList<ShaderMap>? OtherCopies = null,   // the maps of a library's other copies at the same path (UnrealReader: a base pak and its patches), each with its ShaderMap.Copy: a recording may show the game reads one of them
-    IReadOnlyDictionary<string, int>? LeftOut = null)   // shaders the reader leaves out of every map, by why: the plan counts each as a stage set left out
+    IReadOnlyDictionary<string, int>? LeftOut = null,   // shaders the reader leaves out of every map, by why: the plan counts each as a stage set left out
+    IReadOnlyList<UnreadLibrary>? Unread = null)   // shader libraries the reader found but read in part or not at all: the plan counts their shaders on its platforms as stage sets left out
 {
     /// <summary>The ContentHash of an index without shaders, SHA-1 of nothing: every such game has it, so it fingerprints no build.</summary>
     public const string EmptyContentHash = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
@@ -288,7 +293,9 @@ public sealed record PlanStats(long Recorded, long Generated, long SynthesizedTe
     long? FromCommunity = null,   // Vulkan plans: of Recorded, the pipelines read from the community's entry (FozOrigin.Community); null = none
     // a learned lookup the rule rebuilt enough of (PlanBuilder.RuleFallback): stage sets planned with the rule's root signature, 0 when
     // it has none; null = no such lookup, or a plan from before this fallback
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] long? RuleFallback = null);
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] long? RuleFallback = null,
+    long Unread = 0,            // stage sets left out as the shaders of libraries the reader couldn't read on the plan's platforms (ShaderIndex.Unread), in StageSets and LeftOut
+    int UnreadLibraries = 0);   // those libraries: above 0, coverage is never 100 (an unopened library's shaders aren't counted)
 
 /// <summary>Hash-only plan (no game bytes), persisted at <see cref="FilePath"/> in the planner's format.</summary>
 public sealed record Plan(string GameId, string IndexContentHash, string Platform, string VendorProfile, PlanStats Stats, string FilePath);

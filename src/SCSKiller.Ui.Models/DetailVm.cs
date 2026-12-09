@@ -480,9 +480,12 @@ public sealed class DetailVm(string id) : Bindable
         : ScsKiller.OnlyRecorded(s) ? "Compiles only the recorded pipelines"
         : Pct is not { } pct ? "Measured again on the next compile"
         : (Compiled || s.NewOnly ? "Covers" : s.WarmedAt != null ? "Its last compile covered" : "Will cover")
-          + ScsKiller.CoverageWhat(s, pct, RecordOn);
+          + ScsKiller.CoverageWhat(s, pct, RecordOn)
+          + (ScsKiller.CoverageUnread(s) is { } unread ? ". " + unread : "");
     // the headline's own words under the ring while no recording has confirmed the engine rule
     public bool HasRuleNote => Pct == 100 && !Dx11Only && ScsKiller.RuleUnconfirmed(s);
+    public string? UnreadNote => ScsKiller.CoverageUnread(s);
+    public bool HasUnreadNote => UnreadNote != null;
     bool Rt => ScsKiller.NeedsRtRecording(s);
     bool RtUnseen => s.RtUnseen;
     bool RtInline => ScsKiller.RtInlineCovers(P);
@@ -541,7 +544,7 @@ public sealed class DetailVm(string id) : Bindable
     // lookup, stage sets no recording showed yet (no root signature / template): a longer recording is what helps there.
     // Ray tracing the plan can't compile comes first, in the status's words (ScsKiller.RtNote).
     enum Left { AntiCheat, EngineSlots, UnknownSlots, NotSeen, Recording, PlayedClean, PlayedCompiles, NothingKnown, PlayOnly }
-    long Missing => P is { } m ? Math.Max(m.LeftOut, m.Uncovered) : 0;   // a plan without LeftOut: Uncovered only
+    long Missing => P is { } m ? Math.Max(m.LeftOut - m.Unread, m.Uncovered) : 0;   // a plan without LeftOut: Uncovered only; unread files no recording helps
     Left LeftCase => !CanRecord ? Left.AntiCheat
         : Missing > 0 ? P!.Uncovered * 2 >= Missing ? P.Recorded == 0 ? Left.EngineSlots : Left.UnknownSlots : Left.NotSeen
         : RecordOn ? Left.Recording

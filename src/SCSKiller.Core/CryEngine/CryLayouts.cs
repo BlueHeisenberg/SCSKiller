@@ -298,7 +298,7 @@ public static class CryRootSig
             // every inline binding of the shipped caches carries flags 2
             if (s.Kind != 2 && first.Flags != 2) throw new InvalidDataException($"inline slot {s.Index} has binding flags {first.Flags}");
             var constants = (uint)(first.Resource >> 32) & 0xFF;
-            if (s.Kind == 3 && ((first.Resource & 0xFF) != 9 || constants is 0 or > 63)) throw new InvalidDataException($"slot {s.Index}: root constants resource {first.Resource:x16}");
+            if (s.Kind == 3 && ((first.Resource & 0xFF) != 9 || constants is 0 or > 63)) throw new InvalidDataException($"slot {s.Index}: root constants resource type {first.Resource & 0xFF}, {constants} constants");
             switch (s.Kind)
             {
                 case 0: rows.Add([2, Vis(first.Stages), 0, s.Index, 0]); break;

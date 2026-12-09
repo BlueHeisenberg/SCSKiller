@@ -4,6 +4,23 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+## [1.4.10] - 2026-12-09
+
+**Fixed**
+
+- Windows: Fortnite compiles again after its Unreal Engine 6.0 update. The first read of its shaders takes several
+  minutes and keeps about 2.4 GB in SCSKiller's data folder, later reads take under a minute. Its coverage shows
+  below 100%, because the game downloads part of its shaders while you play and those aren't covered yet.
+- Windows, Linux: After a Max compile stops or fails, Compile does a standard compile again.
+- Windows, Linux: Unreal Engine games with mod files no longer compile their whole plan again each time.
+
+**Improved**
+
+- Windows, Linux: A game's coverage now counts the shader files SCSKiller can't read yet, so it no longer shows 100%
+  when some are missing.
+- Windows, Linux: When an Unreal Engine game is refused as too new, the problem report says which file versions it
+  found.
+
 ## [1.4.9] - 2026-11-21
 
 **Fixed**
