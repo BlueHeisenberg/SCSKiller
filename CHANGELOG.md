@@ -12,7 +12,8 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
   compiles each shader into NVIDIA's Vulkan shader cache. It never does this in games with anti-cheat or VAC, and
   never replaces a d3d9.dll that is already there, such as a mod's. A game that ships its own DXVK compiles on it as
   it is. "Compile DirectX 9 games through DXVK" in Settings is on by default. Turning it off takes SCSKiller's DXVK
-  out of the games again, and so does uninstalling SCSKiller.
+  out of the games again, and so does uninstalling SCSKiller. A 32-bit game that runs DirectX 9 or 11, such as Batman:
+  Arkham City, compiles its DirectX 9 mode, and its page says to play it with DirectX 11 off.
 
 ## [1.4.10] - 2026-12-09
 

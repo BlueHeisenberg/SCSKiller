@@ -49,20 +49,42 @@ public sealed class Dx9Reader : IEngineReader
         // the quick look stopped at its budget: the rest may hold them all, in a pack bigger than the files read first (The
         // Darkness II's are past 512 MB of smaller files). Read once per build: Detect's result is kept until the install changes
         if (found == 0 && read >= DetectBudget) Walk(game, detect: false, (_, _, _, _, _) => found++, () => found > 0, default);
-        // run by a DXVK and nothing to compile from its files: the Vulkan recording route (the carver's answer) is the game's
-        if (found == 0 && api == ApiDxvk) return null;
-        return new EngineInfo(Family, Dx9Engines.Name(game), null, api, false, found == 0 ? NoShaders : null);
+        // run by a DXVK and nothing to compile from its files: the Vulkan recording route (the carver's answer) is the game's;
+        // a game that also runs DirectX 11 with none: the carver's answer too
+        var both = AlsoD3D11(game);
+        if (found == 0 && (api == ApiDxvk || both)) return null;
+        return new EngineInfo(Family, Dx9Engines.Name(game), null, api, false, found == 0 ? NoShaders : null) { Note = both ? BothNote : null };
     }
 
-    /// <summary>"D3D9" for a game that runs on Direct3D 9 (CarvedReader.Api, or a Unity build's list), "D3D9 (DXVK)" when a
-    /// DXVK d3d9.dll is beside its exe; null for any other API (D3D9On12 is DirectX 12's).</summary>
+    /// <summary>The page's line for a game <see cref="AlsoD3D11"/> takes.</summary>
+    public const string BothNote = "This game also runs on DirectX 11, which SCSKiller can't compile for a 32-bit game: this compile is for "
+        + "its DirectX 9 mode, so play it with DirectX 11 turned off in its launcher or settings.";
+
+    /// <summary>A 32-bit game whose exe imports both d3d9.dll and d3d11.dll and runs either (Batman: Arkham City's launcher
+    /// switch): DirectX 11's compile takes no 32-bit game (ScsKiller.ThirtyTwoBitReason), so its DirectX 9 mode is the one
+    /// compiled.</summary>
+    public static bool AlsoD3D11(Game game)
+    {
+        if (!GameFiles.Is32Bit(game.ExePath)) return false;
+        try
+        {
+            var dlls = CarvedReader.PeImports(game.ExePath, out var agility);
+            return !agility && dlls.Contains("d3d9.dll", StringComparer.OrdinalIgnoreCase) && dlls.Contains("d3d11.dll", StringComparer.OrdinalIgnoreCase)
+                && !dlls.Contains("d3d12.dll", StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or BadImageFormatException or InvalidOperationException) { return false; }
+    }
+
+    /// <summary>"D3D9" for a game that runs on Direct3D 9 (CarvedReader.Api, or a Unity build's list), also a 32-bit one that
+    /// runs DirectX 11 too (<see cref="AlsoD3D11"/>), "D3D9 (DXVK)" when a DXVK d3d9.dll is beside its exe; null for any other
+    /// API (D3D9On12 is DirectX 12's).</summary>
     public static string? ApiOf(Game game)
     {
         string api;
         try { api = UnityReader.Find(game) != null ? new UnityReader().Detect(game)?.GraphicsApi ?? "" : CarvedReader.Api(game); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { return null; }
         var dxvk = DxvkBeside(game.ExePath);
-        return api.StartsWith(Api, StringComparison.Ordinal) || api == "Vulkan (DXVK)" && dxvk ? dxvk ? ApiDxvk : Api : null;
+        return api.StartsWith(Api, StringComparison.Ordinal) || api == "Vulkan (DXVK)" && dxvk || api == "D3D11" && AlsoD3D11(game) ? dxvk ? ApiDxvk : Api : null;
     }
 
     /// <summary>A DXVK d3d9.dll beside <paramref name="exe"/>: the game's own, the player's or <see cref="DxvkD3D9"/>'s.</summary>
