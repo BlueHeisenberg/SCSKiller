@@ -240,6 +240,7 @@ public sealed partial class ScsKiller : IScsKiller
             (Snowdrop.SnowdropReader.Family, new Snowdrop.SnowdropReader(dataDir)),
             (Frostbite.FrostbiteReader.Family, new Frostbite.FrostbiteReader(dataDir)),
             (CryEngine.CryEngineReader.Family, new CryEngine.CryEngineReader()),
+            (Dx9.Dx9Reader.Family, new Dx9.Dx9Reader()),   // before the carver, which only says "runs on DirectX 9"
             .. CarvedReader.Families.Select(f => (f, (IEngineReader)carved))]);
     }
 
@@ -554,6 +555,8 @@ public sealed partial class ScsKiller : IScsKiller
             maximumChanged |= value.RecordAntiCheatGames != Settings.RecordAntiCheatGames;   // GameState.RiskEligible
             maximumChanged |= value.CompileRayTracing != Settings.CompileRayTracing;
             maximumChanged |= value.HddMode != Settings.HddMode || !(value.HddDrives ?? []).SequenceEqual(Settings.HddDrives ?? []);   // off: the games never checked are read now
+            var dxvkOff = !value.Dx9Dxvk && Settings.Dx9Dxvk;
+            maximumChanged |= value.Dx9Dxvk != Settings.Dx9Dxvk;   // DirectX 9 games' status
             Store.SaveSettings(value);
             _settings = value;
             if (welcomed) AwaitsWelcome = false;
@@ -565,6 +568,9 @@ public sealed partial class ScsKiller : IScsKiller
                     if (riskOff)
                         try { RiskSwitchesOff(); }
                         catch (Exception e) { Log?.Report($"turning off the anti-cheat games' switches failed: {e.Message}"); }
+                    if (dxvkOff)
+                        try { RemoveDxvk(); }
+                        catch (Exception e) { Log?.Report($"taking DXVK out of the DirectX 9 games failed: {e.Message}"); }
                     lock (_refreshLock)
                         try
                         {
@@ -1715,6 +1721,9 @@ public sealed partial class ScsKiller : IScsKiller
             TakeOutNow(g, "VAC found");   // the command line doesn't reconcile
             rec = Store.LoadGame(g.Id);   // what the removal left
         }
+        // SCSKiller's DXVK in a folder anti-cheat turned up in since (an unfinished check isn't a sighting): out, as an install would refuse it
+        if (rec.Dxvk9Dll != null && (vac || antiCheat != AntiCheat.None && !_unknown.ContainsKey(g.Id)) && TakeOutDxvk(g.Id, g.Name, vac ? "VAC found" : "anti-cheat found"))
+            rec = Store.LoadGame(g.Id);
         // anti-cheat seen: off the AGS app-name path for good (a risk session is let through separately, AgsEligible). VAC isn't
         // latched: AgsEligible checks it live, and Vac.Is also counts a Steam game whose data can't be read at that moment
         var sighted = antiCheat != AntiCheat.None && !_unknown.ContainsKey(g.Id);   // a check that didn't finish isn't a sighting
@@ -1863,8 +1872,9 @@ public sealed partial class ScsKiller : IScsKiller
             Readiness.Unsupported => (GameStatus.Unsupported, check.Reason),
             _ when SourceNotReady(g, engine, out startFirst) is { } why => (GameStatus.Unsupported, why),
             _ when SandboxCompileOff(g) is { } why => (GameStatus.Unsupported, why),
-            // the 64-bit warm fills the 64-bit driver's cache, a 32-bit game reads another
-            _ when GameFiles.Is32Bit(g.ExePath) => (GameStatus.Unsupported, ThirtyTwoBitReason),
+            _ when Dx9Blocked(g, engine, antiCheat, vac) is { } why => (GameStatus.Unsupported, why),
+            // the 64-bit warm fills the 64-bit driver's cache, a 32-bit game reads another (DirectX 9's warm comes in both)
+            _ when GameFiles.Is32Bit(g.ExePath) && !Dx9.Dx9Reader.Is(engine) => (GameStatus.Unsupported, ThirtyTwoBitReason),
             // beside an anti-cheat its cache file is learned only in a session at the user's own risk
             _ when AmdVkUnlearned(rec, engine) => (GameStatus.NeedsRecording, antiCheat != AntiCheat.None ? AmdVkAntiCheatReason : AmdVkStartOnceReason),
             _ when CantReach(g, rec, gpuNow, engine) => (GameStatus.Unsupported, CantReachReason),
@@ -9349,7 +9359,7 @@ public sealed partial class ScsKiller : IScsKiller
         return Outside(p.Pid, roots) && Outside(pid, roots) && (SameBytes(path, warm) || Path.GetDirectoryName(warm) is { } bin
             && (SameBytes(path, Path.Combine(bin, Replayer)) || Path.GetDirectoryName(bin) is { } up && SameBytes(path, Path.Combine(up, Replayer))));
 
-        static bool IsWarm((int Pid, int Parent, string Exe) w) => w.Exe.Equals("scskiller_warm.exe", GameFiles.Names);
+        static bool IsWarm((int Pid, int Parent, string Exe) w) => w.Exe.Equals("scskiller_warm.exe", GameFiles.Names) || w.Exe.Equals("scskiller_warm9.exe", GameFiles.Names);
 
         static bool Staged(string games, string path) => GameFiles.Inside(games, path, GameFiles.Names)
             && Path.GetRelativePath(games, path).Split(Path.DirectorySeparatorChar) is [_, var work, var stage, _, ..]
@@ -10479,6 +10489,17 @@ public sealed partial class ScsKiller : IScsKiller
             try
             {
                 var rec = store.LoadGame(id);
+                // DXVK's d3d9.dll by its hash: a copy the user replaced since stays. A running game holds it, the delete fails and says so
+                if (rec.Dxvk9Dll is { } dxvk && !Late())
+                {
+                    if (Dx9.DxvkD3D9.Remove(dxvk, out var held))
+                    {
+                        rec.Dxvk9Dll = null;
+                        store.SaveGame(id, rec);
+                        Log($"{id}: DXVK's d3d9.dll taken out of {Path.GetDirectoryName(dxvk)}");
+                    }
+                    else Log($"{id}: DXVK's d3d9.dll left in {Path.GetDirectoryName(dxvk)}: {held}");
+                }
                 // a move's old folder, or an offline session's whose files went first, may still hold the data files
                 if ((rec.RecorderExe ?? rec.RecorderMoveFrom ?? rec.OfflineSession?.Exe) is not { } exe) continue;
                 var dir = Path.GetDirectoryName(exe)!;
@@ -11887,7 +11908,7 @@ public sealed partial class ScsKiller : IScsKiller
             // prepared once, for the plan and for the warm: the planner reads the recorded shaders' bytes too
             bool prepared = false, reused = false;
             TopUp? topUp = null, toppedUp = null;   // what the first Materialize leaves out, and what one that did left out
-            TopUp? TopUpNow() => !rtOnly && _planner is Planner && rec.Plan is { } p && p.Platform != VulkanPlan.Platform
+            TopUp? TopUpNow() => !rtOnly && _planner is Planner && rec.Plan is { } p && p.Platform != VulkanPlan.Platform && p.Platform != Dx9.Dx9Plan.Platform
                 && rec.StoppedCreated is not { Folded: false } && FullReplayReason(game, rec, engine, Snapshot(), compiling: true) == null
                 && CompiledItems.Load(Path.Combine(Store.GameDir(id), CompiledItems.File)) is { } done && ColdAgain(id, rec) is { } again ? new TopUp(done, again) : null;
             Recording? recording = null;
@@ -12209,6 +12230,8 @@ public sealed partial class ScsKiller : IScsKiller
 
             advanced.Restart();   // planning and the question weren't a warm standing still
             Stage(QueueStage.Warming);
+            // the game runs on what the warm compiles through; before the warm's variables, which follow where its DXVK reads
+            if (rec.Plan?.Platform == Dx9.Dx9Plan.Platform) PlaceDxvk(game, id, rec);
             // Attribution: the driver-cache files a process named like the game (the staged warm) has open, sampled on its own
             // task while the warm runs (back to back until found, then every few seconds), never in the progress callback: a
             // sample opens every cache file (measured 6-10 s on a 42 GB NVIDIA cache), and progress lines queued up behind it.
@@ -12356,7 +12379,7 @@ public sealed partial class ScsKiller : IScsKiller
                 if (rec.ResumeAt > 0 && (keyResume || rec.ResumeWork != null && rec.ResumeWork != workOrder))
                 {
                     keyResume = !vulkan && workOrder != null && carefulPasses == 0 && !aftermath
-                        && !File.Exists(Path.Combine(work, VulkanPlan.WorkFile));
+                        && !File.Exists(Path.Combine(work, VulkanPlan.WorkFile)) && !Dx9.Dx9Plan.IsWork(work);
                     if (!keyResume)
                     {
                         Log?.Report(afterRtOnly ? $"{game.Name}: the ray tracing only compile's pipelines are compiled again with the rest: starting over"
@@ -12584,7 +12607,7 @@ public sealed partial class ScsKiller : IScsKiller
                     try
                     {
                         // a killed process names nothing it didn't create
-                        if (rec.ResumeAt == 0 || result.Unnamed || vulkan || carefulPasses > 0 || File.Exists(Path.Combine(work, VulkanPlan.WorkFile)))
+                        if (rec.ResumeAt == 0 || result.Unnamed || vulkan || carefulPasses > 0 || File.Exists(Path.Combine(work, VulkanPlan.WorkFile)) || Dx9.Dx9Plan.IsWork(work))
                         {
                             File.Delete(resumeFile);
                             return;
@@ -12614,7 +12637,7 @@ public sealed partial class ScsKiller : IScsKiller
                 {
                     if (!KeepsD3DSCache() || vulkan || carefulPasses > 0 || driverId == null || indexed == null || result.Unnamed
                         || aftermathUsed != null || result.AftermathDropped || delivery != null || compiled != null && !stoppedUsed || !ColdWarm(rec, driverId)
-                        || File.Exists(Path.Combine(work, VulkanPlan.WorkFile))) return;
+                        || File.Exists(Path.Combine(work, VulkanPlan.WorkFile)) || Dx9.Dx9Plan.IsWork(work)) return;
                     var key = new StoppedCreated(driverId, indexed, exe, layer?.Fingerprint, ags);
                     try
                     {
@@ -14617,7 +14640,7 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>The folders a warm writes, links followed (a cache moved to another drive with a junction): the driver's cache
     /// for its API, the D3DSCache root its staged exe's folder goes in (DirectX on Windows), and its work folder. A DirectX
-    /// warm also writes the Vulkan cache through the game's DXVK and in Steam's first-run replay.</summary>
+    /// warm also writes the Vulkan cache through the game's DXVK and in Steam's first-run replay, a DirectX 9 one (Dx9Plan) through DXVK alone.</summary>
     string[] WarmDirs(Game g, string work, WarmOptions o, PlanStats? plan)
     {
         var vk = VulkanPlan.CachePath(o.CacheEnv, Vendor.Vendor)
@@ -14630,7 +14653,7 @@ public sealed partial class ScsKiller : IScsKiller
                 AmdAppCache amd => [dx12 ? amd.DxcDir : null, dx11 ? amd.DxDir : null],
                 IntelAppCache intel => [intel.Dir],
                 _ => Array.Empty<string?>(),
-            }, Warmer.DxvkDll(OwnDriver, g.ExePath, o.CacheEnv != null) != null || File.Exists(Path.Combine(work, VulkanPlan.WorkFile)) ? vk : null];
+            }, Warmer.DxvkDll(OwnDriver, g.ExePath, o.CacheEnv != null) != null || File.Exists(Path.Combine(work, VulkanPlan.WorkFile)) || Dx9.Dx9Plan.IsWork(work) ? vk : null];
         if (cache.All(d => d == null)) cache = [LocalAppData];
         var d3ds = OperatingSystem.IsWindows() && !o.Vulkan ? Path.Combine(LocalAppData, "D3DSCache") : null;
         return [.. cache.Append(d3ds).Append(work).OfType<string>().Select(d => GameFiles.FinalPath(d) ?? d).Distinct(StringComparer.OrdinalIgnoreCase)];

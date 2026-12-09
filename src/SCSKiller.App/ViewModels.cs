@@ -1838,6 +1838,7 @@ public sealed class SettingsVm : Bindable
 
     public bool? MaximumPlans { get => S.MaximumPlans; set { if (value is { } v && v != S.MaximumPlans) S = S with { MaximumPlans = v }; } }
     public bool? CompileRayTracing { get => S.CompileRayTracing; set { if (value is { } v && v != S.CompileRayTracing) S = S with { CompileRayTracing = v }; } }
+    public bool? Dx9Dxvk { get => S.Dx9Dxvk; set { if (value is { } v && v != S.Dx9Dxvk) S = S with { Dx9Dxvk = v }; } }
     public bool? ShareRecordings { get => S.ShareRecordings; set { if (value is { } v && v != S.ShareRecordings) S = S with { ShareRecordings = v }; } }
     public bool? ShareDiagnostics { get => S.ShareDiagnostics; set { if (value is { } v && v != S.ShareDiagnostics) S = S with { ShareDiagnostics = v }; } }
     public bool? ActiveCheck { get => Core.App.ActiveCheck.Allowed(S); set { if (value is { } v && v != Core.App.ActiveCheck.Allowed(S)) S = Core.App.ActiveCheck.Answered(S, v); } }

@@ -682,14 +682,14 @@ public sealed partial class ScsKiller
         }
         : new(StringComparer.OrdinalIgnoreCase) { ["AMD_VK_USE_PIPELINE_CACHE"] = "1", ["AMD_VK_PIPELINE_CACHE_PATH"] = dir, ["AMD_VK_PIPELINE_CACHE_FILENAME"] = SteamGlAppName };
 
-    /// <summary>On Windows, for a Steam game with DXVK's d3d11.dll: Steam's folder of its app that this vendor's Vulkan cache
+    /// <summary>On Windows, for a Steam game with DXVK's d3d11.dll (or d3d9.dll, Dx9.DxvkD3D9): Steam's folder of its app that this vendor's Vulkan cache
     /// variable names. Steam sets it for every launch, so the game's DXVK reads that folder's cache, keyed on the app alone
     /// (measured). Null otherwise. ponytail: a launch from outside Steam reads the vendor's own cache instead, record #cache
     /// for D3D11 games if those need covering too.</summary>
     string? DxvkSteamDir(Game g)
     {
         if (!OperatingSystem.IsWindows() || VulkanPlan.SteamCache(OwnDriver) is not (_, { } tail) || SteamGlCache(g) is not { } dir
-            || Warmer.DxvkDll(OwnDriver, g.ExePath, steam: true) == null) return null;
+            || Warmer.DxvkDll(OwnDriver, g.ExePath, steam: true) == null && Dx9.DxvkD3D9.Of(g.ExePath) is not (Dx9.DxvkD3D9.Kind.Ours or Dx9.DxvkD3D9.Kind.OtherDxvk)) return null;
         for (var up = tail.Length; up > 1; up--) dir = Path.GetDirectoryName(dir)!;
         return dir;
     }

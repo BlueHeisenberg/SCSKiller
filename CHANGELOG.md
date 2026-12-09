@@ -4,6 +4,16 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**New on Windows**
+
+- DirectX 9 games compile on NVIDIA. SCSKiller reads the game's DirectX 9 shaders from its files, packed or compressed
+  ones included, from engines such as Unreal Engine 2 and 3, Source, Gamebryo, Unity, XNA and MT Framework. It then
+  switches the game to DXVK (Vulkan) by putting DXVK's d3d9.dll beside its exe, and compiles each shader into NVIDIA's
+  Vulkan shader cache. It never does this in games with anti-cheat or VAC, and never replaces a d3d9.dll that is
+  already there, such as a mod's. A game that ships its own DXVK compiles on it as it is. "Compile DirectX 9 games
+  through DXVK" in Settings is on by default. Turning it off takes SCSKiller's DXVK out of the games again, and so does
+  uninstalling SCSKiller.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**

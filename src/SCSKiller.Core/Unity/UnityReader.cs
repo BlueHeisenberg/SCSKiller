@@ -227,6 +227,32 @@ public sealed class UnityReader : IEngineReader
         cls == ComputeShaderClass ? Dxbc.Containers(obj).Select(c => c.Container)
         : ShaderBlob(obj)?.SelectMany(b => Dxbc.Containers(b).Select(c => c.Container));
 
+    /// <summary>The Direct3D 9 segments of every Shader object under <paramref name="data"/> (a build for DirectX 9, up to Unity
+    /// 2017), decompressed, with where each is (its object and its index among the object's d3d9 segments), for
+    /// <see cref="Dx9.Dx9Reader"/> to carve.</summary>
+    internal static IEnumerable<(string Path, string? Node, long Start, long Size, int Segment, byte[] Bytes)> D3D9Segments(string data, CancellationToken ct)
+    {
+        foreach (var src in Sources(data, onlyManagers: false))
+            using (src)
+                foreach (var o in src.File.Objects.Where(o => o.ClassId == ShaderClass))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    List<byte[]>? segs;
+                    try { segs = ShaderBlob(src.Read(o.Start, (int)o.Size), D3D9Platform); }
+                    catch (Exception e) when (e is IOException or InvalidDataException) { continue; } // a bad bundle block
+                    for (var i = 0; i < (segs?.Count ?? 0); i++) yield return (src.Path, src.Node, o.Start, o.Size, i, segs![i]);
+                }
+    }
+
+    /// <summary>One segment of <see cref="D3D9Segments"/> read again; null when its object no longer has it.</summary>
+    internal static byte[]? D3D9Segment(string path, string? node, long start, long size, int segment)
+    {
+        using var src = Open(path, node);
+        if (src == null) return null;
+        try { return ShaderBlob(src.Read(start, (int)size), D3D9Platform) is { } segs && segment < segs.Count ? segs[segment] : null; }
+        catch (Exception e) when (e is IOException or InvalidDataException) { return null; }
+    }
+
     /// <summary>One serialized file, loose or a node of <paramref name="In"/>; disposing it closes <paramref name="Owner"/>.</summary>
     public sealed record Source(string Path, string? Node, SerializedFile File, ReadAt Read, Bundle? In, IDisposable? Owner) : IDisposable
     {
