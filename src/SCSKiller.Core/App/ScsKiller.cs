@@ -7090,9 +7090,9 @@ public sealed partial class ScsKiller : IScsKiller
     internal static bool RecorderCrashes(Game g) => g.Id is "steam:3357650" or "steam:700330"
         || NoRecorderExes.Contains(Path.GetFileNameWithoutExtension(g.ExePath) is var n && n.EndsWith("_Plus", StringComparison.OrdinalIgnoreCase) && n.StartsWith("AC", StringComparison.OrdinalIgnoreCase) ? n[..^5] : n);
 
-    // Assassin's Creed Shadows, Mirage, Black Flag Resynced (the exes Steam launches) and SCP: Secret Laboratory (any dx*.dll) don't start with it,
+    // Assassin's Creed Shadows and Mirage (the exes Steam launches) and SCP: Secret Laboratory (any dx*.dll) don't start with it,
     // and Zenless Zone Zero (Steam and HoYoPlay) closes itself with its client "running abnormally"
-    static readonly HashSet<string> NoRecorderExes = new(["PRAGMATA", "ACShadows", "ACMirage", "ACBlackFlag", "SCPSL", "ZenlessZoneZero"], StringComparer.OrdinalIgnoreCase);   // _Plus: the Ubisoft+ build
+    static readonly HashSet<string> NoRecorderExes = new(["PRAGMATA", "ACShadows", "ACMirage", "SCPSL", "ZenlessZoneZero"], StringComparer.OrdinalIgnoreCase);   // _Plus: the Ubisoft+ build
 
 
     // RE Requiem may not start with it: never armed by "Record in all compatible games", only by the game's own switch

@@ -5,6 +5,7 @@
 // After FakeNext_Layer it is a layer like ReShade as dxgi.dll instead: see there.
 // Never shipped (build/publish.ps1 copies named files only); `selftest chain` loads it.
 #include <windows.h>
+#include <bcrypt.h>
 #define D3D12CreateDevice D3D12CreateDevice_h  // d3d12.h declares it without dllexport
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -15,6 +16,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#pragma comment(lib, "bcrypt.lib")
 
 static LONG g_calls;
 static std::string g_ps;
@@ -646,6 +649,9 @@ static bool g_nv_at_exit;
 extern "C" __declspec(dllexport) void WINAPI FakeNext_NvAtExit() { g_nv_at_exit = true; }
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
     wchar_t mode[8], me[MAX_PATH];
+    // `selftest attachlock`: steamclient64.dll's attach, which draws random bytes from bcrypt under the loader lock
+    if (UCHAR b[16]; reason == DLL_PROCESS_ATTACH && GetEnvironmentVariableW(L"SCSKILLER_SELFTEST_ATTACHLOCK", mode, 8))
+        return Sleep(200), BCryptGenRandom(nullptr, b, sizeof b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
     if (reason == DLL_PROCESS_ATTACH && GetEnvironmentVariableW(L"SCSKILLER_SELFTEST_OPTI", mode, 8) && GetModuleFileNameW(self, me, MAX_PATH) &&
         wcsrchr(me, L'\\') && !_wcsicmp(wcsrchr(me, L'\\') + 1, L"dxgi.dll")) {
         g_self = self, g_opti_wrap = !wcscmp(mode, L"wrap"), g_opti_fg = !wcsncmp(mode, L"fg", 2);
