@@ -101,8 +101,11 @@ public static class Format
 
     /// <summary>"Carved DXBC", "Unity 2022.3.10"; just the family (or <paramref name="family"/>) when the reader found no
     /// version: Carved and FromSoft say "-", Unity "?".</summary>
-    public static string Engine(EngineInfo e, string? family = null) =>
-        e.Version is "" or "-" or "?" ? family ?? e.Family : $"{family ?? e.Family} {e.Version}";
+    public static string Engine(EngineInfo e, string? family = null)
+    {
+        family ??= e.Family == Genshin.GenshinReader.Family ? "Unity" : e.Family;   // Genshin Impact: its Unity version, as other Unity games
+        return e.Version is "" or "-" or "?" ? family : $"{family} {e.Version}";
+    }
 
     public const string MergingStage = "Handing the compile to the game's cache";
     public const string WritingStage = "Finishing: writing into the game's cache";
@@ -199,7 +202,7 @@ public static class Format
             GameStatus.Ready when Has("ray-traced effects aren't compiled") => !s.AnyAntiCheat || s.RiskEligible || s is { AntiCheatUnfinished: true, Vac: false } ? "Ray tracing not compiled" : "Ray tracing not compiled, contains anti-cheat",
             GameStatus.Ready when Has(ScsKiller.RtUnseenNote) => "No ray tracing seen while recording",
             GameStatus.Ready when Has(ScsKiller.RtInlineNote) => "Path tracing needs a recording",
-            GameStatus.Ready when s.Engine?.KeyMissing == true => Sentence(ScsKiller.KeyForFullCoverage),
+            GameStatus.Ready when s.Engine?.KeyMissing == true => Sentence(ScsKiller.KeyNoteOf(s.Engine)),
             GameStatus.Ready when ScsKiller.IsPartial(s.Plan) => "Partly covered",
             GameStatus.Ready when Has(Planning.Planner.UntestedNote) => "Not tested on this engine version",
             GameStatus.Ready when Has("for DirectX 12, ") && s.RecorderSkip != ScsKiller.SkipCrashes => !s.AnyAntiCheat || s.RiskEligible || s is { AntiCheatUnfinished: true, Vac: false } ? "DirectX 11, DirectX 12 needs a recording" : "DirectX 11 only, contains anti-cheat",
@@ -256,7 +259,7 @@ public static class Format
     public static string Sentence(string t) => t.Length > 0 ? char.ToUpperInvariant(t[0]) + t[1..] : t;
     /// <summary>A status clause and the next one as two sentences; <paramref name="first"/> alone without a next.</summary>
     /// <summary>" · needs the game's AES key for full coverage" for a game whose files are partly encrypted, else "".</summary>
-    public static string KeyNote(GameState s) => s.Engine?.KeyMissing == true ? " · " + ScsKiller.KeyForFullCoverage : "";
+    public static string KeyNote(GameState s) => s.Engine?.KeyMissing == true ? " · " + ScsKiller.KeyNoteOf(s.Engine) : "";
 
     public static string Then(string first, string? next) => string.IsNullOrEmpty(next) ? first : first + (first.EndsWith('.') ? " " : ". ") + Sentence(next);
     static string InDb(string reason) => reason.Contains(ScsKiller.InDbSupportersNote, StringComparison.OrdinalIgnoreCase) ? ScsKiller.InDbSupportersNote : ScsKiller.InDbNote;

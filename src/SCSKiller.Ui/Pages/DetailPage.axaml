@@ -141,6 +141,8 @@
                         <Button Content="Change AES key" Click="OnChangeAesKey" IsVisible="{Binding CanChangeAesKey}" />
                         <Button Content="Remove AES key" Click="OnRemoveAesKey" IsVisible="{Binding HasAesKey}" />
                         <Button Content="Set game key" Click="OnSetGameKey" IsVisible="{Binding NeedsGameKey}" Classes="accent" />
+                        <Button Content="Set HoYoverse keys" Click="OnSetHoyoKeys" IsVisible="{Binding NeedsHoyoKeys}" Classes="accent" />
+                        <Button Content="Remove HoYoverse keys" Click="OnRemoveHoyoKeys" IsVisible="{Binding HasHoyoKeys}" />
                         <!-- this font draws its glyph smaller: 18 px for WinUI's 14, and 2 px less padding keeps the button 38 wide -->
                         <Button Click="OnRefreshGame" IsEnabled="{Binding CanRefresh}" AutomationProperties.Name="Refresh" Padding="9,5,9,6"
                                 ToolTip.Tip="Re-read this game's cache size, recording and last session" VerticalAlignment="Stretch">

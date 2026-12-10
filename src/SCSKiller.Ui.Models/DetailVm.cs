@@ -87,7 +87,7 @@ public sealed class DetailVm(string id) : Bindable
         _ when ScsKiller.IsPartlyCompiled(s) => ScsKiller.RefusedNote(s) + ". An SCSKiller update could fix it",
         GameStatus.Warmed when ScsKiller.IsPartlyWarmed(s) => s.StatusReason,
         GameStatus.Warmed => (Partial || RtAfter || KeyMissing ? "" : "cache complete, ") + $"compiled for {(ScsKiller.BothApis(s.Plan) ? "DirectX 11 and DirectX 12, for " : "")}driver {s.WarmedDriverVersion}" + (s.WarmedAt is { } t ? $" on {t.LocalDateTime:g}" : "")
-            + (RtAfter ? ". " + Sentence(ScsKiller.RtAfterRecordingNote) : "") + (KeyMissing ? ". " + Sentence(ScsKiller.KeyForFullCoverage) : ""),
+            + (RtAfter ? ". " + Sentence(ScsKiller.RtAfterRecordingNote) : "") + (KeyMissing ? ". " + Sentence(ScsKiller.KeyNoteOf(s.Engine)) : ""),
         // a cache here: played since a clear or a stopped compile; then the planner's note when the row has one to say
         GameStatus.Ready => (s.CompileFailed ? "the last compile failed" + (s.CompileFailedWhy is { } why ? ". " + Sentence(why.TrimEnd('.')) : "")
             : s.CacheOnDisk > 0 ? $"not fully compiled yet: {Format.Bytes(s.CacheOnDisk)} of it is in the driver cache"
@@ -105,6 +105,9 @@ public sealed class DetailVm(string id) : Bindable
     public bool HasAesKey => Host.Core.HasEncryptionKey(id);
     public bool CanChangeAesKey => HasAesKey && !NeedsAesKey;
     public bool NeedsGameKey => ScsKiller.NeedsGameKey(s);
+    public bool NeedsHoyoKeys => ScsKiller.NeedsHoyoKeys(s);
+    public bool HasHoyoKeys => ScsKiller.HasHoyoKeys(s);
+    public const string RemoveHoyoKeysNote = "The keys are deleted from this PC, for Genshin Impact, Honkai: Star Rail and Zenless Zone Zero alike. The compiled cache stays. Until they're set again, the next compile plans only the shaders outside the games' encrypted asset files.";
     public bool NeedsFileKey => ScsKiller.NeedsFileKey(s);
     public bool RecordsWithoutKey => ScsKiller.RecordsWithoutKey(s);
     public const string RemoveAesKeyNote = "The key is deleted from this PC. The compiled cache stays. The next compile plans without the shaders the key unlocked, and if the game's exe holds the key, SCSKiller finds it again.";

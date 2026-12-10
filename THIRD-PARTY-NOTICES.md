@@ -65,6 +65,7 @@ SCSKiller's own licence: GPL-3.0-or-later (LICENSE), with an additional permissi
 | SPIRV-Headers (in fossilize-replay.exe) | 49654312 (source) | MIT | Copyright (c) 2015-2024 The Khronos Group Inc. | https://github.com/KhronosGroup/SPIRV-Headers | [L38](#l38) |
 | SPIRV-Tools (in the Linux fossilize-replay) | d7ca4efb (source) | Apache-2.0 | Copyright 2015-2017 The Khronos Group Inc., 2016-2017 Google Inc., 2017 LunarG Inc., 2016-2018 Valve Corporation, 2017-2018 Pierre Moreau | https://github.com/KhronosGroup/SPIRV-Tools | [L4](#l4) |
 | dirent (in fossilize-replay.exe, scskiller_warm.exe, VkLayer_scskiller.dll) | c885633e (source) | MIT | Copyright (c) 1998-2019 Toni Ronkko | https://github.com/tronkko/dirent | [L39](#l39) |
+| AnimeStudio (Blb3, ENCR and Mr0k decryption, ported in src/SCSKiller.Core/Genshin and StarRail) | 2026-11-14 (source) | MIT | Copyright (c) 2016 Radu, 2016-2020 Perfare, 2022-2024 Razmoth, 2024-2026 Escartem | https://github.com/Escartem/AnimeStudio | [L44](#l44) |
 
 ### Notes
 
@@ -1993,6 +1994,37 @@ Used by: Tmds.DBus.Protocol
 MIT License
 
 Copyright Tom Deseyn
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### L44
+
+Used by: AnimeStudio
+
+```text
+MIT License
+
+Copyright (c) 2016 Radu
+Copyright (c) 2016-2020 Perfare
+Copyright (c) 2022-2024 Razmoth
+Copyright (c) 2024-2026 Escartem
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
