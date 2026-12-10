@@ -4,6 +4,14 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Added**
+
+- Windows: Genshin Impact (DirectX 11): its shaders are read from its encrypted .blk asset blocks, including the hotfix
+  blocks it downloads, so they can be compiled without a recording. Each block file is indexed once; a game update
+  scans only the new or changed ones. No HoYoverse key ships with SCSKiller: the game page's "Set HoYoverse keys" takes
+  the user's own key file, checks it against the game's files and keeps it on this PC; "Remove HoYoverse keys" deletes
+  it. Without it only the shaders outside the encrypted files compile.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**
