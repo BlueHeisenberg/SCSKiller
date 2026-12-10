@@ -224,7 +224,7 @@ public sealed partial class ScsKiller : IScsKiller
         dataDir ??= AppStore.DefaultDir;
         var carved = new CarvedReader();
         return new EngineReaders([("Unreal", new UnrealReader(dataDir)), (FromSoftReader.Family, new FromSoftReader(dataDir)),
-            (Genshin.GenshinReader.Family, new Genshin.GenshinReader(dataDir)), (UnityReader.Family, new UnityReader()), (ReEngine.ReEngineReader.Family, new ReEngine.ReEngineReader(dataDir)),
+            (Genshin.GenshinReader.Family, new Genshin.GenshinReader(dataDir)), (UnityReader.Family, new Hoyo.HoyoUnityReader(new UnityReader(), dataDir)), (ReEngine.ReEngineReader.Family, new ReEngine.ReEngineReader(dataDir)),
             (RedEngine.RedEngineReader.Family, new RedEngine.RedEngineReader()), (Dagor.DagorReader.Family, new Dagor.DagorReader()), (Northlight.NorthlightReader.Family, new Northlight.NorthlightReader()),
             (Source2.Source2Reader.Family, new Source2.Source2Reader()), (Rage.RageReader.Family, new Rage.RageReader()),
             (NaughtyDog.NaughtyDogReader.Family, new NaughtyDog.NaughtyDogReader()),
@@ -2494,7 +2494,7 @@ public sealed partial class ScsKiller : IScsKiller
         var (stored, previous, why) = Hoyo.HoyoKeys.Save(text);
         if (!stored) return (false, [why ?? KeyRefused]);
         if (!Hoyo.HoyoKeys.Has(section)) { Hoyo.HoyoKeys.Restore(previous); return (false, [$"it has no '{section}' keys, the ones this game needs{(why != null ? $" ({why})" : "")}"]); }
-        if ((section == Hoyo.HoyoKeys.Blb3Section ? Genshin.GenshinReader.Probe(game) : null) is { } fails)
+        if ((section == Hoyo.HoyoKeys.Blb3Section ? Genshin.GenshinReader.Probe(game) : Hoyo.HoyoUnityReader.Probe(game)) is { } fails)
         {
             Hoyo.HoyoKeys.Restore(previous);
             return (false, [$"{KeyRefused}: {fails}"]);

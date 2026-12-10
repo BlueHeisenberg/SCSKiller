@@ -36,6 +36,7 @@ public static class HoyoKeys
     public static string? SectionOf(Game game) => Path.GetFileName(game.ExePath).ToLowerInvariant() switch
     {
         "genshinimpact.exe" or "yuanshen.exe" => Blb3Section,
+        "starrail.exe" => Mr0kSection,
         _ => null,
     };
 
