@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using SCSKiller.Core.App;
 using SCSKiller.Ui.Controls;
 using SCSKiller.Ui.Models;
@@ -19,6 +20,33 @@ static class AesKeyDialog
         var key = (box.Text ?? "").Trim();
         (bool Stored, IReadOnlyList<string> Refused) result;
         try { result = await Task.Run(() => Host.Core.SetEncryptionKey(id, key)); }   // opens the game's files
+        catch (Exception ex) { result = (false, [ex.Message]); }
+        if (result.Refused.Count > 0) await App.ShowAsync(Refused(result.Stored, result.Refused));
+        return result.Stored;
+    }
+
+    /// <summary>The HoYoverse keys (Genshin Impact, Honkai: Star Rail, Zenless Zone Zero): the user picks hoyoverse-keys.json in
+    /// the file picker; it's checked against this game's asset files and kept on this PC for the three games. True once stored.</summary>
+    public static async Task<bool> PickHoyoAsync(string id)
+    {
+        string? path;
+        try
+        {
+            var picked = await App.Main.StorageProvider.OpenFilePickerAsync(new()
+            {
+                Title = "Select hoyoverse-keys.json", AllowMultiple = false,
+                FileTypeFilter = [new("HoYoverse keys (.json)") { Patterns = ["*.json"] }],
+            });
+            path = picked.FirstOrDefault()?.TryGetLocalPath();
+        }
+        catch (Exception ex)
+        {
+            await App.ShowAsync(new ContentDialog { Title = "Couldn't open the file picker", Content = ex.Message, CloseButtonText = "OK" });
+            return false;
+        }
+        if (path == null) return false;   // cancelled
+        (bool Stored, IReadOnlyList<string> Refused) result;
+        try { result = await Task.Run(() => Host.Core.SetHoyoKeys(id, path)); }   // reads the file, opens the game's asset files
         catch (Exception ex) { result = (false, [ex.Message]); }
         if (result.Refused.Count > 0) await App.ShowAsync(Refused(result.Stored, result.Refused));
         return result.Stored;

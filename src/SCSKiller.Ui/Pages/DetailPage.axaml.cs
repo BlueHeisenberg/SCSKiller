@@ -137,6 +137,25 @@ public sealed partial class DetailPage : UserControl, INavigable
         vm.RefreshGame();
     }
 
+    async void OnSetHoyoKeys(object? _, RoutedEventArgs __)
+    {
+        var vm = Vm;
+        if (await AesKeyDialog.PickHoyoAsync(vm.Row.Id)) vm.RefreshGame();
+    }
+
+    async void OnRemoveHoyoKeys(object? _, RoutedEventArgs __)
+    {
+        var vm = Vm;
+        var dialog = new ContentDialog
+        {
+            Title = "Remove the HoYoverse keys?", PrimaryButtonText = "Remove", CloseButtonText = "Cancel",
+            Content = new TextBlock { Text = DetailVm.RemoveHoyoKeysNote, TextWrapping = TextWrapping.Wrap },
+        };
+        if (await App.ShowAsync(dialog) != ContentDialogResult.Primary) return;
+        await Task.Run(Host.Core.RemoveHoyoKeys);
+        vm.RefreshGame();
+    }
+
     async void OnSetGameKey(object? _, RoutedEventArgs __)
     {
         var vm = Vm;

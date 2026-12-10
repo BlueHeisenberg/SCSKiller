@@ -802,6 +802,10 @@ public interface IScsKiller
     /// stored locally only (never in plans, logs or anything shared). Refused: the other lines and why, never their text.
     /// Stored: call RescanAsync afterwards.</summary>
     (bool Stored, IReadOnlyList<string> Refused) SetEncryptionKey(string gameId, string key);
+    /// <summary>The HoYoverse keys for Genshin Impact, Honkai: Star Rail and Zenless Zone Zero (ScsKiller.SetHoyoKeys): one key
+    /// file for the three games.</summary>
+    (bool Stored, IReadOnlyList<string> Refused) SetHoyoKeys(string gameId, string given) => (false, ["not available here"]);
+    void RemoveHoyoKeys() { }
 
     /// <summary>An Unreal game has a stored AES key (the user's, or one found in its exe).</summary>
     bool HasEncryptionKey(string gameId);
