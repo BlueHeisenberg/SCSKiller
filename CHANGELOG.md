@@ -13,6 +13,8 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
   it. Without it only the shaders outside the encrypted files compile.
 - Windows: Honkai: Star Rail (DirectX 11): its shaders are read from its encrypted .block asset files and hotfixes, as
   for Genshin Impact, with the same key file.
+- Windows: Zenless Zone Zero (DirectX 11): its shaders are read from its encrypted .blk asset files and hotfixes, as for
+  Genshin Impact, with the same key file. HoYoPlay games start from their own exe.
 
 ## [1.4.10] - 2026-12-09
 

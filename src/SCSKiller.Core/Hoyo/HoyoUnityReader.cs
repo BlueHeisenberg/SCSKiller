@@ -8,6 +8,7 @@ using SCSKiller.Core.Carved;
 using SCSKiller.Core.Games;
 using SCSKiller.Core.Genshin;
 using SCSKiller.Core.StarRail;
+using SCSKiller.Core.Zenless;
 using SCSKiller.Core.Unreal;
 using static SCSKiller.Core.Unity.UnityFiles;
 
@@ -15,8 +16,10 @@ namespace SCSKiller.Core.Hoyo;
 
 /// <summary>The Unity reader, plus the asset blocks of HoYoverse's Unity 2019.4 games, which it doesn't open.
 ///   - Honkai: Star Rail: StarRail_Data\StreamingAssets\Asb\Windows\*.block (and Persistent\Asb\Windows, its hotfixes), ENCR bundles (<see cref="Encr"/>), Shader objects
-///     in HoYoverse's per-platform layout (<see cref="StarRailShader"/>).
-/// A Unity 2019.4 player the Unity reader already detects (anti-cheat, its API) and reads the loose files of. For
+///     in HoYoverse's per-platform layout (<see cref="StarRailShader"/>);
+///   - Zenless Zone Zero: ZenlessZoneZero_Data\StreamingAssets\Blocks\*.blk (and Persistent\Blocks, its hotfixes), mhy1 bundles (<see cref="Mhy1"/>), Shader objects
+///     in Unity's own layout with HoYoverse's DirectX 12 platform beside D3D11's (<see cref="ZenlessShader"/>: D3D11 only).
+/// Both are Unity 2019.4 players the Unity reader already detects (anti-cheat, its API) and reads the loose files of. For
 /// every other Unity game this is the Unity reader unchanged.
 /// The block scan is incremental, as the Genshin reader's: which objects of which bundle are shaders is kept per file
 /// (path, size, write time) in &lt;data&gt;\&lt;game&gt;\, so after a game update only the new or changed files are scanned.</summary>
@@ -38,6 +41,8 @@ public sealed class HoyoUnityReader(IEngineReader unity, string? dataDir = null)
     [
         new("Star Rail", "StarRail.exe", "StarRail_Data", [@"StreamingAssets\Asb\Windows", @"Persistent\Asb\Windows"], "*.block",
             (f, p) => Encr.Open(f, p), f => Encr.Bundles(f), StarRailShader.Programs),
+        new("Zenless Zone Zero", "ZenlessZoneZero.exe", "ZenlessZoneZero_Data", [@"StreamingAssets\Blocks", @"Persistent\Blocks"], "*.blk",
+            (f, p) => Mhy1.Open(f, p), f => Mhy1.Bundles(f), o => ZenlessShader.Programs(o)),
     ];
 
     public sealed record Loc(string Path, long Bundle, string Node, long Start, long Size, int ClassId);

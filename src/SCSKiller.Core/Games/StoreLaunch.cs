@@ -22,6 +22,8 @@ public static class StoreLaunch
         // its launch runs a host program, which a Flatpak SCSKiller's sandbox doesn't have
         "faugus" => OperatingSystem.IsLinux() && App.Installation.ThisElsewhere?.Kind != App.InstallKind.Flatpak && FaugusSource.Launch(g) != null,
         "purple" => OperatingSystem.IsWindows() && PurpleSource.LauncherExe() != null,
+        // HoYoPlay has no launch link; its games start from their exe (HoYoPlay need not run)
+        "hoyoplay" => OperatingSystem.IsWindows() && File.Exists(g.ExePath),
         _ => false,
     };
 
@@ -52,7 +54,7 @@ public static class StoreLaunch
             _ => null,
         };
         if (uri != null) return new ProcessStartInfo(uri) { UseShellExecute = true };
-        if (g.Store == Store.Manual && !OperatingSystem.IsLinux()) return new ProcessStartInfo(g.ExePath) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(g.ExePath) };
+        if ((g.Store == Store.Manual || Prefix(g) == "hoyoplay") && !OperatingSystem.IsLinux()) return new ProcessStartInfo(g.ExePath) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(g.ExePath) };
         // Galaxy's own desktop shortcut; a trailing backslash would escape the closing quote
         if (OperatingSystem.IsWindows() && Prefix(g) == "gog" && ulong.TryParse(id, out _) && (galaxyExe ?? GalaxyExe()) is { } galaxy)
             return new ProcessStartInfo(galaxy, $"/command=runGame /gameId={id} /path=\"{g.InstallDir.TrimEnd('\\')}\"");

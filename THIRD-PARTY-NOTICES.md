@@ -65,7 +65,7 @@ SCSKiller's own licence: GPL-3.0-or-later (LICENSE), with an additional permissi
 | SPIRV-Headers (in fossilize-replay.exe) | 49654312 (source) | MIT | Copyright (c) 2015-2024 The Khronos Group Inc. | https://github.com/KhronosGroup/SPIRV-Headers | [L38](#l38) |
 | SPIRV-Tools (in the Linux fossilize-replay) | d7ca4efb (source) | Apache-2.0 | Copyright 2015-2017 The Khronos Group Inc., 2016-2017 Google Inc., 2017 LunarG Inc., 2016-2018 Valve Corporation, 2017-2018 Pierre Moreau | https://github.com/KhronosGroup/SPIRV-Tools | [L4](#l4) |
 | dirent (in fossilize-replay.exe, scskiller_warm.exe, VkLayer_scskiller.dll) | c885633e (source) | MIT | Copyright (c) 1998-2019 Toni Ronkko | https://github.com/tronkko/dirent | [L39](#l39) |
-| AnimeStudio (Blb3, ENCR and Mr0k decryption, ported in src/SCSKiller.Core/Genshin and StarRail) | 2026-11-14 (source) | MIT | Copyright (c) 2016 Radu, 2016-2020 Perfare, 2022-2024 Razmoth, 2024-2026 Escartem | https://github.com/Escartem/AnimeStudio | [L44](#l44) |
+| AnimeStudio (Blb3, ENCR, Mr0k and mhy1 decryption, ported in src/SCSKiller.Core/Genshin, StarRail and Zenless) | 2026-11-14 (source) | MIT | Copyright (c) 2016 Radu, 2016-2020 Perfare, 2022-2024 Razmoth, 2024-2026 Escartem | https://github.com/Escartem/AnimeStudio | [L44](#l44) |
 
 ### Notes
 

@@ -37,6 +37,7 @@ public static class HoyoKeys
     {
         "genshinimpact.exe" or "yuanshen.exe" => Blb3Section,
         "starrail.exe" => Mr0kSection,
+        "zenlesszonezero.exe" => Mhy1Section,
         _ => null,
     };
 
