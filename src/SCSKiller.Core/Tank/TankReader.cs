@@ -10,8 +10,8 @@ using SCSKiller.Core.Unreal;
 
 namespace SCSKiller.Core.Tank;
 
-/// <summary>Blizzard's Tank engine (Overwatch) in a static TACT container (<see cref="StaticContainer"/>; the Steam
-/// install; Battle.net's CASC install isn't read). Its shaders are ShaderCode assets: 8 bytes 0xFF, the asset's header,
+/// <summary>Blizzard's Tank engine (Overwatch) on Steam (<see cref="StaticContainer"/>) and Battle.net (<see cref="CascContainer"/>).
+/// Its shaders are ShaderCode assets: 8 bytes 0xFF, the asset's header,
 /// then a gzip member holding one container (<see cref="Containers"/>). Found by walking every blob, since the root
 /// manifest that names assets is encrypted per build: build 154088 (2.25), 1,050,069 blobs, 321,738 ShaderCode assets,
 /// 99,504 distinct DirectX 11 shaders (SM 5.0: 88,209 PS, 11,244 VS, 50 CS, 1 GS, no tessellation) and 218,013 DXIL ones
@@ -38,8 +38,13 @@ public sealed class TankReader(string? documents = null) : IEngineReader
 
     public int ReaderVersion(EngineInfo engine) => 2;
 
+    public string IndexStamp(Game game) =>
+        CascContainer.IsRetail(game) ? CascContainer.Stamp(CascContainer.Indexes(game.InstallDir)) : "";
+
     public EngineInfo? Detect(Game game)
     {
+        if (CascContainer.IsRetail(game) && CascContainer.Indexes(game.InstallDir).Length > 0)
+            return new EngineInfo(Family, FileVersionInfo.GetVersionInfo(game.ExePath).FileVersion ?? "-", null, Api(), false, null);
         var config = StaticContainer.ReadBuildConfig(game.InstallDir);
         if (config.GetValueOrDefault("build-product") != Product || !StaticContainer.Files(game.InstallDir).Any()) return null;
         var version = config.GetValueOrDefault("build-branch")?.Replace('_', '.') is { Length: > 0 } b ? b : config.GetValueOrDefault("build-number") ?? "-";
@@ -63,7 +68,13 @@ public sealed class TankReader(string? documents = null) : IEngineReader
     public ShaderIndex Index(Game game, EngineInfo engine, IProgress<string>? log, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
-        var files = StaticContainer.Files(game.InstallDir).ToList();
+        var casc = CascContainer.IsRetail(game);
+        var indexes = casc ? CascContainer.Indexes(game.InstallDir) : [];
+        var generation = CascContainer.Stamp(indexes);
+        var archives = casc ? CascContainer.Read(indexes, ct) : null;
+        var files = archives == null ? StaticContainer.Files(game.InstallDir).ToList()
+            : archives.Keys.Order(StringComparer.Ordinal).Select(path => new FileInfo(path)).ToList();
+        var dir = casc ? CascContainer.Dir : StaticContainer.Dir;
         var shaders = new ConcurrentDictionary<string, ShaderInfo>();
         var locs = new ConcurrentDictionary<string, Loc>();
         var perFile = new ConcurrentDictionary<string, ConcurrentDictionary<string, byte>>();
@@ -93,20 +104,22 @@ public sealed class TankReader(string? documents = null) : IEngineReader
                         }
                         catch (Exception e) when (e is ArgumentException or IndexOutOfRangeException) { Interlocked.Increment(ref bad); }   // valid container, odd program: not usable
                     }
-                });
+                }, archives?[file.FullName]);
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { stops.Add($"{file.Name} ({e.Message})"); }
+            catch (Exception e) when (!casc && (e is IOException or UnauthorizedAccessException)) { stops.Add($"{file.Name} ({e.Message})"); }
         });
         var maps = perFile.Select(p => (p.Key, Shaders: p.Value.Keys.Where(shaders.ContainsKey).Order(StringComparer.Ordinal).ToList()))
             .Where(p => p.Shaders.Count > 0).OrderBy(p => p.Key, StringComparer.Ordinal)
-            .Select(p => new ShaderMap(CarvedReader.Sha1Hex($"{StaticContainer.Dir}\\{p.Key}|{Platform}"), $"{StaticContainer.Dir}\\{p.Key}", Platform, p.Shaders)).ToList();
-        if (maps.Count == 0) throw new InvalidDataException($"no DirectX 11 shader in {StaticContainer.Dir}\\ ({blobs} blobs, {assets} shader assets): the storage layout may have changed");
+            .Select(p => new ShaderMap(CarvedReader.Sha1Hex($"{dir}\\{p.Key}|{Platform}"), $"{dir}\\{p.Key}", Platform, p.Shaders)).ToList();
+        if (maps.Count == 0) throw new InvalidDataException($"no DirectX 11 shader in {dir}\\ ({blobs} blobs, {assets} shader assets): the storage layout may have changed");
+        if (casc && generation != IndexStamp(game))
+            throw new IOException("Battle.net updated the CASC index during the scan; retry after the update");
         located[game.Id] = new Dictionary<string, Loc>(locs.Where(l => shaders.ContainsKey(l.Key)));
         log?.Report($"{shaders.Count} DirectX 11 shaders ({string.Join(", ", shaders.Values.GroupBy(s => s.Stage).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} {g.Key}"))}) "
             + $"in {assets} shader assets of {blobs} blobs; {dxil} DirectX 12 (DXIL) shaders not indexed: the game builds their root signatures at run time"
             + (bad > 0 ? $"; {bad} unparseable" : "") + (stops.IsEmpty ? "" : $"; warning: stopped reading {string.Join(", ", stops.Order())}")
             + $" ({sw.Elapsed.TotalSeconds:F1}s)");
-        return new ShaderIndex(ContentHash(game, files), [Platform], new Dictionary<string, ShaderInfo>(shaders), maps);
+        return new ShaderIndex(ContentHash(game, files.Concat(indexes)), [Platform], new Dictionary<string, ShaderInfo>(shaders), maps);
     }
 
     /// <summary>The build's identity (build config) and its data files' <see cref="ContentStamps"/>.</summary>
@@ -143,13 +156,13 @@ public sealed class TankReader(string? documents = null) : IEngineReader
     }
 
     /// <summary>Every ShaderCode asset of one data file: its blob's offset and the containers in it.</summary>
-    internal static void Walk(string path, CancellationToken ct, Action<long> stopped, Action counted, Action<long, List<byte[]>> asset)
+    internal static void Walk(string path, CancellationToken ct, Action<long> stopped, Action counted, Action<long, List<byte[]>> asset, List<CascContainer.Entry>? entries = null)
     {
         using var h = StaticContainer.Open(path);
         var length = RandomAccess.GetLength(h);
         Span<byte> head = stackalloc byte[8];
         var n = 0;
-        foreach (var blob in StaticContainer.Blobs(h, length, stopped))
+        foreach (var blob in entries == null ? StaticContainer.Blobs(h, length, stopped) : CascContainer.Blobs(h, length, entries, ct))
         {
             if (++n % 4096 == 0) ct.ThrowIfCancellationRequested();
             counted();
