@@ -523,7 +523,9 @@ keyed on the exe's file name, so the game is moved onto DXVK and the warm fills 
 
 - **Reading** (`Dx9/`). `Dx9Reader` takes a game whose exe imports `d3d9.dll` (`CarvedReader.Api`) or a Unity game on
   D3D9, ahead of `Carved/`, and a 32-bit game whose exe and own DLLs import `d3d9.dll` and `d3d11.dll`, `d3d10.dll` or `d3d10_1.dll` (`AlsoNewer`:
-  Batman: Arkham City, BioShock), as the later API's compile takes no 32-bit game; its page says to play it with that API off. `Dx9Carver` finds Direct3D 9 programs (vs/ps 1.1 to 3.0) stored raw in any file: compiled
+  Batman: Arkham City, BioShock), as the later API's compile takes no 32-bit game; its page says to play it with that API off. `ManualSource` takes a
+  32-bit exe the user adds only on Windows, when it runs DirectX 9 and has no anti-cheat (`Dx9Game`: Deadpool), or when it
+  launches such an exe. `Dx9Carver` finds Direct3D 9 programs (vs/ps 1.1 to 3.0) stored raw in any file: compiled
   effects, Source's `.vcs`, Gamebryo's `.sdp`, XNA's `.xnb`, packs and the exe itself. `Dx9Bytecode` checks each token
   stream whole, so random data and other binaries give none (0 in 4.7 GB measured). `Dx9Unpack` opens the compressed
   containers by their own headers: zlib streams, zip entries, Unreal Engine 3 packages (zlib or LZO blocks, `Lzo1x`)
