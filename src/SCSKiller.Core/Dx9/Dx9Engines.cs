@@ -33,7 +33,7 @@ public static class Dx9Engines
         bool Has(string pattern) => Any(root, pattern);
         bool Beside(string pattern) => Any(exeDir, pattern, Top);
         if (Unity.UnityReader.Find(game) != null || AnyDir(exeDir, "*_Data") && Beside("*.exe") && Any(exeDir, "mainData")) return "Unity";
-        if (Has("*.upk") || Has("*ShaderCache*.upk") || Has("*.xxx") && AnyDir(root, "CookedPC*")) return "Unreal Engine 3";
+        if (Has("*.upk") || Cooked(root)) return "Unreal Engine 3";
         // Irrational's Vengeance (BioShock, BioShock 2): baked packages under ContentBaked\pc
         if (AnyDir(root, "ContentBaked") && (Has("*.blk") || Has("*.bsm"))) return "Unreal Engine 2.5";
         if (Has("*.ukx") || Has("*.utx") && Has("*.u")) return "Unreal Engine 2";
@@ -62,6 +62,16 @@ public static class Dx9Engines
         if (AnyDir(root, "renpy")) return "Ren'Py";
         if (Has("*.vshaders") || Has("*.vtex")) return "Vision";
         return Generic;
+    }
+
+    /// <summary>Unreal Engine 3's cooked content: a CookedPC* folder (CookedPC, CookedPCConsole) at the root or, as most have
+    /// it, in the game's folder below it (Deadpool's DPGame\CookedPCConsole, whose packages are .xxx); or its loose
+    /// Engine\Config\BaseEngine.ini, which Unreal Engine 4 and later pack.</summary>
+    static bool Cooked(string root)
+    {
+        if (AnyDir(root, "CookedPC*") || File.Exists(GameFiles.Find(root, @"Engine\Config\BaseEngine.ini"))) return true;
+        try { return Directory.Exists(root) && GameFiles.EnumerateDirectories(root).Any(d => AnyDir(d, "CookedPC*")); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 
     /// <summary>MT Framework's .arc archives start with "ARC\0".</summary>
