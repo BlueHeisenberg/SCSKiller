@@ -528,10 +528,12 @@ keyed on the exe's file name, so the game is moved onto DXVK and the warm fills 
   launches such an exe. `Dx9Carver` finds Direct3D 9 programs (vs/ps 1.1 to 3.0) stored raw in any file: compiled
   effects, Source's `.vcs`, Gamebryo's `.sdp`, XNA's `.xnb`, packs and the exe itself. `Dx9Bytecode` checks each token
   stream whole, so random data and other binaries give none (0 in 4.7 GB measured). `Dx9Unpack` opens the compressed
-  containers by their own headers: zlib streams, zip entries, Unreal Engine 3 packages (zlib or LZO blocks, `Lzo1x`)
+  containers by their own headers: zlib streams, zip entries, Unreal Engine 3 packages (zlib or LZO blocks, `Lzo1x`; a chunk that decodes to more than 256 MB, a fully
+  compressed package, in parts of 64 MB, each with the blocks a program may run into)
   and LZMA (Source). `EvolutionCache` reads Digital Extremes' Evolution Engine packs (The Darkness II) through the
   `.toc` beside each `.cache`: 96-byte entries, compressed ones in blocks of LZF (4-byte big-endian sizes) or Oodle
-  (not decoded, left zero), as LotusLib reads them. Unity's DirectX 9 subprograms come from the Unity reader
+  (not decoded, left zero), as LotusLib reads them. A container whose header and sizes check but whose bytes don't decode
+  (an LZX block) makes its file one of `ShaderIndex.Unread`, so the page says some shader files can't be read yet. Unity's DirectX 9 subprograms come from the Unity reader
   (`UnityReader.D3D9Segment`). `Dx9Engines` names the engine for the label only: every engine is read the same way.
   When the first 512 MB read hold no program the whole install is read. A game with no program in its files builds them
   at run time and stays unsupported.

@@ -12,23 +12,43 @@ namespace SCSKiller.Core.Dx9;
 ///   - zlib streams: MT Framework's .arc entries, Gamebryo's .bsa, and most in-house archives;
 ///   - Unreal Engine 3 compressed chunks (zlib or LZO blocks): cooked packages and their shader caches;
 ///   - Valve's LZMA blocks ("LZMA", sizes, properties): Source's .vcs shader files, loose or inside a .vpk (stored raw there).
-/// A container is named "&lt;kind&gt;@&lt;offset&gt;" (<see cref="Id"/>), which <see cref="Decode"/> takes to read it again.</summary>
+/// A container is named "&lt;kind&gt;@&lt;offset&gt;" (<see cref="Id"/>), which <see cref="Decode"/> takes to read it again; an
+/// Unreal Engine 3 chunk that decodes to more than <see cref="MaxOutput"/> is read in parts, "ue3@&lt;offset&gt;#&lt;part&gt;".</summary>
 public static class Dx9Unpack
 {
     public const string Zip = "zip", Zlib = "zlib", Ue3 = "ue3", Lzma = "lzma";
 
-    /// <summary>A container that decodes to more than this is left out (a shader archive is far smaller).</summary>
+    /// <summary>A container that decodes to more than this is left out (a shader archive is far smaller), but an Unreal Engine
+    /// 3 chunk, read in parts of <see cref="PartBytes"/> (a fully compressed package is one chunk: a map's can be bigger).</summary>
     public const int MaxOutput = 256 << 20;
+
+    /// <summary>What a part of a big Unreal Engine 3 chunk decodes to, and past it the blocks a program that starts in it may
+    /// run into (<see cref="Dx9Bytecode.MaxBytes"/>), which the next part reads again.</summary>
+    internal static int PartBytes = 64 << 20;
+
+    /// <summary>Why a container whose header and sizes check is left unread (<see cref="FileState.Unread"/>).</summary>
+    public const string Ue3Codec = "Unreal Engine 3 chunks compressed in a format SCSKiller can't decode";
 
     /// <summary>Under this many decoded bytes a stream holds no program worth the carve.</summary>
     const int MinOutput = 64;
 
     const uint ZipTag = 0x04034b50, Ue3Tag = 0x9E2A83C1, LzmaTag = 0x414D5A4C;
 
-    public static string Id(string kind, long offset) => $"{kind}@{offset}";
+    public static string Id(string kind, long offset, int part = -1) => part < 0 ? $"{kind}@{offset}" : $"{kind}@{offset}#{part}";
 
-    public static (string Kind, long Offset)? ParseId(string id) =>
-        id.IndexOf('@') is var at and > 0 && long.TryParse(id.AsSpan(at + 1), out var off) ? (id[..at], off) : null;
+    /// <summary>The kind, offset and part (-1: the container whole) of <see cref="Id"/>'s name.</summary>
+    public static (string Kind, long Offset, int Part)? ParseId(string id)
+    {
+        if (id.IndexOf('@') is not (var at and > 0)) return null;
+        var rest = id.AsSpan(at + 1);
+        var part = -1;
+        if (rest.IndexOf('#') is var hash and >= 0)
+        {
+            if (!int.TryParse(rest[(hash + 1)..], out part) || part < 0) return null;
+            rest = rest[..hash];
+        }
+        return long.TryParse(rest, out var off) ? (id[..at], off, part) : null;
+    }
 
     /// <summary>Entries of an archive that never hold shaders, by extension: their bytes aren't decoded.</summary>
     internal static readonly HashSet<string> Media = new(StringComparer.OrdinalIgnoreCase)
@@ -40,12 +60,16 @@ public static class Dx9Unpack
     static readonly SearchValues<byte> Leads = SearchValues.Create([(byte)'P', 0xC1, (byte)'L', 0x78]);
 
     /// <summary>What one file's scan keeps across its windows: the containers decoded (by offset), the end of the furthest one
-    /// (a zlib header inside it is its data, not a stream), and the decoded bytes left in the budget.</summary>
+    /// (a zlib header inside it is its data, not a stream), the decoded bytes left in the budget, and the containers whose
+    /// header and sizes check but whose bytes don't decode, by why (false starts that only look like a header aren't counted).
+    /// OverBudget: the budget ran out with the file still being read.</summary>
     public sealed class FileState(long budget)
     {
         public readonly HashSet<long> Seen = [];
         public long CoveredTo;
         public long Budget = budget;
+        public readonly Dictionary<string, int> Unread = [];
+        public bool OverBudget;
     }
 
     /// <summary>Finds the containers that start in <paramref name="window"/> (at <paramref name="windowStart"/> in the file),
@@ -54,8 +78,9 @@ public static class Dx9Unpack
     public static void Scan(SafeFileHandle h, long fileLength, ReadOnlySpan<byte> window, long windowStart, FileState state,
         Action<string, byte[]> found, CancellationToken ct = default)
     {
-        for (var i = 0; i + 8 <= window.Length && state.Budget > 0;)
+        for (var i = 0; i + 8 <= window.Length;)
         {
+            if (state.Budget <= 0) { state.OverBudget = true; break; }
             var next = window[i..].IndexOfAny(Leads);
             if (next < 0) break;
             i += next;
@@ -65,15 +90,23 @@ public static class Dx9Unpack
             var kind = Kind(window[i..]);
             if (kind == null || state.Seen.Contains(at) || kind == Zlib && at < state.CoveredTo) { i++; continue; }
             state.Seen.Add(at);
-            byte[]? bytes;
-            long end;
-            try { bytes = Decode(h, fileLength, kind, at, out end); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { bytes = null; end = 0; }
-            if (bytes != null)
+            // a big Unreal Engine 3 chunk comes in parts, each its own container
+            for (int part = 0, parts = 1; part < parts; part++)
             {
+                if (state.Budget <= 0) { state.OverBudget = true; break; }
+                byte[]? bytes;
+                long end;
+                string? why = null;
+                try { bytes = kind == Ue3 ? DecodeUe3(h, fileLength, at, part, out end, out why, out parts) : Decode(h, fileLength, kind, at, out end); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { (bytes, end, why) = (null, 0, null); }
+                if (bytes == null)
+                {
+                    if (why != null) state.Unread[why] = state.Unread.GetValueOrDefault(why) + 1;
+                    break;
+                }
                 state.Budget -= bytes.Length;
                 state.CoveredTo = Math.Max(state.CoveredTo, end);
-                found(Id(kind, at), bytes);
+                found(Id(kind, at, parts > 1 ? part : -1), bytes);
             }
             i++;
         }
@@ -97,8 +130,8 @@ public static class Dx9Unpack
     /// <summary>The bytes of the container <paramref name="id"/> names (<see cref="Id"/>); null when it no longer decodes.</summary>
     public static byte[]? Decode(SafeFileHandle h, string id)
     {
-        if (ParseId(id) is not var (kind, off)) return null;
-        try { return Decode(h, RandomAccess.GetLength(h), kind, off, out _); }
+        if (ParseId(id) is not var (kind, off, part)) return null;
+        try { return kind == Ue3 ? DecodeUe3(h, RandomAccess.GetLength(h), off, Math.Max(part, 0), out _, out _, out _) : part < 0 ? Decode(h, RandomAccess.GetLength(h), kind, off, out _) : null; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
@@ -110,7 +143,7 @@ public static class Dx9Unpack
         {
             Zip => DecodeZip(h, fileLength, off, out end),
             Zlib => DecodeZlib(h, fileLength, off, out end),
-            Ue3 => DecodeUe3(h, fileLength, off, out end),
+            Ue3 => DecodeUe3(h, fileLength, off, 0, out end, out _, out _),
             Lzma => DecodeLzma(h, fileLength, off, out end),
             _ => null,
         };
@@ -159,13 +192,16 @@ public static class Dx9Unpack
 
     /// <summary>Unreal Engine 3's compressed chunk (FArchive::SerializeCompressed): the package tag, the block size, the
     /// compressed and uncompressed sizes, one (compressed, uncompressed) pair per block, then the blocks, each zlib or LZO
-    /// (LZX is the Xbox 360's and doesn't decode). Every size must add up.</summary>
-    static byte[]? DecodeUe3(SafeFileHandle h, long fileLength, long off, out long end)
+    /// (LZX is the Xbox 360's and doesn't decode). Every size must add up. Each block decodes alone, so a chunk that decodes
+    /// to more than <see cref="MaxOutput"/> is read in <paramref name="parts"/> of <see cref="PartBytes"/>, each with the
+    /// blocks a program starting in it may run into. <paramref name="why"/>: a chunk whose sizes add up but whose blocks
+    /// don't decode.</summary>
+    static byte[]? DecodeUe3(SafeFileHandle h, long fileLength, long off, int part, out long end, out string? why, out int parts)
     {
-        end = off;
+        (end, why, parts) = (off, null, 0);
         if (Read(h, off, 16, fileLength) is not { } hd || U32(hd, 0) != Ue3Tag) return null;
         long block = U32(hd, 4), comp = U32(hd, 8), size = U32(hd, 12);
-        if (block < 0x4000 || block > 0x400000 || (block & (block - 1)) != 0 || size is 0 or > MaxOutput || comp == 0 || comp > fileLength - off) return null;
+        if (block < 0x4000 || block > 0x400000 || (block & (block - 1)) != 0 || size == 0 || comp == 0 || comp > fileLength - off) return null;
         var n = (int)((size + block - 1) / block);
         if (Read(h, off + 16, 8L * n, fileLength) is not { } table) return null;
         long sumComp = 0, sumSize = 0;
@@ -177,11 +213,20 @@ public static class Dx9Unpack
             sumSize += u;
         }
         if (sumComp != comp || sumSize != size) return null;
-        var data = off + 16 + 8L * n;
-        if (data + comp > fileLength) return null;
-        var output = new byte[size];
+        var start = off + 16 + 8L * n;
+        if (start + comp > fileLength) return null;
+        // the blocks of this part, and past them those a program starting in it may run into
+        var per = (int)Math.Max(1, PartBytes / block);
+        var over = (int)((Dx9Bytecode.MaxBytes + block - 1) / block);
+        parts = size <= MaxOutput ? 1 : (n + per - 1) / per;
+        if (part >= parts) return null;
+        int first = parts == 1 ? 0 : part * per, last = parts == 1 ? n : Math.Min(n, (part + 1) * per + over);
+        long data = start, length = 0;
+        for (var i = 0; i < first; i++) data += U32(table, 8 * i);
+        for (var i = first; i < last; i++) length += U32(table, 8 * i + 4);
+        var output = new byte[length];
         var o = 0;
-        for (var i = 0; i < n; i++)
+        for (var i = first; i < last; i++)
         {
             int c = (int)U32(table, 8 * i), u = (int)U32(table, 8 * i + 4);
             if (Read(h, data, c, fileLength) is not { } src) return null;
@@ -193,12 +238,12 @@ public static class Dx9Unpack
                     using var z = new ZLibStream(new MemoryStream(src), CompressionMode.Decompress);
                     z.ReadExactly(output, o, u);
                 }
-                else if (Lzo1x.Decompress(src, output.AsSpan(o, u)) != u) return null;
+                else if (Lzo1x.Decompress(src, output.AsSpan(o, u)) != u) { why = Ue3Codec; return null; }
             }
-            catch (Exception e) when (e is InvalidDataException or EndOfStreamException) { return null; }
+            catch (Exception e) when (e is InvalidDataException or EndOfStreamException) { why = Ue3Codec; return null; }
             o += u;
         }
-        end = data;
+        end = start + comp;
         return output;
     }
 

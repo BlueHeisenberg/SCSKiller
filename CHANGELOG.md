@@ -15,7 +15,7 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
   takes SCSKiller's DXVK out of the games again, and so does uninstalling SCSKiller. A 32-bit game that runs DirectX 9
   or a later DirectX, such as Batman: Arkham City (DirectX 11) or BioShock (DirectX 10), compiles its DirectX 9 mode,
   and its page says to play it with the later DirectX off. Add a game takes a 32-bit DirectX 9 game by its exe too,
-  such as Deadpool.
+  such as Deadpool. When some of a DirectX 9 game's shader files can't be read, its page says so.
 
 ## [1.4.10] - 2026-12-09
 

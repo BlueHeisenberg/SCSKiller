@@ -52,7 +52,8 @@ public static class Dx9Plan
         var shaders = index.Shaders.Values.Where(s => s.Stage is Stage.Vertex or Stage.Pixel)
             .OrderBy(s => s.Stage).ThenBy(s => s.Sha1, StringComparer.Ordinal).ToList();
         Directory.CreateDirectory(outDir);
-        var plan = new Plan(game.Id, index.ContentHash, Platform, caps.Profile, new PlanStats(0, shaders.Count, 0, 0, false, StageSets: shaders.Count), Path.Combine(outDir, "plan.bin"));
+        var plan = new Plan(game.Id, index.ContentHash, Platform, caps.Profile, new PlanStats(0, shaders.Count, 0, 0, false, StageSets: shaders.Count,
+            UnreadLibraries: index.Unread?.Count ?? 0), Path.Combine(outDir, "plan.bin"));
         PlanFile.Write(plan, shaders.Select(s => Item(s.Stage, s.Sha1)));
         log?.Report($"plan: {shaders.Count} DirectX 9 shaders ({string.Join(", ", shaders.GroupBy(s => s.ShaderModel).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Count()} {g.Key}"))}) "
             + $"through DXVK {DxvkD3D9.Version}, {new FileInfo(plan.FilePath).Length / 1024} KiB -> {plan.FilePath}");

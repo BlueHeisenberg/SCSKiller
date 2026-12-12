@@ -39,7 +39,8 @@ public sealed class Dx9Reader : IEngineReader
 
     public static bool Is(EngineInfo? e) => e?.Family == Family;
 
-    public int ReaderVersion(EngineInfo engine) => 1;
+    /// <summary>2: big Unreal Engine 3 chunks read in parts, and the containers that don't decode listed (ShaderIndex.Unread).</summary>
+    public int ReaderVersion(EngineInfo engine) => 2;
 
     public EngineInfo? Detect(Game game)
     {
@@ -106,6 +107,9 @@ public sealed class Dx9Reader : IEngineReader
 
     delegate void Hit(string path, string? container, long offset, ReadOnlySpan<byte> bytes, Dx9Bytecode.Program program);
 
+    /// <summary>Why a file whose containers ran past <see cref="DecodeBudget"/> is read in part.</summary>
+    public const string OverBudget = "more than 4 GB to decode: the rest isn't read";
+
     public ShaderIndex Index(Game game, EngineInfo engine, IProgress<string>? log, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
@@ -113,6 +117,7 @@ public sealed class Dx9Reader : IEngineReader
         var shaders = new Dictionary<string, ShaderInfo>();
         var perFile = new Dictionary<string, List<string>>();
         var containers = new HashSet<(string, string)>();
+        var unread = new Dictionary<string, List<string>>();
         var read = Walk(game, detect: false, (path, container, off, bytes, p) =>
         {
             var sha = Convert.ToHexStringLower(SHA1.HashData(bytes));
@@ -120,7 +125,11 @@ public sealed class Dx9Reader : IEngineReader
             list.Add(sha);
             if (container != null) containers.Add((path, container));
             if (locs.TryAdd(sha, new Loc(path, container, off, bytes.Length))) shaders[sha] = Dx9Bytecode.Info(p, sha);
-        }, () => false, ct);
+        }, () => false, ct, (path, why) =>
+        {
+            if (!unread.TryGetValue(path, out var list)) unread[path] = list = [];
+            list.Add(why);
+        });
 
         var maps = new List<ShaderMap>();
         using var content = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
@@ -131,10 +140,13 @@ public sealed class Dx9Reader : IEngineReader
             maps.Add(new ShaderMap(CarvedReader.Sha1Hex(rel), rel, Platform, list.Distinct().ToList()));
         }
         located[game.Id] = locs;
+        var notRead = unread.OrderBy(u => u.Key, GameFiles.PathOrder).Select(u => new UnreadLibrary(GameFiles.Rel(game.InstallDir, u.Key), Platform, string.Join("; ", u.Value), null)).ToList();
         log?.Report($"{game.Name}: {engine.Version}, {perFile.Count} files with DirectX 9 shaders ({containers.Count} compressed containers), {read / 1e6:F0} MB read: "
             + $"{shaders.Count} shaders (" + string.Join(", ", shaders.Values.GroupBy(s => s.ShaderModel).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Count()} {g.Key}"))
-            + $") ({sw.Elapsed.TotalSeconds:F1}s)");
-        return new ShaderIndex(shaders.Count == 0 ? ShaderIndex.EmptyContentHash : Convert.ToHexStringLower(content.GetHashAndReset()), [Platform], shaders, maps);
+            + $") ({sw.Elapsed.TotalSeconds:F1}s)" + (notRead.Count == 0 ? "; every container it found decoded"
+                : $"; {notRead.Count} files read in part: " + string.Join(", ", notRead.Select(u => $"{u.Library} ({u.Why})"))));
+        return new ShaderIndex(shaders.Count == 0 ? ShaderIndex.EmptyContentHash : Convert.ToHexStringLower(content.GetHashAndReset()), [Platform], shaders, maps,
+            Unread: notRead.Count == 0 ? null : notRead);
     }
 
     /// <summary>Reads each program again where the index found it, raw or in its container; one whose bytes changed since (the
@@ -205,7 +217,7 @@ public sealed class Dx9Reader : IEngineReader
     /// <summary>Reads the game's programs, calling <paramref name="hit"/> for each; returns the bytes read. Unity's d3d9 segments
     /// first, then the files <see cref="Files"/> orders, each whole with its containers. A scan's quick look
     /// (<paramref name="detect"/>) stops at <paramref name="enough"/> or past <see cref="DetectBudget"/>.</summary>
-    static long Walk(Game game, bool detect, Hit hit, Func<bool> enough, CancellationToken ct)
+    static long Walk(Game game, bool detect, Hit hit, Func<bool> enough, CancellationToken ct, Action<string, string>? unread = null)
     {
         long read = 0;
         if (UnityData(game) is { } data)
@@ -225,14 +237,15 @@ public sealed class Dx9Reader : IEngineReader
         {
             if (enough() || detect && read >= DetectBudget) break;
             ct.ThrowIfCancellationRequested();
-            try { read += Scan(f, buf, hit, detect ? DetectBudget - read : long.MaxValue, ct); }
+            try { read += Scan(f, buf, hit, detect ? DetectBudget - read : long.MaxValue, ct, unread); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }   // gone or locked: skipped
         }
         return read;
     }
 
-    /// <summary>One file: its raw programs and its containers', window by window; returns the bytes read.</summary>
-    static long Scan(string path, byte[] buf, Hit hit, long budget, CancellationToken ct)
+    /// <summary>One file: its raw programs and its containers', window by window; returns the bytes read. <paramref name="unread"/>
+    /// hears why its containers that don't decode don't, and when they ran past <see cref="DecodeBudget"/>.</summary>
+    static long Scan(string path, byte[] buf, Hit hit, long budget, CancellationToken ct, Action<string, string>? unread = null)
     {
         using var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var length = RandomAccess.GetLength(h);
@@ -257,6 +270,11 @@ public sealed class Dx9Reader : IEngineReader
                 (id, bytes) => Dx9Carver.Carve(bytes, (o, p) => hit(path, id, o, bytes.AsSpan(o, p.Length), p)), ct);
             if (start + n >= length) break;
             start += n - Dx9Bytecode.MaxBytes;
+        }
+        if (unread != null && read >= length)   // the whole file read: a scan's quick look stops early
+        {
+            foreach (var (why, count) in state.Unread.OrderBy(u => u.Key, StringComparer.Ordinal)) unread(path, $"{count} {why}");
+            if (state.OverBudget) unread(path, OverBudget);
         }
         return read;
     }
