@@ -49,6 +49,36 @@ public sealed class UnityReader : IEngineReader
 
     public int ReaderVersion(EngineInfo engine) => 2;
 
+    internal static bool IsHearthstone(Game game) => game.Id.Equals("battlenet:hs_beta", StringComparison.OrdinalIgnoreCase)
+        && Path.GetFileName(game.ExePath).Equals("Hearthstone.exe", StringComparison.OrdinalIgnoreCase);
+
+    static IEnumerable<string> ScanRoots(Game game, string? data)
+    {
+        if (data != null) yield return data;
+        if (IsHearthstone(game) && GameFiles.Find(game.InstallDir, @"Data\Win") is var bundles && Directory.Exists(bundles))
+            yield return bundles;
+    }
+
+    public string IndexStamp(Game game) => HearthstoneStamp(game);
+
+    // Battle.net discovery gives Hearthstone no build ID. Its bundles can change without the exe changing.
+    internal static string HearthstoneStamp(Game game)
+    {
+        if (!IsHearthstone(game)) return "";
+        const string tag = "|hearthstone:";
+        try
+        {
+            var files = ScanRoots(game, Find(game)?.Data)
+                .SelectMany(root => GameFiles.EnumerateFiles(new DirectoryInfo(root), "*", ScanOptions))
+                .Where(f => !IsResource(f.Name)).OrderBy(f => f.FullName, GameFiles.PathOrder);
+            var stamp = new StringBuilder();
+            foreach (var f in files)
+                stamp.Append(GameFiles.Rel(game.InstallDir, f.FullName)).Append('|').Append(f.Length).Append('|').Append(f.LastWriteTimeUtc.Ticks).Append('\n');
+            return tag + CarvedReader.Sha1Hex(stamp.ToString());
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return tag + "?"; }
+    }
+
     public EngineInfo? Detect(Game game)
     {
         if (Find(game) is not var (player, data)) return null;
@@ -105,14 +135,14 @@ public sealed class UnityReader : IEngineReader
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
-    /// <summary>The Player.log <see cref="Detect"/> reads the last run's API from, by size and write time: a new run redoes it.</summary>
+    /// <summary>The last run's Player.log, launch options and Hearthstone's bundle listing: a change redoes Detect.</summary>
     public string DetectStamp(Game game, EngineInfo? engine)
     {
         if (engine != null && engine.Family != Family) return "";
         if (!dataDirs.TryGetValue(game.ExePath, out var data) && Find(game) is var (_, found))
             dataDirs[game.ExePath] = data = found;   // a miss isn't kept: the install may be mid-update
         var log = data == null ? null : PlayerLog(data) is { } p ? new FileInfo(p) : null;
-        return (log is { Exists: true } ? $"{log.Length}|{log.LastWriteTimeUtc.Ticks}" : "") + "|" + UnrealRhi.LaunchOptions(game);
+        return (log is { Exists: true } ? $"{log.Length}|{log.LastWriteTimeUtc.Ticks}" : "") + "|" + UnrealRhi.LaunchOptions(game) + IndexStamp(game);
     }
 
     readonly ConcurrentDictionary<string, string> dataDirs = new(StringComparer.OrdinalIgnoreCase);
@@ -139,19 +169,22 @@ public sealed class UnityReader : IEngineReader
     {
         var sw = Stopwatch.StartNew();
         var data = Find(game)?.Data ?? throw new DirectoryNotFoundException($"{game.InstallDir}: no Unity data folder");
+        var hearthstone = IsHearthstone(game);
+        var pathBase = hearthstone ? game.InstallDir : data;
         var locs = new Dictionary<string, Loc>();
         var shaders = new Dictionary<string, ShaderInfo>();
         var maps = new List<ShaderMap>();
         var mapHashes = new HashSet<string>();
         var bundles = new HashSet<Bundle>();
+        HashSet<string>? mapFiles = hearthstone ? new() : null;
         int files = 0, shaderObjs = 0, computeObjs = 0, noBlob = 0, unreadable = 0, bad = 0;
-        foreach (var src in Sources(data, onlyManagers: false))
+        foreach (var src in ScanRoots(game, data).SelectMany(root => Sources(root, onlyManagers: false)))
             using (src)
             {
                 ct.ThrowIfCancellationRequested();
                 files++;
                 if (src.In != null) bundles.Add(src.In);
-                var rel = GameFiles.Rel(data, src.Path) + (src.Node != null ? $"|{src.Node}" : "");
+                var rel = GameFiles.Rel(pathBase, src.Path) + (src.Node != null ? $"|{src.Node}" : "");
                 foreach (var o in src.File.Objects.Where(o => o.ClassId is ShaderClass or ComputeShaderClass))
                 {
                     if (o.ClassId == ShaderClass) shaderObjs++; else computeObjs++;
@@ -176,16 +209,22 @@ public sealed class UnityReader : IEngineReader
                     }
                     shas = shas.Distinct().ToList();
                     var h = CarvedReader.Sha1Hex(string.Join(',', shas.Order(StringComparer.Ordinal)));
-                    if (shas.Count > 0 && mapHashes.Add(h)) maps.Add(new ShaderMap(h, rel, dxil ? "PCD3D_SM6" : "PCD3D_SM5", shas));
+                    if (shas.Count > 0 && mapHashes.Add(h))
+                    {
+                        maps.Add(new ShaderMap(h, rel, dxil ? "PCD3D_SM6" : "PCD3D_SM5", shas));
+                        mapFiles?.Add(src.Path);
+                    }
                 }
             }
         located[game.Id] = locs;
 
         using var content = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
-        foreach (var path in locs.Values.Select(l => l.Path).Distinct().Order(GameFiles.PathOrder))
+        // A new map can regroup shaders whose bytecode already came from an earlier bundle.
+        var shaderFiles = locs.Values.Select(l => l.Path);
+        if (mapFiles != null) shaderFiles = shaderFiles.Concat(mapFiles);
+        foreach (var path in shaderFiles.Distinct().Order(GameFiles.PathOrder))
         {
-            var f = new FileInfo(path);
-            content.AppendData(Encoding.UTF8.GetBytes(ContentStamps.Of(GameFiles.Rel(data, path), f.FullName)));
+            content.AppendData(Encoding.UTF8.GetBytes(ContentStamps.Of(GameFiles.Rel(pathBase, path), path)));
         }
         log?.Report($"{files} serialized files ({bundles.Count} bundles, {bundles.Sum(b => b.BlocksDecompressed)} blocks decompressed): {shaderObjs} Shader objects"
             + $"{(noBlob > 0 ? $" ({noBlob} without d3d11 code)" : "")}{(unreadable > 0 ? $" ({unreadable} unreadable)" : "")}, {computeObjs} ComputeShaders -> {shaders.Count} shaders ("
@@ -237,11 +276,14 @@ public sealed class UnityReader : IEngineReader
 
     static bool IsResource(string name) => name.EndsWith(".resS", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".resource", StringComparison.OrdinalIgnoreCase);
 
+    static readonly EnumerationOptions ScanOptions = new() { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0, MaxRecursionDepth = 8 };
+    static readonly EnumerationOptions ManagerOptions = new() { IgnoreInaccessible = true, AttributesToSkip = 0 };
+
     /// <summary>Every serialized file under the data folder, loose or inside a UnityFS bundle (each file's first bytes decide,
     /// not its name). <paramref name="onlyManagers"/>: globalgamemanagers(.assets) only (loose or in data.unity3d).</summary>
     static IEnumerable<Source> Sources(string data, bool onlyManagers)
     {
-        var opts = new EnumerationOptions { RecurseSubdirectories = !onlyManagers, IgnoreInaccessible = true, AttributesToSkip = 0, MaxRecursionDepth = 8 };
+        var opts = onlyManagers ? ManagerOptions : ScanOptions;
         var paths = GameFiles.EnumerateFiles(data, "*", opts).Where(p => !IsResource(p)).Order(GameFiles.PathOrder);
         foreach (var path in onlyManagers ? paths.Where(p => Managers.Append("data.unity3d").Contains(System.IO.Path.GetFileName(p), StringComparer.OrdinalIgnoreCase)) : paths)
         {
