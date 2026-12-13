@@ -13,7 +13,7 @@ public sealed class GameRecord
     public string? IndexContentHash { get; set; }
     public List<string>? IndexLegacyHashes { get; set; }     // ShaderIndex.LegacyHashes of that index: community entries are looked up by them too
     public string? IndexGameVersion { get; set; }           // Game.Version when IndexContentHash was taken (sharing needs the pair)
-    public string? IndexExeStamp { get; set; }              // exe size + write time when IndexContentHash was taken
+    public string? IndexExeStamp { get; set; }              // exe stamp and, for Hearthstone, Unity file stamp when IndexContentHash was taken
     public string? KeysIndexHash { get; set; }              // the index whose shaders the recorder's keys file names; null: none
     public int? ShaderCount { get; set; }
     public Plan? Plan { get; set; }
@@ -21,7 +21,7 @@ public sealed class GameRecord
     public int PlanVersion { get; set; }                     // Planner.Version the plan was built with
     public int WarmedPlanVersion { get; set; }               // PlanVersion of the plan the last complete warm replayed
     public int PlanCheckFailed { get; set; }                 // Planner.Version a background plan check failed at: not retried by itself; 0 = none
-    public string? IndexFailedStamp { get; set; }            // ExeStamp of the build a recorder's background index failed on: not read again until it changes
+    public string? IndexFailedStamp { get; set; }            // stamp of the build a recorder's background index failed on: not read again until it changes
     public int? PlanReaderVersion { get; set; }              // IEngineReader.ReaderVersion of the index the plan was built from; null = 1
     public int? WarmedReaderVersion { get; set; }            // PlanReaderVersion of the plan the last complete warm replayed
     public string? PlanRules { get; set; }                   // RulesFile.Hash of the rules the plan was built with; null = the embedded rules
