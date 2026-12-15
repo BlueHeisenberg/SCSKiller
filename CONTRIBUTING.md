@@ -38,6 +38,8 @@ dotnet build SCSKiller.slnx -c Release
 
 The CMake configure downloads AMD's `amd_ags_x64.dll`, pinned by SHA-256. Without it, AMD warms of AGS games use a plain
 device.
+It also downloads DXVK 3.2.1's release and takes its `d3d9.dll` of the build's bitness, both pinned by SHA-256, which
+DirectX 9 compiles on NVIDIA need (`build/publish.ps1` ships both bitnesses).
 
 ## Style
 

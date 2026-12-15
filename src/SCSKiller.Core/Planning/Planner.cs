@@ -193,6 +193,8 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
     public PlanCheck Check(Game game, EngineInfo engine, Recording? recording, VendorCaps caps)
     {
         if (engine.VulkanOnly && Vulkan.Hookshot.Is(game)) return Vulkan.Hookshot.Check();
+        // its shaders from the game files, compiled through DXVK: no recording (Dx9Plan)
+        if (Dx9.Dx9Reader.Is(engine)) return Dx9.Dx9Plan.Check(game, engine, caps);
         // the recording is the whole plan: nothing of the game files is read, so whether a reader can index them doesn't matter
         if (Vulkan.VulkanPlan.IsVulkan(engine))
         {
@@ -351,6 +353,7 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
         IProgress<string>? log, CancellationToken ct, bool maximum = false, bool rayTracing = true)
     {
         if (engine.VulkanOnly && Vulkan.Hookshot.Is(game)) return Vulkan.Hookshot.Build(game, caps, outDir);
+        if (Dx9.Dx9Reader.Is(engine)) return Dx9.Dx9Plan.Build(game, index, caps, outDir, log);
         if (VulkanOnly(game, engine, recording, caps))
             return Vulkan.VulkanPlan.Build(game, recording ?? throw new InvalidOperationException("a Vulkan game plans only from a recording"), caps, outDir, rayTracing, index.ContentHash);
         Plan plan;
@@ -470,6 +473,8 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
 
     void Materialize(Plan plan, Game game, EngineInfo engine, IEngineReader reader, Recording? recording, string workDir, TopUp? topUp, CancellationToken ct)
     {
+        // a DirectX 9 plan's mark (Dx9Plan.IsWork routes the warm to scskiller_warm9): gone before any plan's work is written
+        if (File.Exists(Path.Combine(workDir, Dx9.Dx9Plan.WorkFile))) File.Delete(Path.Combine(workDir, Dx9.Dx9Plan.WorkFile));
         if (plan.Platform == Vulkan.VulkanPlan.Platform && engine.VulkanOnly && Vulkan.Hookshot.Is(game))
         {
             Vulkan.Hookshot.Materialize(workDir);
@@ -478,6 +483,12 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
         if (plan.Platform == Vulkan.VulkanPlan.Platform)
         {
             Vulkan.VulkanPlan.Materialize(plan, recording ?? throw new InvalidOperationException("a Vulkan plan replays only from a recording"), workDir);
+            return;
+        }
+        if (plan.Platform == Dx9.Dx9Plan.Platform)
+        {
+            if (topUp != null) throw new InvalidOperationException("a DirectX 9 plan has no top-up: it is materialized whole");
+            Dx9.Dx9Plan.Materialize(plan, game, engine, reader, workDir, Log, ct);
             return;
         }
         Directory.CreateDirectory(workDir);

@@ -131,6 +131,7 @@ public sealed class GameRecord
     public Dictionary<string, string> RecorderFiles { get; set; } = [];   // file name in the exe folder -> SHA-256 we installed (scskiller.ini: AppStore.LoadInis)
     public bool IniIsUsers { get; set; }                     // an earlier build's: the scskiller.ini there is the user's (now its folder's IniOwner)
     public string? RecorderExe { get; set; }                 // the game's exe while a recorder is installed: uninstall finds it without a scan
+    public string? Dxvk9Dll { get; set; }                    // DXVK's d3d9.dll SCSKiller put beside the exe of a DirectX 9 game (Dx9.DxvkD3D9): taken out by hash, by the setting or an uninstall
     public string? RecorderInstallDir { get; set; }          // and its install root, for the running check
     public string? VulkanLayer { get; set; }                 // the Vulkan recorder's manifest registered for this game (VulkanLayer); null = none
     public string? VulkanLayerSha { get; set; }              // ...and the SHA-256 of the layer's copy beside it

@@ -24,8 +24,8 @@ the compile queue and the recorder's lifecycle. It builds for Windows (`net10.0-
   finds in the user's folders of games (each folder in one is a game). `GameFiles` picks the real
   exe and is the only anti-cheat detector. `Vac` decides Valve Anti-Cheat. `ReShade` classifies shader mods.
 - *Engine readers* (`Unreal/`, `Unity/`, `FromSoft/`, `ReEngine/`, `RedEngine/`, `Northlight/`, `Dagor/`, `Rage/`,
-  `Source2/`, `NaughtyDog/`, `SantaMonica/`, `Nixxes/`, `Tank/`, `Decima/`, `Luminous/`, `ForzaTech/`, `BlackSpace/`, `Swarm/`, `Snowdrop/`, `Frostbite/`, `CryEngine/`, and `Carved/` for any
-  game shipping raw DXBC/DXIL): each lists the build's shaders as a `ShaderIndex` grouped in shader maps (shaders that can be drawn
+  `Source2/`, `NaughtyDog/`, `SantaMonica/`, `Nixxes/`, `Tank/`, `Decima/`, `Luminous/`, `ForzaTech/`, `BlackSpace/`, `Swarm/`, `Snowdrop/`, `Frostbite/`, `CryEngine/`, `Dx9/` for
+  DirectX 9 games of any engine, and `Carved/` for any game shipping raw DXBC/DXIL): each lists the build's shaders as a `ShaderIndex` grouped in shader maps (shaders that can be drawn
   together) and reads their bytes on demand. A shader is the SHA-1 of its container (`ShaderContainer.Parse`). A DirectX 12
   game with no readable shader at all, or such a DirectX 11 game (`CarvedReader.RecordedOnly`), plans only the
   pipelines of this PC's recording, from the shader bytes it holds.
@@ -53,6 +53,13 @@ every shader the game creates, each a bare `'B'` (`proxy/shaders11.h`). Otherwis
 the recorder DLL and the work folder's databases, in a new folder, and runs it. In that copy the DLL runs in warm mode
 (only in a process exporting `SCSKiller_WarmHost`) and creates every item on a D3D12 or D3D11 device. The parent
 relays progress and handles pause, stop and the heartbeat.
+
+**scskiller_warm9.exe** (`proxy/warm9.cpp`, x86 and x64). A DirectX 9 plan's warm. It stages a copy of itself named like the
+game's exe beside DXVK's `d3d9.dll` and the game's `dxvk.conf`, and that copy creates every planned shader on a hidden
+D3D9 device and draws it once, so DXVK compiles its pipeline into the driver's Vulkan cache. It creates a batch of 256
+whole before drawing it, so DXVK's compiler threads build the batch in parallel. The parent restarts a child that
+crashed or hung, from that batch one item at a time, and skips the item that crashes alone. See
+[DirectX 9](#directx-9-nvidia-through-dxvk).
 
 **Selftest** (`proxy/selftest.cpp`, `probe11.cpp`, `layout11.cpp`). Checks the recorder end to end on the real GPU and
 probes driver cache behaviour. Every fact under [Driver caches](#driver-caches) has a probe. The header lists them.
@@ -231,6 +238,9 @@ nothing else, and sets only the game page's similar-systems line.
   when the game exits; its `scskiller.cfg` goes at once, beside a running game too (`StripIni`). Verdicts come from the
   scan, a refresh, a game's exit, an exe or build change, and a full check of every recorder game every 2 minutes
   (`CheckRecorderGames`), the only one that sees anti-cheat an update puts deep in an install while the app runs.
+- *DXVK for DirectX 9* (`ScsKiller.PlaceDxvk`) goes beside a game's exe only after the same check an install makes
+  (`RefuseAntiCheat`). Its game status says "Unsupported" while anti-cheat or VAC is seen, unless the game ships its own
+  DXVK, which puts nothing in the folder. SCSKiller's copy comes out as soon as either shows up.
 - *Install* checks before the copy, after it and as its last step. Engine readers read an anti-cheat game's exe file
   only for its archive key (`UnrealKeys`, `SoulsKeys`, `DecimaKeys`), never its running process.
 - *Admission* (`admitted()` in `proxy/proxy.cpp`) records only when `scskiller.cfg` carries a valid stamp for the exe
@@ -506,6 +516,46 @@ stages a warm covers.
 - **Proton:** D3D11 is DXVK's on every vendor, so every stage is warmed, in the game's prefix on its Proton, into the
   files the D3D12 route fills (NVIDIA's warm files placed in Steam's, Mesa's single file).
 
+### DirectX 9 (NVIDIA, through DXVK)
+
+NVIDIA's DirectX 9 driver keeps no shader cache on disk, so nothing can be compiled ahead for it. Its Vulkan cache is
+keyed on the exe's file name, so the game is moved onto DXVK and the warm fills that cache.
+
+- **Reading** (`Dx9/`). `Dx9Reader` takes a game whose exe imports `d3d9.dll` (`CarvedReader.Api`) or a Unity game on
+  D3D9, ahead of `Carved/`, and a 32-bit game whose exe and own DLLs import `d3d9.dll` and `d3d11.dll`, `d3d10.dll` or `d3d10_1.dll` (`AlsoNewer`:
+  Batman: Arkham City, BioShock), as the later API's compile takes no 32-bit game; its page says to play it with that API off. `ManualSource` takes a
+  32-bit exe the user adds only on Windows, when it runs DirectX 9 and has no anti-cheat (`Dx9Game`: Deadpool), or when it
+  launches such an exe. `Dx9Carver` finds Direct3D 9 programs (vs/ps 1.1 to 3.0) stored raw in any file: compiled
+  effects, Source's `.vcs`, Gamebryo's `.sdp`, XNA's `.xnb`, packs and the exe itself. `Dx9Bytecode` checks each token
+  stream whole, so random data and other binaries give none (0 in 4.7 GB measured). `Dx9Unpack` opens the compressed
+  containers by their own headers: zlib streams, zip entries, Unreal Engine 3 packages (zlib or LZO blocks, `Lzo1x`; a chunk that decodes to more than 256 MB, a fully
+  compressed package, in parts of 64 MB, each with the blocks a program may run into)
+  and LZMA (Source). `EvolutionCache` reads Digital Extremes' Evolution Engine packs (The Darkness II) through the
+  `.toc` beside each `.cache`: 96-byte entries, compressed ones in blocks of LZF (4-byte big-endian sizes) or Oodle
+  (not decoded, left zero), as LotusLib reads them. A container whose header and sizes check but whose bytes don't decode
+  (an LZX block) makes its file one of `ShaderIndex.Unread`, so the page says some shader files can't be read yet. Unity's DirectX 9 subprograms come from the Unity reader
+  (`UnityReader.D3D9Segment`). `Dx9Engines` names the engine for the label only: every engine is read the same way.
+  When the first 512 MB read hold no program the whole install is read. A game with no program in its files builds them
+  at run time and stays unsupported.
+- **Plan** (`Dx9Plan`, platform `D3D9 (DXVK)`). Every vertex and pixel shader once, as `'7'` items (stage and SHA-1),
+  in `scskiller_gen.db` after their `'B'` blobs, and `scskiller_d3d9.txt` marks the work folder for `Warmer.StartDx9`.
+  It runs on Windows, on NVIDIA only (AMD's DirectX 9 cache wants the game's own draws, `Planner.Dx9AmdReason`).
+- **DXVK** (`DxvkD3D9`). DXVK 3.2.1's `d3d9.dll`, from the release `proxy/CMakeLists.txt` downloads with both hashes
+  pinned, ships in `native\dxvk\x32` and `native\dxvk\x64`. Before the warm (`ScsKiller.PlaceDxvk`) the DLL of the
+  game's bitness goes beside its exe, only where no `d3d9.dll` is there, and after the anti-cheat and VAC check an
+  install does. Its place is kept in `GameRecord.Dxvk9Dll`. A DXVK the game or the user already has is used as it is,
+  and a mod's `d3d9.dll` blocks the compile. SCSKiller takes its own copy out, only while it still holds the release's
+  bytes, when the setting "Compile DirectX 9 games through DXVK" goes off, when anti-cheat or VAC shows up, or on
+  uninstall.
+- **Warm**. `scskiller_warm9.exe` of the game's bitness runs on that same DLL and the game's `dxvk.conf`, under the
+  game's exe name. DXVK queues a shader's pipeline library to its compiler threads when the shader is made and builds it
+  at its first draw at the latest, so each batch of 256 is made first, then each shader drawn once with a fixed partner,
+  as degenerate triangles behind an event query. A Steam game's DXVK reads Steam's cache folder, so its warm runs
+  under the same variables (`DxvkSteamDir`), as for DirectX 11.
+- **Not measured yet** on an NVIDIA GPU: how many of the game's own pipelines the warm hits. DXVK's pipeline key also
+  holds state the warm can't know (vertex layout, render target formats, blend). What the warm brings is the shaders'
+  SPIR-V, compiled once by DXVK, and the driver's compile of each shader.
+
 ### Ray tracing
 
 Every vendor caches state objects per exe name and hits on an exact repeat (`VendorCaps.RtCacheGranularity`).
@@ -617,6 +667,9 @@ A caller that can't read stdout (Proton) passes `--out` and `--err`: the lines g
 and the exit code. The Linux Vulkan warm says `stopping` once it passed a stop on, then ends its replayer only if it
 hasn't exited `SCSKILLER_WARM_EXIT_S` later. With `--alive-file` the warm stops once the caller stops touching it, and ends its child only if
 no last line came `SCSKILLER_WARM_EXIT_S` after that. Memory budget: `SCSKiller_WarmMemory` in `proxy/proxy.cpp`.
+
+`scskiller_warm9.exe` (`proxy/warm9.cpp`) speaks the same protocol (`stage`, `start`, `progress`, `done`, `error`,
+`exit`) with `--d3d9 <dll>` and `--dxvk-conf <file>`. It ignores the D3D12 warm's options.
 
 ### scskiller_creates.csv
 

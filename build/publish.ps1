@@ -13,6 +13,8 @@ Builds dist\SCSKiller\ and dist\SCSKiller.zip:
                            + fossilize-replay.exe (Fossilize's replayer, patched in the proxy's CMake: the Vulkan warm's)
                            + VkLayer_scskiller.dll (Fossilize's capture layer, patched the same: the Vulkan recorder)
                            + preload\winmm.dll, version.dll, dinput8.dll (the recorder's preloader in Streamline games)
+                           + scskiller_warm9.exe (x86\ too: the DirectX 9 warm through DXVK) and dxvk\x64, dxvk\x32\d3d9.dll
+                             (DXVK 3.2.1's, downloaded and pinned by the proxy's CMake configure)
   THIRD-PARTY-NOTICES.md   every third-party component and its licence; notices\ holds the Microsoft packages' own notices
 
 The CLI can't sit next to the app: scskiller.exe and SCSKiller.exe are the same file name on NTFS.
@@ -77,13 +79,22 @@ Copy-Item (Join-Path $build "Release\scskiller_warm.exe"), (Join-Path $build "Re
 New-Item -ItemType Directory -Force (Join-Path $native "segheap"), (Join-Path $native "preload") | Out-Null
 Copy-Item (Join-Path $build "Release\preload\*.dll") (Join-Path $native "preload")
 Copy-Item (Join-Path $build "Release\segheap\scskiller_warm.exe") (Join-Path $native "segheap")
-# the DirectX 9 recorder, also as x86 for 32-bit games: a Win32 build of the same CMake project makes only it
+# the DirectX 9 recorder and warm, also as x86 for 32-bit games: a Win32 build of the same CMake project makes only those
 $build86 = Join-Path $repo "proxy\build-x86"
 Run cmake @("-S", (Join-Path $repo "proxy"), "-B", $build86, "-A", "Win32", "-DSCSK_VERSION=$scskVersion")
 Run cmake @("--build", $build86, "--config", "Release")
 New-Item -ItemType Directory -Force (Join-Path $native "x86") | Out-Null
 Copy-Item (Join-Path $build "Release\d3d9.dll") $native
 Copy-Item (Join-Path $build86 "Release\d3d9.dll") (Join-Path $native "x86")
+# the DirectX 9 warm, x64 and x86, and DXVK's d3d9.dll of each bitness it runs on (dxvk\x64, dxvk\x32: Dx9\DxvkD3D9.cs)
+Copy-Item (Join-Path $build "Release\scskiller_warm9.exe") $native
+Copy-Item (Join-Path $build86 "Release\scskiller_warm9.exe") (Join-Path $native "x86")
+foreach ($arch in @(@($build, "x64"), @($build86, "x32"))) {
+    $dxvk = Join-Path $arch[0] ("Release\dxvk\" + $arch[1] + "\d3d9.dll")
+    if (-not (Test-Path $dxvk)) { throw "DXVK's $($arch[1])\d3d9.dll wasn't fetched by the CMake build (proxy/CMakeLists.txt)" }
+    New-Item -ItemType Directory -Force (Join-Path $native ("dxvk\" + $arch[1])) | Out-Null
+    Copy-Item $dxvk (Join-Path $native ("dxvk\" + $arch[1]))
+}
 if ($NativeOnly) { KeyScan @($native); Write-Host "dist\SCSKiller\native only"; return }
 
 # 2. app + CLI
@@ -194,7 +205,7 @@ foreach ($n in @(
 #    runtimeconfig.json listing includedFrameworks rather than a shared framework
 $expected = "SCSKiller.exe", "oodle-data-shared.dll", "zlib-ng2.dll", "vcruntime140.dll", "VC-REDIST.txt", "cli\scskiller.exe", "cli\scskillerw.exe", "cli\vcruntime140.dll",
     "cli\oodle-data-shared.dll", "cli\zlib-ng2.dll", "native\scskiller_warm.exe", "native\segheap\scskiller_warm.exe", "native\d3d12.dll", "native\amd_ags_x64.dll", "native\scskiller_ags.dll", "native\fossilize-replay.exe",
-    "native\VkLayer_scskiller.dll", "native\d3d9.dll", "native\x86\d3d9.dll", "native\preload\winmm.dll", "native\preload\version.dll", "native\preload\dinput8.dll",
+    "native\VkLayer_scskiller.dll", "native\d3d9.dll", "native\x86\d3d9.dll", "native\scskiller_warm9.exe", "native\x86\scskiller_warm9.exe", "native\dxvk\x64\d3d9.dll", "native\dxvk\x32\d3d9.dll", "native\preload\winmm.dll", "native\preload\version.dll", "native\preload\dinput8.dll",
     "hostfxr.dll", "coreclr.dll", "cli\hostfxr.dll", "cli\coreclr.dll", "Microsoft.WindowsAppRuntime.dll",
     "Microsoft.WindowsAppRuntime.Insights.Resource.dll", "libSkiaSharp.dll", "libHarfBuzzSharp.dll", "av_libglesv2.dll",
     "THIRD-PARTY-NOTICES.md", "LICENSE", "LICENSE-EXCEPTION.txt", "notices\dotnet-THIRD-PARTY-NOTICES.txt",

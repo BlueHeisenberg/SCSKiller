@@ -162,6 +162,7 @@ public sealed class Warmer(IGpuVendorBackend vendor, string? warmExe = null) : I
         try
         {
             var own = GpuBackends.OwnDriver(vendor);
+            if (Dx9.Dx9Plan.IsWork(workDir) && !options.Vulkan) return StartDx9(game, workDir, options, progress, gpu, host);
             var exe = warmExe ?? NativeTools.Find(ExeFor(own, options.Vulkan))
                       ?? throw new FileNotFoundException($"{ExeFor(own, options.Vulkan)} not found next to the app or in {Path.Combine("proxy", "build", "Release")}");
             string? stagePath = null;
@@ -203,6 +204,22 @@ public sealed class Warmer(IGpuVendorBackend vendor, string? warmExe = null) : I
             host.Dispose();
             throw;
         }
+    }
+
+    /// <summary>A DirectX 9 plan's warm (Dx9Plan): scskiller_warm9 of the game's bitness, staged under its exe name beside the
+    /// DXVK d3d9.dll the game runs on (or the shipped one it gets) and the game's dxvk.conf, so DXVK builds and the driver
+    /// caches what the game's run will look up. NVIDIA's Vulkan cache is keyed on the exe's file name alone: no install layout.</summary>
+    WarmRun StartDx9(Game game, string workDir, WarmOptions options, IProgress<WarmProgress>? progress, GpuInfo gpu, IWarmHost host)
+    {
+        var x86 = Games.GameFiles.Is32Bit(game.ExePath);
+        var exe = NativeTools.Find(Dx9.Dx9Plan.WarmExe(x86))   // never warmExe: that one is the D3D12 warm's
+                  ?? throw new FileNotFoundException($"{Dx9.Dx9Plan.WarmExe(x86)} not found next to the app or in {Path.Combine("proxy", "build", "Release")}");
+        var dll = Dx9.DxvkD3D9.ForWarm(game) ?? throw new FileNotFoundException(Dx9.DxvkD3D9.Blocker(game) ?? Dx9.DxvkD3D9.MissingReason);
+        string[] args = ["--d3d9", host.WarmPath(dll)];
+        if (Dx9.DxvkD3D9.Config(game) is { } conf) args = [.. args, "--dxvk-conf", host.WarmPath(conf)];
+        Log?.Report($"{game.Name}: the compile runs {Path.GetFileName(exe)} ({(x86 ? "x86" : "x64")}) on DXVK's {dll}");
+        // a Steam game's DXVK reads Steam's Vulkan cache folder (options.CacheEnv, ScsKiller.DxvkWarmEnv), as for DirectX 11
+        return new WarmRun(host, vendor, gpu, exe, game, workDir, options, progress, StuckAfter, null, MaxRecoveries, CrashFloor, VulkanEnv(Environment, options.CacheEnv), args, Log);
     }
 
     /// <summary>scskiller_warm's --ags arguments: on AMD, for a game that registers with AGS (an Xbox app game holds its
@@ -512,8 +529,9 @@ sealed class WarmRun : IWarmRun
     {
         _host = host;
         _stuckAfter = stuckAfter;
-        // a Vulkan warm writes the driver's Vulkan cache: under a redirect (Steam's shader pre-caching) there, else in the vendor's own folder
-        var redirect = OperatingSystem.IsWindows() && o.Vulkan && (Vulkan.VulkanPlan.CachePath(env, vendor.Vendor) ?? Vulkan.VulkanPlan.DefaultCache(vendor.Vendor)) is { } path
+        // a Vulkan warm writes the driver's Vulkan cache: under a redirect (Steam's shader pre-caching) there, else in the vendor's own
+        // folder. So does a DirectX 9 warm, through DXVK
+        var redirect = OperatingSystem.IsWindows() && (o.Vulkan || Dx9.Dx9Plan.IsWork(workDir)) && (Vulkan.VulkanPlan.CachePath(env, vendor.Vendor) ?? Vulkan.VulkanPlan.DefaultCache(vendor.Vendor)) is { } path
             && Directory.Exists(path) ? path : null;
         long Usage()
         {

@@ -48,6 +48,7 @@ SCSKiller's own licence: GPL-3.0-or-later (LICENSE), with an additional permissi
 | libsodium (libsodium.dll, libsodium.so) | 1.0.22 | ISC | Copyright (c) 2013-2026 Frank Denis | https://libsodium.org | [L28](#l28) |
 | Vulkan-Headers (proxy/third_party/vulkan) | 1.4 (source tree) | Apache-2.0 | Copyright 2015-2026 The Khronos Group Inc. | https://github.com/KhronosGroup/Vulkan-Headers | [L4](#l4) |
 | AMD GPU Services (amd_ags_x64.dll) | 6.3.1 | MIT | Copyright (c) 2025 Advanced Micro Devices, Inc. | https://github.com/GPUOpen-LibrariesAndSDKs/AGS_SDK | [L29](#l29) |
+| DXVK (dxvk\x64\d3d9.dll, dxvk\x32\d3d9.dll) | 3.2.1 | Zlib | Copyright (c) 2017 Philip Rebohle, Copyright (c) 2019 Joshua Ashton, Copyright (c) 2019 Robin Kertels, Copyright (c) 2023 Jeffrey Ellison | https://github.com/doitsujin/dxvk | [L44](#l44) |
 | Inter (font, in d3d12.dll) | 4.1 | OFL-1.1 | Copyright (c) 2016 The Inter Project Authors | https://github.com/rsms/inter | [L31](#l31) |
 | Fluent UI System Icons (font) | 1.1.344 | MIT | Copyright (c) 2020 Microsoft Corporation | https://github.com/microsoft/fluentui-system-icons | [L32](#l32) |
 | Selawik (font) | 1.01 | OFL-1.1 | Copyright 2015, Microsoft Corporation | https://github.com/microsoft/Selawik | [L33](#l33) |
@@ -78,6 +79,7 @@ SCSKiller's own licence: GPL-3.0-or-later (LICENSE), with an additional permissi
 - **Velopack**: the installer and updater. Its Update.exe and Setup.exe come from the same MIT source, built by `vpk pack`.
 - **NSec.Cryptography**: verifies the Ed25519 signature on the update feed. Its NOTICE lists libsodium (ISC) and RFC 6234 sample code (Simplified BSD).
 - **Vulkan-Headers (proxy/third_party/vulkan)**: Headers only, for the proxy self-test and the Vulkan recorder's own code (its feature table, `proxy/vk_features.h`, is generated from them).
+- **DXVK (dxvk\x64\d3d9.dll, dxvk\x32\d3d9.dll)**: the release's d3d9.dll of each bitness, unmodified, in native\dxvk\, downloaded by the proxy's CMake configure from the release tarball, both pinned by SHA-256. With the user's setting on, SCSKiller copies the one of a DirectX 9 game's bitness beside its exe on NVIDIA, so the game runs on Vulkan and scskiller_warm9.exe compiles its shaders into the driver's Vulkan cache; it takes the copy out again only while its bytes are still the release's.
 - **AMD GPU Services (amd_ags_x64.dll)**: AMD's signed release DLL, unmodified, in native\, downloaded by the proxy's CMake configure and pinned by SHA-256. scskiller_warm.exe loads it on AMD to create its device under a game's AGS app name.
 - **Fossilize (fossilize-replay.exe, scskiller_warm.exe, VkLayer_scskiller.dll, libVkLayer_scskiller.so, patched)**: built from source by the proxy's CMake configure at a pinned commit with the submodules the replayer needs, each source archive checked against a pinned SHA-256, with proxy/third_party/fossilize/scskiller.patch applied (the Vulkan warm's stop and its list of created pipelines, and the capture layer behind the recorder's admission). scskiller_warm.exe links its replayer interface, VkLayer_scskiller.dll and libVkLayer_scskiller.so are its capture layer. Its Vulkan headers are Vulkan-Headers.
 - **Inter (font, in d3d12.dll)**: Inter SemiBold's glyphs for the in-game panel's texts, rasterized at four sizes into `proxy/overlay_font.h` by `proxy/overlay_font.py` and compiled into the recorder. The font file isn't shipped.
@@ -2011,6 +2013,37 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### L44
+
+Used by: DXVK (dxvk\x64\d3d9.dll, dxvk\x32\d3d9.dll)
+
+```text
+                  Copyright (c) 2017 Philip Rebohle
+                  Copyright (c) 2019 Joshua Ashton
+                  Copyright (c) 2019 Robin Kertels
+                  Copyright (c) 2023 Jeffrey Ellison
+
+                          zlib/libpng license
+
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+– The origin of this software must not be misrepresented; you must not
+  claim that you wrote the original software. If you use this software
+  in a product, an acknowledgment in the product documentation would be
+  appreciated but is not required.
+
+– Altered source versions must be plainly marked as such, and must not
+  be misrepresented as being the original software.
+
+– This notice may not be removed or altered from any source distribution.
 ```
 
 ## Trademarks
