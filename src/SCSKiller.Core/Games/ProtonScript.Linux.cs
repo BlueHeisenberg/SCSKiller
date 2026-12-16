@@ -192,7 +192,7 @@ sealed partial class ProtonScript
     }
 
     /// <summary>The settings config_info records, by their assignment's tokens, as a compile's run computes them: no wined3d,
-    /// no dxgi=b, no disablenvapi or forcenvapi, no dxvkd3d8 in its compatibility config or environment.</summary>
+    /// no dxgi=b, no disablenvapi or forcenvapi, no dxvkd3d8 or nod8vk in its compatibility config or environment.</summary>
     static readonly Dictionary<string, Func<ProtonScript, string?>> Settings = new(StringComparer.Ordinal)
     {
         ["\"wined3d\" in g_session . compat_config"] = _ => "False",
@@ -201,6 +201,9 @@ sealed partial class ProtonScript
         ["( ( \"disablenvapi\" not in g_session . compat_config or \"forcenvapi\" in g_session . compat_config ) and g_proton . host_pe_arch != \"aarch64-windows\" )"] =
             s => RuntimeInformation.OSArchitecture == Architecture.X64 ? s.Nvapi() : null,
         ["\"dxvkd3d8\" in g_session . compat_config"] = _ => "False",
+        // GE-Proton 11-14+: d3d8 uses DXVK's d8vk unless it's disabled or wined3d is requested
+        ["not use_wined3d and \"nod8vk\" not in g_session . compat_config"] = _ => "True",
+        ["not use_wined3d and not ( \"nod8vk\" in g_session . compat_config )"] = _ => "True",
     };
 
     /// <summary>use_nvapi for a compile's run. Proton Experimental's and GE-Proton's init_session add disablenvapi when

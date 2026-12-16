@@ -4,6 +4,12 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Linux: Games whose prefix was last set up with GE-Proton 11-14 or newer compile again. Those Proton versions compute
+  the d3d8 setting from `nod8vk` rather than `dxvkd3d8`, which SCSKiller couldn't read and stopped the compile with a
+  prefix error.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**
