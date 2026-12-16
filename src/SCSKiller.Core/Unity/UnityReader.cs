@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using SCSKiller.Core.App;
 using SCSKiller.Core.Carved;
 using SCSKiller.Core.Games;
 using SCSKiller.Core.Unreal;
@@ -17,8 +18,12 @@ namespace SCSKiller.Core.Unity;
 /// DX12 player run (Unity has no separate Windows DX12 shader platform), so the index is one DXBC set; ComputeShader
 /// objects (72) keep theirs raw. No root signatures ship (Unity builds them at run time): DX12 needs a recording.
 /// Maps: one per Shader object (its passes and keyword variants are what pair), platform PCD3D_SM5 (PCD3D_SM6 when DXIL),
-/// so the planner treats them like Unreal's shader maps. EngineInfo: Family "Unity", Version "2022.3.62f2".</summary>
-public sealed class UnityReader : IEngineReader
+/// so the planner treats them like Unreal's shader maps. Genshin Impact links the player into its exe (no UnityPlayer.dll) and
+/// keeps its bundles in sealed .blk files, as Zenless Zone Zero does, Honkai: Star Rail in .block ones (<see cref="HoyoKeys"/>). Its variants without code name a program another variant
+/// carries (37,000 of 43,000 in 7.3, each with the same statistics as one with code), so the carve finds every program. EngineInfo: Family "Unity", Version "2022.3.62f2".</summary>
+/// <param name="dataDir">the app's data folder: a sealed game's tables are kept there (local only); null = sealed files aren't opened</param>
+/// <param name="download">see <see cref="HoyoKeys.Get"/> (tests pass a fake, and its <paramref name="pinned"/>)</param>
+public sealed class UnityReader(string? dataDir = null, Func<string, byte[]?>? download = null, string pinned = HoyoKeys.UrlSha256) : IEngineReader
 {
     public const string Family = "Unity";
 
@@ -44,10 +49,41 @@ public sealed class UnityReader : IEngineReader
                 .FirstOrDefault(d => File.Exists(GameFiles.Find(d, "globalgamemanagers")) || File.Exists(GameFiles.Find(d, "data.unity3d")));
             if (data != null) return (dir, data);
         }
-        return null;
+        return Path.GetDirectoryName(game.ExePath) is { Length: > 0 } exeDir
+            && GameFiles.Find(exeDir, Path.GetFileNameWithoutExtension(game.ExePath) + "_Data") is var linked && IsSealedGame(linked) ? (exeDir, linked) : null;
     }
 
-    public int ReaderVersion(EngineInfo engine) => 2;
+    /// <summary>The data folder of a game whose bundles are sealed files: Genshin Impact's, Zenless Zone Zero's, Honkai: Star Rail's.</summary>
+    static bool IsSealedGame(string data) =>
+        Sealed.Any(s => Path.Combine(data, "StreamingAssets", s.Folder) is var d && Directory.Exists(d) && GameFiles.EnumerateFiles(d, "*" + s.Extension, Deep).Any());
+
+    static readonly (string Folder, string Extension)[] Sealed = [(Path.Combine("AssetBundles", "blocks"), ".blk"), ("Blocks", ".blk"), (StarRailFolder, ".block")];
+    static bool IsSealedFile(string path) => Sealed.Any(s => path.EndsWith(s.Extension, StringComparison.OrdinalIgnoreCase));
+    static string StarRailFolder => Path.Combine("Asb", "Windows");
+
+    /// <summary>Star Rail's Shader objects have a layout of their own (<see cref="DictionaryBlob"/>).</summary>
+    static bool IsStarRail(string data) => IsSealedGame(data) && Directory.Exists(Path.Combine(data, "StreamingAssets", StarRailFolder));
+    static readonly EnumerationOptions Deep = new() { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = 0, MaxRecursionDepth = 2 };
+
+    public const string NoTables = "its shader files are sealed and the download that opens them failed. Check your connection, then scan again";
+
+    HoyoKeys? Keys(Game game, string data, IProgress<string>? log = null) =>
+        dataDir != null && IsSealedGame(data) ? HoyoKeys.Get(dataDir, game, download, pinned, log) : null;
+
+    /// <summary>A sealed game's resource revision: it downloads new .blk files without a change to its exe.</summary>
+    public string IndexStamp(Game game)
+    {
+        if (Find(game) is not var (_, data) || !IsSealedGame(data)) return "";
+        var persistent = Path.Combine(data, "Persistent");
+        try
+        {
+            return "res:" + (IsStarRail(data) ? Convert.ToHexStringLower(SHA1.HashData(File.ReadAllBytes(Path.Combine(persistent, StarRailFolder, "M_BlockV.bytes"))))
+                : File.ReadAllText(Path.Combine(persistent, "res_revision")).Trim());
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return ""; }
+    }
+
+    public int ReaderVersion(EngineInfo engine) => 3;
 
     public EngineInfo? Detect(Game game)
     {
@@ -55,25 +91,32 @@ public sealed class UnityReader : IEngineReader
         string? version = null;
         int[]? apis = null;
         int probed = 0, readable = 0; // a few built-in Shader objects: a layout this reader can't read fails here, not as an empty index
-        foreach (var src in Sources(data, onlyManagers: true))
-            using (src)
-            {
-                version ??= src.File.UnityVersion;
-                if (src.File.Objects.FirstOrDefault(o => o.ClassId == BuildSettingsClass) is { } bs) apis ??= GraphicsApis(src.Read(bs.Start, (int)bs.Size));
-                foreach (var o in src.File.Objects.Where(o => o.ClassId == ShaderClass).Take(3 - probed))
+        string? noCodec = null;   // Star Rail's data.unity3d is packed with Oodle
+        var starRail = IsStarRail(data);
+        try
+        {
+            foreach (var src in Sources(data, onlyManagers: true))
+                using (src)
                 {
-                    probed++;
-                    try { if (ShaderBlob(src.Read(o.Start, (int)o.Size)) != null) readable++; }
-                    catch (Exception e) when (e is IOException or InvalidDataException) { }
+                    version ??= src.File.UnityVersion;
+                    if (src.File.Objects.FirstOrDefault(o => o.ClassId == BuildSettingsClass) is { } bs) apis ??= GraphicsApis(src.Read(bs.Start, (int)bs.Size));
+                    foreach (var o in src.File.Objects.Where(o => o.ClassId == ShaderClass).Take(3 - probed))
+                    {
+                        probed++;
+                        try { if (Programs(src, o, starRail) != null) readable++; }
+                        catch (Exception e) when (e is IOException or InvalidDataException) { }
+                    }
                 }
-            }
+        }
+        catch (NotSupportedException e) { noCodec = e.Message; }
         if (string.IsNullOrEmpty(version)) version = PeVersionInfo.GetVersionInfo(GameFiles.Find(player, "UnityPlayer.dll")) is { FileMajorPart: > 0 } v
             ? $"{v.FileMajorPart}.{v.FileMinorPart}.{v.FileBuildPart}" : "?";
         var lastRun = LastRun(PlayerLog(data));
         var launch = UnrealRhi.LaunchOptions(game);
         var api = Api(apis, lastRun, launch);
+        var sealedOut = IsSealedGame(data) && Keys(game, data) == null;
         return new EngineInfo(Family, version, null, api, false,
-            CarvedReader.OldDxReason(api) ?? (probed > 0 && readable == 0 ? $"Unity {version}: none of {probed} built-in shaders has DirectX (d3d11) code this reader can read" : null),
+            CarvedReader.OldDxReason(api) ?? noCodec ?? (sealedOut ? NoTables : probed > 0 && readable == 0 ? $"Unity {version}: none of {probed} built-in shaders has DirectX (d3d11) code this reader can read" : null),
             ApiGuessed: ApiGuessed(apis, LaunchApi(launch) ?? lastRun), OffersVulkan: apis?.Contains(VulkanApi) == true || api.StartsWith("Vulkan", StringComparison.Ordinal));
     }
 
@@ -101,7 +144,13 @@ public sealed class UnityReader : IEngineReader
     /// <summary><see cref="LocalLow"/>\&lt;company&gt;\&lt;product&gt;\Player.log (from *_Data\app.info); null when app.info doesn't name it.</summary>
     string? PlayerLog(string data)
     {
-        try { return File.ReadAllLines(GameFiles.Find(data, "app.info")) is [var company, var product, ..] ? Path.Combine(LocalLow, company, product, "Player.log") : null; }
+        try
+        {
+            if (File.ReadAllLines(GameFiles.Find(data, "app.info")) is not [var company, var product, ..]) return null;
+            var dir = Path.Combine(LocalLow, company, product);
+            var log = Path.Combine(dir, "Player.log");
+            return !File.Exists(log) && Path.Combine(dir, "output_log.txt") is var old && File.Exists(old) ? old : log;   // its name before Unity 2019
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
@@ -112,7 +161,10 @@ public sealed class UnityReader : IEngineReader
         if (!dataDirs.TryGetValue(game.ExePath, out var data) && Find(game) is var (_, found))
             dataDirs[game.ExePath] = data = found;   // a miss isn't kept: the install may be mid-update
         var log = data == null ? null : PlayerLog(data) is { } p ? new FileInfo(p) : null;
-        return (log is { Exists: true } ? $"{log.Length}|{log.LastWriteTimeUtc.Ticks}" : "") + "|" + UnrealRhi.LaunchOptions(game);
+        // a failed download of the tables is tried again at a scan once the hour changes
+        var tables = data == null || dataDir == null || !IsSealedGame(data) ? ""
+            : KeyFiles.Stamp(HoyoKeys.KeyFile(dataDir, game)) is { } s ? "|" + s : $"|no-tables:{DateTime.UtcNow:yyyyMMddHH}";
+        return (log is { Exists: true } ? $"{log.Length}|{log.LastWriteTimeUtc.Ticks}" : "") + "|" + UnrealRhi.LaunchOptions(game) + tables;
     }
 
     readonly ConcurrentDictionary<string, string> dataDirs = new(StringComparer.OrdinalIgnoreCase);
@@ -135,17 +187,24 @@ public sealed class UnityReader : IEngineReader
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
-    public ShaderIndex Index(Game game, EngineInfo engine, IProgress<string>? log, CancellationToken ct)
+    public ShaderIndex Index(Game game, EngineInfo engine, IProgress<string>? log, CancellationToken ct) => Index(game, engine, log, null, ct);
+
+    /// <summary><paramref name="progress"/> gets each whole percent of the bytes of the files read.</summary>
+    public ShaderIndex Index(Game game, EngineInfo engine, IProgress<string>? log, IProgress<(int Done, int Total)>? progress, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
         var data = Find(game)?.Data ?? throw new DirectoryNotFoundException($"{game.InstallDir}: no Unity data folder");
+        var keys = Keys(game, data, log);
+        if (keys == null && IsSealedGame(data)) throw new InvalidDataException($"{game.Name}: {NoTables}");
+        var skipped = new List<string>();
+        var starRail = IsStarRail(data);
         var locs = new Dictionary<string, Loc>();
         var shaders = new Dictionary<string, ShaderInfo>();
         var maps = new List<ShaderMap>();
         var mapHashes = new HashSet<string>();
         var bundles = new HashSet<Bundle>();
         int files = 0, shaderObjs = 0, computeObjs = 0, noBlob = 0, unreadable = 0, bad = 0;
-        foreach (var src in Sources(data, onlyManagers: false))
+        foreach (var src in Sources(data, onlyManagers: false, keys, skipped.Add, progress))
             using (src)
             {
                 ct.ThrowIfCancellationRequested();
@@ -156,7 +215,7 @@ public sealed class UnityReader : IEngineReader
                 {
                     if (o.ClassId == ShaderClass) shaderObjs++; else computeObjs++;
                     List<byte[]>? programs;
-                    try { programs = Programs(src.Read(o.Start, (int)o.Size), o.ClassId)?.ToList(); }
+                    try { programs = Programs(src, o, starRail)?.ToList(); }
                     catch (Exception e) when (e is IOException or InvalidDataException) { unreadable++; continue; } // a bad bundle block
                     if (programs == null) { noBlob++; continue; }
                     var shas = new List<string>();
@@ -180,6 +239,7 @@ public sealed class UnityReader : IEngineReader
                 }
             }
         located[game.Id] = locs;
+        if (skipped.Count > 0) log?.Report($"{skipped.Count} sealed files couldn't be read: {string.Join(", ", skipped.Take(5).Select(p => GameFiles.Rel(data, p)))}");
 
         using var content = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
         foreach (var path in locs.Values.Select(l => l.Path).Distinct().Order(GameFiles.PathOrder))
@@ -204,16 +264,17 @@ public sealed class UnityReader : IEngineReader
             Index(game, engine, null, ct);
             locs = located[game.Id];
         }
+        var (keys, starRail) = Find(game) is var (_, data) ? (Keys(game, data), IsStarRail(data)) : (null, false);
         var sent = new HashSet<string>();
         foreach (var file in sha1s.Where(locs.ContainsKey).Select(s => locs[s]).Distinct().GroupBy(l => (l.Path, l.Node)))
         {
-            using var src = Open(file.Key.Path, file.Key.Node);
+            using var src = Open(file.Key.Path, file.Key.Node, keys);
             if (src == null) continue;
             foreach (var l in file.OrderBy(l => l.Start))
             {
                 ct.ThrowIfCancellationRequested();
                 List<byte[]> programs;
-                try { programs = Programs(src.Read(l.Start, (int)l.Size), l.ClassId)?.ToList() ?? []; }
+                try { programs = Programs(src, new Obj(0, l.Start, l.Size, l.ClassId), starRail)?.ToList() ?? []; }
                 catch (Exception e) when (e is IOException or InvalidDataException) { continue; }
                 foreach (var c in programs)
                     if (Convert.ToHexStringLower(SHA1.HashData(c)) is var sha && sha1s.Contains(sha) && sent.Add(sha)) sink(sha, c);
@@ -223,9 +284,15 @@ public sealed class UnityReader : IEngineReader
 
     /// <summary>The containers of a Shader (its d3d11 blob, decompressed) or ComputeShader (raw) object; null = a Shader
     /// without d3d11 code.</summary>
-    static IEnumerable<byte[]>? Programs(byte[] obj, int cls) =>
-        cls == ComputeShaderClass ? Dxbc.Containers(obj).Select(c => c.Container)
-        : ShaderBlob(obj)?.SelectMany(b => Dxbc.Containers(b).Select(c => c.Container));
+    static IEnumerable<byte[]>? Programs(Source src, Obj o, bool starRail)
+    {
+        var obj = src.Read(o.Start, (int)o.Size);
+        if (o.ClassId == ComputeShaderClass) return Dxbc.Containers(obj).Select(c => c.Container);
+        Dictionary<long, Obj>? byId = null;
+        var blob = starRail ? DictionaryBlob(obj, id => (byId ??= src.File.Objects.DistinctBy(x => x.PathId).ToDictionary(x => x.PathId)).TryGetValue(id, out var held)
+            ? src.Read(held.Start, (int)held.Size) : null) : ShaderBlob(obj);
+        return blob?.SelectMany(b => Dxbc.Containers(b).Select(c => c.Container));
+    }
 
     /// <summary>One serialized file, loose or a node of <paramref name="In"/>; disposing it closes <paramref name="Owner"/>.</summary>
     public sealed record Source(string Path, string? Node, SerializedFile File, ReadAt Read, Bundle? In, IDisposable? Owner) : IDisposable
@@ -239,36 +306,49 @@ public sealed class UnityReader : IEngineReader
 
     /// <summary>Every serialized file under the data folder, loose or inside a UnityFS bundle (each file's first bytes decide,
     /// not its name). <paramref name="onlyManagers"/>: globalgamemanagers(.assets) only (loose or in data.unity3d).</summary>
-    static IEnumerable<Source> Sources(string data, bool onlyManagers)
+    static IEnumerable<Source> Sources(string data, bool onlyManagers, HoyoKeys? keys = null, Action<string>? skipped = null,
+        IProgress<(int Done, int Total)>? progress = null)
     {
         var opts = new EnumerationOptions { RecurseSubdirectories = !onlyManagers, IgnoreInaccessible = true, AttributesToSkip = 0, MaxRecursionDepth = 8 };
         var paths = GameFiles.EnumerateFiles(data, "*", opts).Where(p => !IsResource(p)).Order(GameFiles.PathOrder);
-        foreach (var path in onlyManagers ? paths.Where(p => Managers.Append("data.unity3d").Contains(System.IO.Path.GetFileName(p), StringComparer.OrdinalIgnoreCase)) : paths)
+        if (onlyManagers) paths = paths.Where(p => Managers.Append("data.unity3d").Contains(System.IO.Path.GetFileName(p), StringComparer.OrdinalIgnoreCase)).Order(GameFiles.PathOrder);
+        // a sealed game's time goes into its sealed files, whatever gigabytes of audio and video are beside them
+        bool Counts(string p) => keys == null || IsSealedFile(p);
+        var all = paths.Select(p => (Path: p, Size: progress != null && Counts(p) && new FileInfo(p) is { Exists: true } f ? f.Length : 0)).ToList();
+        long done = 0, total = Math.Max(1, all.Sum(f => f.Size));
+        var shown = -1;
+        foreach (var (path, size) in all)
         {
+            if ((int)(done * 100 / total) is var percent && percent != shown) progress?.Report((shown = percent, 100));
+            done += size;   // shown once the file is read: the next one's turn
             if (Open(path, null) is { } loose) { yield return loose; continue; }
             Bundle? b;
-            try { b = Bundle.Open(path); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { continue; }
+            try { b = Bundle.Open(path, keys); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+            {
+                if (IsSealedFile(path)) skipped?.Invoke(path);
+                continue;
+            }
             if (b == null) continue;
             using (b)
                 foreach (var n in b.Nodes.Where(n => !IsResource(n.Path) && (!onlyManagers || Managers.Contains(n.Path, StringComparer.OrdinalIgnoreCase))))
                 {
                     SerializedFile? sf;
                     try { sf = ReadSerialized(b.Reader(n), n.Size); }
-                    catch (InvalidDataException) { sf = null; }
+                    catch (InvalidDataException) { sf = null; if (keys != null) skipped?.Invoke(path); }
                     if (sf != null) yield return new Source(path, n.Path, sf, b.Reader(n), b, null);
                 }
         }
     }
 
     /// <summary>A loose serialized file, or one node of a bundle; null when it isn't one (or is gone).</summary>
-    static Source? Open(string path, string? node)
+    static Source? Open(string path, string? node, HoyoKeys? keys = null)
     {
         try
         {
             if (node != null)
             {
-                var bundle = Bundle.Open(path);
+                var bundle = Bundle.Open(path, keys);
                 if (bundle?.Nodes.FirstOrDefault(n => n.Path == node) is { } nd && ReadSerialized(bundle.Reader(nd), nd.Size) is { } f)
                     return new Source(path, node, f, bundle.Reader(nd), bundle, bundle);
                 bundle?.Dispose();

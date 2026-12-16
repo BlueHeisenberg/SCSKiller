@@ -4,6 +4,21 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**New on Windows**
+
+- Genshin Impact, Honkai: Star Rail and Zenless Zone Zero compile their DirectX 11 shaders from their game files on
+  NVIDIA, without a recording: nothing is added to the games' folders. The first scan downloads the tables that open
+  their files from AnimeStudio and keeps them on your PC.
+
+**Fixed**
+
+- Windows, Linux: Very large shaders of Unity games are read whole.
+- Windows: Games on Unity 2018 and older show the DirectX of their latest run.
+
+**Improved**
+
+- Windows, Linux: The progress bar moves while a Unity game's shaders are read.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**

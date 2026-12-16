@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using CUE4Parse.Compression;
 using K4os.Compression.LZ4;
 using SCSKiller.Core.Carved;
 
@@ -8,6 +9,7 @@ namespace SCSKiller.Core.Unity;
 /// <summary>Just enough of Unity's file formats to find compiled shaders (layouts as in AssetStudio / UnityPy):
 ///   - SerializedFile (loose *.assets / level* / globalgamemanagers, or a node of a bundle): header + object table, no type
 ///     tree needed (player builds strip it; a bundle's is skipped);
+///   - HoYoverse's sealed "Blb\x03" (Genshin Impact) and "mhy1" (Zenless Zone Zero) bundles, several in a row in a .blk file, and "ENCR" ones (Honkai: Star Rail) in a .block file, read as one bundle: <see cref="HoyoKeys"/>;
 ///   - UnityFS bundles: blocks info + node table, blocks (LZ4/LZ4HC/LZMA) decompressed only where a read needs them;
 ///   - Shader objects (class 48): the per-platform LZ4 <c>compressedBlob</c> located by its shape (<see cref="ShaderBlob"/>),
 ///     decompressed and carved for DXBC/DXIL containers; ComputeShader objects (72) keep theirs raw.</summary>
@@ -95,23 +97,32 @@ public static class UnityFiles
         public IReadOnlyList<Node> Nodes { get; }
         public long BlocksDecompressed { get; private set; }
 
-        Bundle(Microsoft.Win32.SafeHandles.SafeFileHandle file, string unity, (long, int, long, int, int)[] blocks, Node[] nodes) =>
-            (this.file, UnityVersion, this.blocks, Nodes) = (file, unity, blocks, nodes);
+        readonly Func<int, byte[], byte[]>? unseal;   // a sealed file's: block index and stored bytes -> compressed bytes
+
+        Bundle(Microsoft.Win32.SafeHandles.SafeFileHandle file, string unity, (long, int, long, int, int)[] blocks, Node[] nodes, Func<int, byte[], byte[]>? unseal = null) =>
+            (this.file, UnityVersion, this.blocks, Nodes, this.unseal) = (file, unity, blocks, nodes, unseal);
 
         public static bool IsBundle(ReadOnlySpan<byte> head) => head.StartsWith("UnityFS\0"u8);
 
-        public static Bundle? Open(string path)
+        public static bool IsSealed(ReadOnlySpan<byte> head) => IsBlb(head) || IsMhy(head) || IsEncr(head);
+        static bool IsBlb(ReadOnlySpan<byte> head) => head.StartsWith("Blb\x03"u8);
+        static bool IsMhy(ReadOnlySpan<byte> head) => head.StartsWith("mhy1"u8);
+        static bool IsEncr(ReadOnlySpan<byte> head) => head.StartsWith("ENCR\0"u8);
+
+        /// <param name="keys">opens sealed files too; without them they're no bundle</param>
+        public static Bundle? Open(string path, HoyoKeys? keys = null)
         {
             var f = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            try { return Open(f, RandomAccess.GetLength(f)) is { } b ? b : Close(f); }
+            try { return Open(f, RandomAccess.GetLength(f), keys) is { } b ? b : Close(f); }
             catch { f.Dispose(); throw; }
             static Bundle? Close(Microsoft.Win32.SafeHandles.SafeFileHandle f) { f.Dispose(); return null; }
         }
 
-        static Bundle? Open(Microsoft.Win32.SafeHandles.SafeFileHandle f, long length)
+        static Bundle? Open(Microsoft.Win32.SafeHandles.SafeFileHandle f, long length, HoyoKeys? keys)
         {
             var head = new byte[Math.Min(512, length)];
             RandomAccess.Read(f, head, 0);
+            if (keys != null && IsSealed(head)) return OpenSealed(f, length, keys);
             if (!IsBundle(head)) return null;
             var r = new Reader(head, bigEndian: true);
             r.Skip(8);
@@ -122,7 +133,13 @@ public static class UnityFiles
             int cbi = (int)r.U32(), ubi = (int)r.U32();
             var flags = r.U32();
             if (cbi is < 0 or > 64 << 20 || ubi is < 0 or > 64 << 20 || cbi > length) throw new InvalidDataException("bad UnityFS blocks info size");
-            if (ver >= 7) r.Align(16);
+            if (ver >= 7)
+            {
+                // Star Rail's data.unity3d doesn't pad here: its info starts where the zeros would be
+                var end = r.Pos;
+                r.Align(16);
+                if (head.AsSpan(end, r.Pos - end).ContainsAnyExcept((byte)0)) r.Pos = end;
+            }
             var at = (long)r.Pos;
             var info = new byte[cbi];
             RandomAccess.Read(f, info, (flags & 0x80) != 0 ? length - cbi : at);
@@ -145,6 +162,171 @@ public static class UnityFiles
             for (var i = 0; i < nodes.Length; i++) nodes[i] = new Node(bi.I64(), bi.I64(), bi.U32(), bi.CString());
             return new Bundle(f, unity, blocks, nodes);
         }
+
+        /// <summary>A sealed file's parts, one after another, as one bundle (node names are CAB-&lt;hash&gt;, unique).</summary>
+        sealed class Joined
+        {
+            public readonly List<(long UOff, int USize, long COff, int CSize, int Comp)> Blocks = [];
+            public readonly List<Node> Nodes = [];
+            readonly List<(int First, Func<byte[], byte[]> Unseal)> parts = [];
+            public long Size;   // uncompressed, of the parts so far
+
+            public void Part(Func<byte[], byte[]> unseal) => parts.Add((Blocks.Count, unseal));
+
+            public void Block(int unpacked, long at, int packed, int comp)
+            {
+                Blocks.Add((Size, unpacked, at, packed, comp));
+                Size += unpacked;
+            }
+
+            public byte[] Unseal(int block, byte[] data)
+            {
+                int lo = 0, hi = parts.Count - 1;   // the last part that starts at or before the block
+                while (lo < hi) { var mid = (lo + hi + 1) / 2; if (parts[mid].First <= block) lo = mid; else hi = mid - 1; }
+                return parts[lo].Unseal(data);
+            }
+        }
+
+        static Bundle OpenSealed(Microsoft.Win32.SafeHandles.SafeFileHandle f, long length, HoyoKeys keys)
+        {
+            var all = new Joined();
+            var head = new byte[64];
+            for (long at = 0; at < length;)
+            {
+                var got = head.AsSpan(0, RandomAccess.Read(f, head, at));
+                if (got.IsEmpty) throw new InvalidDataException("a sealed file that can't be read whole");
+                if (got.IndexOfAnyExcept((byte)0) is var pad and not 0)   // zeros between parts
+                {
+                    at += pad < 0 ? got.Length : pad;
+                    continue;
+                }
+                try
+                {
+                    at = IsBlb(got) ? ReadBlb(f, length, keys, at, head, all) : IsMhy(got) ? ReadMhy(f, length, keys, at, head, all)
+                        : IsEncr(got) ? ReadEncr(f, length, keys, at, head, all)
+                        : throw new InvalidDataException("no sealed bundle where one should start");
+                }
+                catch (Exception e) when (e is ArgumentOutOfRangeException or OverflowException) { throw new InvalidDataException("bad sealed bundle", e); }
+            }
+            return new Bundle(f, "", [.. all.Blocks], [.. all.Nodes], all.Unseal);
+        }
+
+        static byte[] Info(Microsoft.Win32.SafeHandles.SafeFileHandle f, long length, long at, int size)
+        {
+            if (size is < 48 or > 64 << 20 || at + size > length) throw new InvalidDataException("bad sealed bundle info size");
+            var info = new byte[size];
+            RandomAccess.Read(f, info, at);
+            return info;
+        }
+
+        /// <summary>One "Blb\x03" bundle: u32 info size, u32, 16-byte seed, sealed info, blocks. Info: u32 total size, u32 last
+        /// block's unpacked size, 12 bytes, u8 compression, u8 log2 of the others' unpacked size, then counts and self-relative
+        /// offsets of the block ends (u32, cumulative) and the nodes (u32 offset, u32 size, i64 name). Returns where it ends.</summary>
+        static long ReadBlb(Microsoft.Win32.SafeHandles.SafeFileHandle f, long length, HoyoKeys keys, long at, byte[] head, Joined all)
+        {
+            const int headSize = 28;
+            var info = Info(f, length, at + headSize, BinaryPrimitives.ReadInt32LittleEndian(head.AsSpan(4)));
+            var seed = head[12..headSize];
+            var schedule = keys.Schedule(seed);
+            keys.Unseal(seed, schedule, info);
+            int I(long o) => BinaryPrimitives.ReadInt32LittleEndian(info.AsSpan(checked((int)o)));
+            long L(long o) => o + BinaryPrimitives.ReadInt64LittleEndian(info.AsSpan(checked((int)o)));   // self-relative
+            int last = I(4), comp = info[20], log = info[21], blockCount = I(24), nodeCount = I(28);
+            long ends = L(32), table = L(40), start = at + headSize + info.Length, from = 0;
+            if (log > 30 || last < 0 || blockCount is <= 0 or > 1 << 24 || nodeCount is < 0 or > 1 << 20) throw new InvalidDataException("bad Blb info");
+            for (var i = 0; i < nodeCount; i++)
+            {
+                var n = table + 16 * i;
+                all.Nodes.Add(new Node(all.Size + (uint)I(n), (uint)I(n + 4), 0, Name(info.AsSpan(checked((int)L(n + 8))))));
+            }
+            all.Part(data =>
+            {
+                if (comp != OodleCompression || data.Length > 6) keys.Unseal(seed, schedule, data);
+                return data;
+            });
+            for (var i = 0; i < blockCount; i++)
+            {
+                long end = (uint)I(ends + 4 * i);
+                var us = i == blockCount - 1 ? last : 1 << log;
+                if (end < from || start + end > length) throw new InvalidDataException("Blb block past the end of the file");
+                all.Block(us, start + from, (int)(end - from), end - from == us ? 0 : comp);
+                from = end;
+            }
+            return start + from;
+        }
+
+        /// <summary>One "mhy1" bundle: u32 info size, sealed info, blocks, each sealed on its own with a header before its payload
+        /// (<see cref="HoyoKeys.UnsealMhy"/>). The info's payload: unpacked size, then compressed with the codec of the blocks (Oodle
+        /// or LZ4): node count, nodes (name in 261 bytes, u8 flags, offset, size), block count, blocks (packed and unpacked size).
+        /// Its numbers have their bytes shuffled in 6 (<c>S</c>) or 7 (<c>U</c>). Returns where it ends.</summary>
+        static long ReadMhy(Microsoft.Win32.SafeHandles.SafeFileHandle f, long length, HoyoKeys keys, long at, byte[] head, Joined all)
+        {
+            const int headSize = 8, infoEntry = 28, blockEntry = 8, nameSize = 0x105;
+            var info = Info(f, length, at + headSize, BinaryPrimitives.ReadInt32LittleEndian(head.AsSpan(4)));
+            keys.UnsealMhy(info, infoEntry);
+            static int S(ReadOnlySpan<byte> b) => b[2] | b[4] << 8 | b[0] << 16 | b[5] << 24;
+            static uint U(ReadOnlySpan<byte> b) => b[1] | (uint)b[6] << 8 | (uint)b[3] << 16 | (uint)b[2] << 24;
+            var o = HoyoKeys.MhyPayload(infoEntry);
+            var size = U(info.AsSpan(o));
+            var packed = info[(o + 7)..];
+            if (size > 64 << 20 || packed.Length == 0) throw new InvalidDataException("bad mhy1 info");
+            var comp = packed[0] == 0x8C ? OodleCompression : 3;
+            var d = Decompress(packed, (int)size, comp);
+            int nodeCount = S(d), p = 6;
+            if (nodeCount is < 0 or > 1 << 20) throw new InvalidDataException("bad mhy1 info");
+            for (var i = 0; i < nodeCount; i++, p += nameSize + 14)
+                all.Nodes.Add(new Node(all.Size + S(d.AsSpan(p + nameSize + 1)), U(d.AsSpan(p + nameSize + 7)), 0, Name(d.AsSpan(p, nameSize))));
+            var blockCount = S(d.AsSpan(p));
+            p += 6;
+            if (blockCount is < 0 or > 1 << 24) throw new InvalidDataException("bad mhy1 info");
+            all.Part(data =>
+            {
+                keys.UnsealMhy(data, blockEntry);
+                return data[HoyoKeys.MhyPayload(blockEntry)..];
+            });
+            at += headSize + info.Length;
+            for (var i = 0; i < blockCount; i++, p += 13)
+            {
+                int cs = S(d.AsSpan(p)), us = checked((int)U(d.AsSpan(p + 6)));
+                if (cs <= HoyoKeys.MhyPayload(blockEntry) || at + cs > length) throw new InvalidDataException("mhy1 block past the end of the file");
+                all.Block(us, at, cs, comp);
+                at += cs;
+            }
+            return at;
+        }
+
+        /// <summary>One "ENCR" bundle: a UnityFS one without versions or data hash, whose info and blocks may be mr0k-sealed
+        /// (<see cref="HoyoKeys.UnsealMr0k"/>). Returns where it ends.</summary>
+        static long ReadEncr(Microsoft.Win32.SafeHandles.SafeFileHandle f, long length, HoyoKeys keys, long at, byte[] head, Joined all)
+        {
+            const int headSize = 25;
+            var h = new Reader(head, bigEndian: true);
+            h.Skip(5);
+            long size = h.I64();
+            int packed = h.I32(), unpacked = h.I32();
+            var flags = h.U32();
+            if (size <= headSize || at + size > length || packed is <= 0 or > 64 << 20 || unpacked is < 0 or > 64 << 20 || headSize + (long)packed > size)
+                throw new InvalidDataException("bad ENCR header");
+            var info = new byte[packed];
+            var atEnd = (flags & 0x80) != 0;
+            RandomAccess.Read(f, info, atEnd ? at + size - packed : at + headSize);
+            var bi = new Reader(Decompress(keys.UnsealMr0k(info), unpacked, Codec((int)(flags & 0x3F))), bigEndian: true);
+            var blocks = new (int Unpacked, int Packed, int Comp)[bi.Count(1 << 24)];
+            for (var i = 0; i < blocks.Length; i++) blocks[i] = (bi.I32(), bi.I32(), Codec(bi.U16() & 0x3F));
+            for (int i = 0, n = bi.Count(1 << 20); i < n; i++) all.Nodes.Add(new Node(all.Size + bi.I64(), bi.I64(), bi.U32(), bi.CString()));
+            all.Part(keys.UnsealMr0k);
+            var from = at + headSize + (atEnd ? 0 : packed);
+            foreach (var b in blocks)
+            {
+                if (b.Unpacked < 0 || b.Packed < 0 || from + b.Packed > at + size) throw new InvalidDataException("ENCR block past the end of its bundle");
+                all.Block(b.Unpacked, from, b.Packed, b.Comp);
+                from += b.Packed;
+            }
+            return at + size;
+            static int Codec(int c) => c switch { 5 => 3, 6 or 7 => OodleCompression, _ => c };   // 5, 7: LZ4 and Oodle that may be sealed
+        }
+
+        static string Name(ReadOnlySpan<byte> s) => Encoding.UTF8.GetString(s[..Math.Max(0, s.IndexOf((byte)0))]);
 
         /// <summary>Uncompressed bytes [offset, offset + count) of the bundle's data.</summary>
         public byte[] Read(long offset, int count)
@@ -185,6 +367,7 @@ public static class UnityFiles
             var (_, us, co, cs, comp) = blocks[i];
             var src = new byte[cs];
             RandomAccess.Read(file, src, co);
+            if (unseal != null) src = unseal(i, src);
             BlocksDecompressed++;
             var b = Decompress(src, us, comp);
             if (cache.Count == CachedBlocks) cache.RemoveAt(0);
@@ -199,7 +382,9 @@ public static class UnityFiles
         }
     }
 
-    /// <summary>UnityFS compression: 0 none, 1 LZMA (5 property bytes, then the raw stream), 2 LZ4, 3 LZ4HC.</summary>
+    const int OodleCompression = 9;
+
+    /// <summary>UnityFS compression: 0 none, 1 LZMA (5 property bytes, then the raw stream), 2 LZ4, 3 LZ4HC; 6 Oodle (Star Rail's data.unity3d), 9 Oodle (sealed bundles).</summary>
     public static byte[] Decompress(byte[] src, int size, int comp)
     {
         switch (comp)
@@ -217,6 +402,15 @@ public static class UnityFiles
                     lzma.Code(i, o, src.Length - 5, size, null);
                     return o.Length == size ? o.GetBuffer()[..size] : throw new InvalidDataException("bad LZMA block");
                 }
+            case 6 or OodleCompression:
+                App.Codecs.Load(zlib: false);
+                // a reader can't go on without it: most of the game's files would count as unreadable and the plan as complete
+                if (OodleHelper.Instance is not { } oodle) throw new NotSupportedException(App.Codecs.NativeOodle ? App.Codecs.NoOodleDll : App.Codecs.NoNativeOodle);
+                var raw = new byte[size];
+                int got;
+                try { got = (int)oodle.Decompress(src, raw); }
+                catch (Exception e) { throw new InvalidDataException("bad Oodle block", e); }
+                return got == size ? raw : throw new InvalidDataException("bad Oodle block");
             default: throw new InvalidDataException($"unknown UnityFS compression {comp}");
         }
     }
@@ -242,6 +436,84 @@ public static class UnityFiles
         return null;
     }
 
+    /// <summary>Honkai: Star Rail's Shader object, found by its shape like <see cref="ShaderBlob"/>'s: after the platforms, for each
+    /// one (same count first) program offsets[], lengths[] and info bytes, an LZ4 dictionary, code offsets[], packed lengths[],
+    /// unpacked lengths[], u64 bits[] (set: packed with the dictionary) and the code. Its biggest shader has no code there but
+    /// a list of references (i32 file, i64 path id) to objects holding one program each: u32 size, code, u32 unpacked length,
+    /// u32 packed. <paramref name="other"/> reads an object of the same file by path id. Each d3d11 program, unpacked; null = none.</summary>
+    public static List<byte[]>? DictionaryBlob(ReadOnlySpan<byte> o, Func<long, byte[]?> other)
+    {
+        for (var p = 0; p + 16 <= o.Length; p += 4)
+        {
+            var n = U(o, p);
+            if (n is 0 or > 8 || p + 8 + 4 * (int)n > o.Length || U(o, p + 4 + 4 * (int)n) != n) continue;
+            var d3d11 = -1;
+            var valid = true;
+            for (var i = 0; i < n && valid; i++)
+            {
+                var platform = U(o, p + 4 + 4 * i);
+                valid = platform < 64;
+                if (platform == D3D11Platform) d3d11 = i;
+            }
+            if (valid && d3d11 >= 0 && DictionaryPrograms(o, p + 8 + 4 * (int)n, (int)n, d3d11, other) is { } programs) return programs;
+        }
+        return null;
+    }
+
+    static List<byte[]>? DictionaryPrograms(ReadOnlySpan<byte> o, int q, int platforms, int d3d11, Func<long, byte[]?> other)
+    {
+        (int At, int Count)[] a = new (int, int)[9], found = a;
+        ReadOnlySpan<int> widths = [4, 4, 1, 1, 4, 4, 4, 8, 1];
+        for (var i = 0; i < platforms; i++)
+        {
+            a = new (int, int)[9];
+            for (var k = 0; k < 9; k++)
+            {
+                if (q + 4 > o.Length) return null;
+                var n = U(o, q);
+                if (n * (long)widths[k] > o.Length - q - 4) return null;
+                a[k] = (q + 4, (int)n);
+                q = (q + 4 + (int)n * widths[k] + 3) & ~3;
+            }
+            if (a[0].Count != a[1].Count || a[4].Count != a[5].Count || a[4].Count != a[6].Count || a[7].Count * 64L < a[4].Count) return null;
+            for (var k = 0; k < a[4].Count; k++)
+                if ((long)U(o, a[4].At + 4 * k) + U(o, a[5].At + 4 * k) > a[8].Count || U(o, a[6].At + 4 * k) > 256u << 20) return null;
+            if (i == d3d11) found = a;
+        }
+        var dictionary = o.Slice(found[3].At, found[3].Count);
+        var code = o.Slice(found[8].At, found[8].Count);
+        var programs = new List<byte[]>();
+        for (var k = 0; k < found[4].Count; k++)
+        {
+            var src = code.Slice((int)U(o, found[4].At + 4 * k), (int)U(o, found[5].At + 4 * k));
+            if ((o[found[7].At + k / 8] >> (k % 8) & 1) == 0) programs.Add(src.ToArray());
+            else if (Unpack(src, U(o, found[6].At + 4 * k), dictionary) is { } program) programs.Add(program);
+            else return null;
+        }
+        if (programs.Count > 0) return programs;
+        if (found[0].Count == 0 || q + 4 > o.Length || U(o, q) != found[0].Count || q + 4 + 12L * found[0].Count > o.Length) return null;
+        for (var k = 0; k < found[0].Count; k++)
+        {
+            var at = q + 4 + 12 * k;
+            if (U(o, at) != 0 || other(BinaryPrimitives.ReadInt64LittleEndian(o[(at + 4)..])) is not { } held)
+                throw new InvalidDataException("a shader's program is in another file");
+            var size = held.Length < 12 ? uint.MaxValue : U(held, 0);
+            if (size > held.Length - 12) throw new InvalidDataException("bad program object");
+            var tail = (int)(4 + size + 3) & ~3;
+            if (tail + 8 > held.Length) throw new InvalidDataException("bad program object");
+            var src = held.AsSpan(4, (int)size);
+            programs.Add(U(held, tail + 4) == 0 ? src.ToArray() : Unpack(src, U(held, tail), dictionary) ?? throw new InvalidDataException("bad program object"));
+        }
+        return programs;
+    }
+
+    static byte[]? Unpack(ReadOnlySpan<byte> src, uint size, ReadOnlySpan<byte> dictionary)
+    {
+        if (size > 256u << 20) return null;
+        var dst = new byte[size];
+        return LZ4Codec.Decode(src, dst, dictionary) == dst.Length ? dst : null;
+    }
+
     static (List<Segment>, int)? Shape(ReadOnlySpan<byte> o, int p, int n, bool nested)
     {
         var q = p + 4;
@@ -258,7 +530,7 @@ public static class UnityFiles
                 if (q + 4 > o.Length || U(o, q) != n) return null;
                 q += 4;
                 for (var i = 0; i < n; i++)
-                    if (UArray(o, ref q, 16) is { Length: > 0 } x && (a == 0 || x.Length == arrays[0][i].Length)) arrays[a].Add(x);
+                    if (UArray(o, ref q, 4096) is { Length: > 0 } x && (a == 0 || x.Length == arrays[0][i].Length)) arrays[a].Add(x);
                     else return null;
             }
             else if (UArray(o, ref q, n) is { } x && x.Length == n) arrays[a].AddRange(x.Select(v => new[] { v }));
@@ -267,6 +539,12 @@ public static class UnityFiles
         if (q + 4 > o.Length) return null;
         var len = U(o, q);
         q += 4;
+        // Genshin Impact: the blob is just 0xFFFFFFFF and a second one holds the programs, uncompressed
+        if (len == 4 && q + 8 <= o.Length && U(o, q) == uint.MaxValue)
+        {
+            len = U(o, q + 4);
+            q += 8;
+        }
         if (len == 0 || q + len > o.Length) return null;
         var segs = new List<Segment>();
         for (var i = 0; i < n; i++)

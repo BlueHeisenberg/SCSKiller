@@ -224,7 +224,7 @@ public sealed partial class ScsKiller : IScsKiller
         dataDir ??= AppStore.DefaultDir;
         var carved = new CarvedReader();
         return new EngineReaders([("Unreal", new UnrealReader(dataDir)), (FromSoftReader.Family, new FromSoftReader(dataDir)),
-            (UnityReader.Family, new UnityReader()), (ReEngine.ReEngineReader.Family, new ReEngine.ReEngineReader(dataDir)),
+            (UnityReader.Family, new UnityReader(dataDir)), (ReEngine.ReEngineReader.Family, new ReEngine.ReEngineReader(dataDir)),
             (RedEngine.RedEngineReader.Family, new RedEngine.RedEngineReader()), (Dagor.DagorReader.Family, new Dagor.DagorReader()), (Northlight.NorthlightReader.Family, new Northlight.NorthlightReader()),
             (Source2.Source2Reader.Family, new Source2.Source2Reader()), (Rage.RageReader.Family, new Rage.RageReader()),
             (NaughtyDog.NaughtyDogReader.Family, new NaughtyDog.NaughtyDogReader()),
