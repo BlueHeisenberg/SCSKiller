@@ -4,6 +4,11 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Windows, Linux: Very large shaders of Unity games are read whole.
+- Windows: Games on Unity 2018 and older show the DirectX of their latest run.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**
