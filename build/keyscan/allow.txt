@@ -84,6 +84,7 @@ cb03fd5306c9389c760e6bb44581a5eefcf20eb2b09ccb1475976f349aa1d416 SCSKiller.Core.
 93c100b369a8cbf2dee11aef10c89fd12348f5ef5ec0fc5ca9c29e25cf9ad218 SCSKiller.Core.dll SCSKiller.Core.App.FeedTrust::.cctor
 9228a19b7b632c5d8078266c8fb8af5fef694cf9445556d36c92c99c2d78a602 SCSKiller.Core.dll SCSKiller.Core.Games.GameFiles::.cctor
 64e2db03e78097df383b155b86fd11076401d895ba18b34567d4354a486131cd SCSKiller.Core.dll SCSKiller.Core.FromSoft.SoulsKeys pinned SHA-256 of UXM ArchiveKeys.cs at 9501be87 (a hash of a whole public source file, not reversible to a key)
+f6bdf949e46e55add344dbd45f71502f721e9cc03b2dc8354bcea0864abc0952 SCSKiller.Core.dll SCSKiller.Core.Unity.HoyoKeys pinned SHA-256 of AnimeStudio CryptoHelper.cs at 76234e9f (a hash of a whole public source file, not reversible to a key)
 07a038125f283208b91cde6ceea12cd2e3af1b2e8946fdf3710b6207130f7385 SCSKiller.Core.dll SCSKiller.Core.ReEngine.ReEngineReader pinned SHA-256 of ree-pak-rs pak.rs at 25562e6a (a hash of a whole public source file, not reversible to a key)
 00247365f07194ae2b6463e05181fdc08283b2d84423fc575b2b552c82b4027b SCSKiller.exe offset 151394
 0cb2909745c6a2dc4292160a0c176554ec41f01dc26921ea8721a782dab1c700 System.IO.Hashing.dll System.IO.Hashing.XxHash128::HashLength129To240
