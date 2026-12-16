@@ -47,7 +47,7 @@ public sealed class UnityReader : IEngineReader
         return null;
     }
 
-    public int ReaderVersion(EngineInfo engine) => 2;
+    public int ReaderVersion(EngineInfo engine) => 3;
 
     public EngineInfo? Detect(Game game)
     {
@@ -101,7 +101,13 @@ public sealed class UnityReader : IEngineReader
     /// <summary><see cref="LocalLow"/>\&lt;company&gt;\&lt;product&gt;\Player.log (from *_Data\app.info); null when app.info doesn't name it.</summary>
     string? PlayerLog(string data)
     {
-        try { return File.ReadAllLines(GameFiles.Find(data, "app.info")) is [var company, var product, ..] ? Path.Combine(LocalLow, company, product, "Player.log") : null; }
+        try
+        {
+            if (File.ReadAllLines(GameFiles.Find(data, "app.info")) is not [var company, var product, ..]) return null;
+            var dir = Path.Combine(LocalLow, company, product);
+            var log = Path.Combine(dir, "Player.log");
+            return !File.Exists(log) && Path.Combine(dir, "output_log.txt") is var old && File.Exists(old) ? old : log;   // its name before Unity 2019
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
