@@ -559,7 +559,7 @@ static std::wstring command_path() {
 // Proton's stand-in doesn't have. "" when the variable has no Windows path: nothing reads, VAC.
 static std::wstring appinfo_path(const std::wstring& steam) {
     const std::wstring own = steam + L"\\appcache\\appinfo.vdf";
-    const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version");  // Vendors.Wine.Running
+    const bool wine = under_wine();  // Vendors.Wine.Running
     // tests: Wine without its drives (the client path as it is), only in a process exporting SCSKiller_WarmHost (selftest)
     const bool test = !wine && GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost") && GetEnvironmentVariableW(L"SCSKILLER_TEST_WINE", nullptr, 0);
     const DWORD n = wine || test ? GetEnvironmentVariableW(L"STEAM_COMPAT_CLIENT_INSTALL_PATH", nullptr, 0) : 0;
