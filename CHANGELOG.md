@@ -4,6 +4,11 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Linux: Games on Proton builds that read the Steam folder a newer way (proton-wineland 11.0-20261211) compile again,
+  instead of every compile being refused as not ready.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**

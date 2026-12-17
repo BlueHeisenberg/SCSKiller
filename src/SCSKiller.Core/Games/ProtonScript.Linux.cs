@@ -183,6 +183,9 @@ sealed partial class ProtonScript
         {
             if (assigned is [{ Text: "os" }, { Text: "." }, { Text: "environ" }, { Text: "[" }, { Kind: TokenKind.Str, Text: "STEAM_COMPAT_CLIENT_INSTALL_PATH" }, { Text: "]" }])
                 return (steam, Kind.Steam);
+            // newer Protons: os.environ.get("STEAM_COMPAT_CLIENT_INSTALL_PATH", "<default>"), the default for a run naming none
+            if (assigned is [{ Text: "os" }, { Text: "." }, { Text: "environ" }, { Text: "." }, { Text: "get" }, { Text: "(" }, { Kind: TokenKind.Str, Text: "STEAM_COMPAT_CLIENT_INSTALL_PATH" }, { Text: "," }, { Kind: TokenKind.Str } fallback, { Text: ")" }])
+                return (steam.Length > 0 ? steam : fallback.Text, Kind.Steam);
             // the default alone: a compile's launcher drops PROTON_DLL_COPY
             if (assigned is [{ Text: "os" }, { Text: "." }, { Text: "environ" }, { Text: "." }, { Text: "get" }, { Text: "(" }, { Kind: TokenKind.Str, Text: "PROTON_DLL_COPY" }, { Text: "," }, .. var rest, { Text: ")" }]
                 && Concatenation(rest) is { } copy)
