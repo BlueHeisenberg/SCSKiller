@@ -4,6 +4,11 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Linux: The recorder loads in Proton games where it starts through the preloader (winmm.dll, version.dll or
+  dinput8.dll next to the game). Wine loaded its own DLL of that name instead, so nothing was recorded.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**
