@@ -76,7 +76,7 @@ public sealed record CompatReport(string GameId, string StoreBuildKey, CompatCho
         : s.CompileFailed ? CompatStatus.Failed
         : s.WarmedAt == null ? CompatStatus.NotCompiled
         : ScsKiller.IsPartlyCompiled(s) ? CompatStatus.Partly : CompatStatus.Compiled,
-        ScsKiller.ShownPercent(s), s.Plan?.Recorded > 0, s.MaximumForGame ?? maximumPlans);
+        ScsKiller.PlanPercent(s), s.Plan?.Recorded > 0, s.MaximumForGame ?? maximumPlans);
 }
 
 /// <summary>A report's system on Linux: the kernel's major and minor numbers (<paramref name="Kernel"/>, "7.2", nothing
