@@ -4,7 +4,7 @@ using System.IO.Compression;
 namespace SCSKiller.Core.RedEngine;
 
 /// <summary>REDengine 3's shader caches (The Witcher 3's DX12 build, content\content0), laid out as the game's own loader
-/// reads them. Both end in "RDHS" and version 5.
+/// reads them. Both end in "RDHS" and version 5, or 6 since a 2026 patch (the same layout).
 ///   - shaderdx12_0.cache, the material shaders: from offset 0, per shader u64 key, u8 1 (zlib), u32 inflated size, u32
 ///     stored size, the zlib stream (inflated: u32 container size, u32, the DXBC container, the engine's reflection); then
 ///     the techniques (<see cref="ReadTechnique"/>), each naming the shaders of one pipeline by key. Footer, 48 bytes: u32
@@ -16,7 +16,10 @@ namespace SCSKiller.Core.RedEngine;
 /// A damaged file reads as null: every count is bounded by the bytes it needs, every length by the bytes left.</summary>
 public static class RedShaderCache
 {
-    const uint Magic = 0x53484452, Version = 5; // "RDHS"
+    const uint Magic = 0x53484452; // "RDHS"
+
+    /// <summary>The versions read: 5, and 6, which a 2026 patch of The Witcher 3 writes in the same layout.</summary>
+    static bool KnownVersion(uint v) => v is 5 or 6;
 
     /// <summary>About 4x The Witcher 3's: 44,828 material shaders, 438,220 techniques, 940 engine shaders, 75 KB at most
     /// inflated per shader.</summary>
@@ -45,7 +48,7 @@ public static class RedShaderCache
         var foot = new byte[48];
         f.Position = len - 48;
         f.ReadExactly(foot);
-        if (U32(foot, 40) != Magic || U32(foot, 44) != Version) return null;
+        if (U32(foot, 40) != Magic || !KnownVersion(U32(foot, 44))) return null;
         var (shaders, techniques, at, size) = (U32(foot, 0), U32(foot, 4), U64(foot, 16), U64(foot, 24));
         if (shaders is 0 or > MaxShaders || techniques is 0 or > MaxTechniques || at > (ulong)len - 56 || size > (ulong)len - 56 - at
             || (ulong)shaders * ShaderHeader > at || (ulong)techniques * MinTechnique > size) return null;
@@ -150,7 +153,7 @@ public static class RedShaderCache
         var foot = new byte[28];
         f.Position = len - 28;
         f.ReadExactly(foot);
-        if (U32(foot, 20) != Magic || U32(foot, 24) != Version) return null;
+        if (U32(foot, 20) != Magic || !KnownVersion(U32(foot, 24))) return null;
         var n = U32(foot, 0);
         if (n > MaxStatic || n * 28L > len) return null;
         var r = new BinaryReader(f);
