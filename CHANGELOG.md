@@ -4,6 +4,10 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Linux: Monster Hunter Wilds no longer crashes a few seconds after it starts with the recorder installed.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**

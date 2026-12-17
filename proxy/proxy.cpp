@@ -7135,6 +7135,70 @@ static void hook_opti() {
     logf("opti: loaded as OptiScaler's %ls, System32's D3D12CreateDevice %s", kOptiOriginal, hooked ? "hooked" : "not hooked (entry not recognized)");
 }
 
+// RE Engine anti-tamper (Monster Hunter Wilds): the game crashes about ten seconds in when a module it doesn't expect is
+// listed at a path in its exe's folder, even Wine's builtin winmm.dll, which Wine names after the preloader's file there.
+// As REFramework does (kananlib's spoof_module_paths_in_exe_dir), the loader entry of each SCSKiller module in that folder
+// (this dll and the preloader, told by its version resource) is pointed at a copy under <folder>\_storage_\. own_dir()
+// still finds the real folder; the app's removal takes the copies out (TakeOut). The game's own dlls are left alone.
+// RE Engine only: its exe's folder holds re_chunk_000.pak.
+struct LdrUStr { USHORT length, max; wchar_t* buffer; };
+struct LdrEntry { LIST_ENTRY load, memory, init; void* base; void* entry; ULONG size; LdrUStr full, name; };
+static std::wstring g_re_dir;  // the exe's folder with its backslash; empty: not an RE Engine game
+static HMODULE g_self_module;
+static void* g_re_cookie;
+static bool scsk_module(HMODULE m) {
+    if (m == g_self_module) return true;
+    HRSRC r = FindResourceW(m, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16));  // VS_VERSION_INFO, RT_VERSION
+    HGLOBAL g = r ? LoadResource(m, r) : nullptr;
+    auto data = g ? (const wchar_t*)LockResource(g) : nullptr;
+    if (!data) return false;
+    constexpr std::wstring_view mark = L"SCSKiller recorder preloader";
+    return std::wstring_view(data, SizeofResource(m, r) / sizeof(wchar_t)).find(mark) != std::wstring_view::npos;
+}
+static void re_spoof(LdrEntry* e) {
+    if (!e->base || !e->full.buffer || e->full.length < 2) return;
+    const std::wstring full(e->full.buffer, e->full.length / sizeof(wchar_t));
+    const size_t slash = full.find_last_of(L"\\/");
+    if (slash == std::wstring::npos || slash + 1 != g_re_dir.size() || _wcsnicmp(full.c_str(), g_re_dir.c_str(), slash + 1)) return;
+    if (!scsk_module((HMODULE)e->base)) return;
+    const std::wstring name = full.substr(slash + 1), storage = g_re_dir + L"_storage_";
+    std::wstring to = storage + L"\\" + name;
+    CreateDirectoryW(storage.c_str(), nullptr);
+    WIN32_FILE_ATTRIBUTE_DATA a, b;
+    const bool same = GetFileAttributesExW(full.c_str(), GetFileExInfoStandard, &a) && GetFileAttributesExW(to.c_str(), GetFileExInfoStandard, &b)
+        && a.nFileSizeLow == b.nFileSizeLow && a.nFileSizeHigh == b.nFileSizeHigh && !CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime);
+    if (!same && !CopyFileW(full.c_str(), to.c_str(), FALSE)) {   // no copy: System32's file of that name, as kananlib falls back to
+        wchar_t sys[MAX_PATH];
+        UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+        if (!n || n >= MAX_PATH) return;
+        to = std::wstring(sys, n) + L"\\" + name;
+    }
+    // the loader's own heap, as its names are: never freed while the module stays (neither of ours unloads in a game)
+    auto buf = (wchar_t*)HeapAlloc(GetProcessHeap(), 0, (to.size() + 1) * sizeof(wchar_t));
+    if (!buf) return;
+    memcpy(buf, to.c_str(), (to.size() + 1) * sizeof(wchar_t));
+    e->full = {USHORT(to.size() * sizeof(wchar_t)), USHORT((to.size() + 1) * sizeof(wchar_t)), buf};
+    logf("re engine: %ls listed as %ls", name.c_str(), to.c_str());
+}
+// Every loaded module (or only the one at `only`), under the loader lock: DllMain or a load notification.
+static void re_spoof_all(void* only = nullptr) {
+    auto peb = (BYTE*)__readgsqword(0x60);
+    auto head = (LIST_ENTRY*)(*(BYTE**)(peb + 0x18) + 0x10);  // PEB.Ldr->InLoadOrderModuleList
+    for (LIST_ENTRY* l = head->Flink; l != head; l = l->Flink)
+        if (auto e = CONTAINING_RECORD(l, LdrEntry, load); !only || e->base == only) re_spoof(e);
+}
+static void CALLBACK re_on_dll(ULONG reason, const LdrNotification* d, void*) {
+    if (reason == 1 && d && d->dll_base) re_spoof_all(d->dll_base);  // LDR_DLL_NOTIFICATION_REASON_LOADED
+}
+static void re_engine_spoof(HMODULE self) {
+    const std::wstring exe_dir = module_dir(nullptr);
+    if (GetFileAttributesW((exe_dir + L"re_chunk_000.pak").c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    g_re_dir = exe_dir, g_self_module = self;
+    re_spoof_all();
+    auto reg = (LONG(NTAPI*)(ULONG, decltype(&re_on_dll), void*, void**))GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrRegisterDllNotification");
+    if (!reg || reg(0, re_on_dll, nullptr, &g_re_cookie) != 0) g_re_cookie = nullptr;
+}
+
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_DETACH) {
         // reserved != nullptr: the process is terminating (not a plain FreeLibrary). Best effort, no lock: the loader lock
@@ -7148,6 +7212,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
         if (g_opti_patch.t) unhook(g_opti_patch);
         auto unreg = (LONG(NTAPI*)(void*))GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrUnregisterDllNotification");
         if (!reserved && g_ldr_cookie && unreg) unreg(g_ldr_cookie);  // unloaded, not exiting: the callback goes with this dll
+        if (!reserved && g_re_cookie && unreg) unreg(g_re_cookie);
         g_log = nullptr;  // the CRT closes its streams after this returns: a later line (another dll's detach) is dropped
         return TRUE;
     }
@@ -7229,5 +7294,6 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
     g_sl_loads = !g_api11 && !g_warm && !g_elsewhere && !mod && !_wcsicmp(own.c_str() + (own.find_last_of(L'\\') + 1), L"d3d12.dll");
     if (g_sl_loads) sl_loads();
     ags_hooks(reserved != nullptr);
+    if (!g_warm && !g_elsewhere) re_engine_spoof(self);
     return TRUE;
 }
