@@ -123,8 +123,15 @@ inline std::wstring id_key(FILE_ID_INFO id, bool wine) {
     return key_hex(&id, sizeof id);
 }
 
-// Windows' ntdll never exports it (Vendors.Wine.Running).
-inline bool under_wine() { return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr; }
+// Windows' ntdll never exports it (Vendors.Wine.Running). Proton's HideWineExports (a protonfix sets it for The Witcher 3, to let
+// Streamline start) hides wine_* exports from GetProcAddress: then ntdll's DOS stub, "Wine builtin DLL" in every Wine builtin.
+inline bool under_wine() {
+    const HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    if (!nt) return false;
+    if (GetProcAddress(nt, "wine_get_version")) return true;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(nt);
+    return dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew >= 0x50 && !memcmp(reinterpret_cast<const char*>(nt) + 0x40, "Wine builtin DLL", 16);
+}
 
 // A file's or folder's key: SHA-1 in hex of its file identity (FILE_ID_INFO, 24 bytes: the same through any link, junction
 // or 8.3 name, where a packaged app's process names its exe by the package's WindowsApps link; id_key), else of its final
