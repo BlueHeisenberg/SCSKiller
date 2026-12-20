@@ -1803,7 +1803,7 @@ public sealed partial class ScsKiller : IScsKiller
         var slSoft = slFolder || OwnDriver != GpuVendor.Nvidia;
         // the layer route loads before any DirectX: Streamline's d3d12.dll is in the way of the proxy only
         var slFirst = streamlineFirst && dllName == Dll12 && !VulkanRoute(g, engine);
-        // the preloader loads the recorder first, under Proton too (Wine takes the DLL beside the exe before its own): blocked only without one
+        // the preloader loads the recorder first, under Proton too once the prefix takes its name native first (WineNativeFirst): blocked only without one
         IReadOnlySet<string>? builtin = null;
         if (slFirst && antiCheat == AntiCheat.None && !vac) WineBuiltinFirst(g, ref builtin);
         var (preload, preloadHeld, heldByOptions) = slFirst && !LocalRedirect(g) && antiCheat == AntiCheat.None && !vac ? PreloadName(g, rec, builtin) : (null, null, false);
@@ -7383,7 +7383,23 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>The preloader placed isn't the one <paramref name="preload"/> asks for: another name, gone, or another build's.</summary>
     bool PreloadStale(Game g, string dir, GameRecord rec, string? preload) =>
         rec.RecorderFiles.Keys.Any(n => !n.Equals(preload, StringComparison.OrdinalIgnoreCase) && PreloadKey(n))
-        || preload != null && (!File.Exists(Path.Combine(dir, preload)) || PreloadSha(preload, g) is { } sha && Sha256(Path.Combine(dir, preload)) != sha);
+        || preload != null && (!File.Exists(Path.Combine(dir, preload)) || PreloadSha(preload, g) is { } sha && Sha256(Path.Combine(dir, preload)) != sha
+            || WineNativeMissing(g, preload));
+
+    bool WineNativeMissing(Game g, string preload)
+    {
+        var missing = false;
+        WineNativeMissing(g, preload, ref missing);
+        return missing;
+    }
+
+    /// <summary>Under Wine the preloader beside the exe loads only when the prefix has Wine take the native DLL of its name
+    /// first: Wine's default for a DLL it has its own of is builtin first, whatever is beside the exe. <see cref="WineNativeFirst"/>
+    /// sets that for the game's exe alone (AppDefaults\exe\DllOverrides, as Proton keeps its own per-game entries); missing:
+    /// the prefix is there and doesn't have it. Left when the recorder goes: with no such DLL beside the exe Wine loads its own.</summary>
+    partial void WineNativeMissing(Game g, string dll, ref bool missing);
+
+    partial void WineNativeFirst(Game g, string dll);
 
     /// <summary>Install's preloader step: one of another name placed before goes (only with the bytes placed), then
     /// <paramref name="preload"/> goes in, never over another program's file. Its manifest entry is saved first: a copy cut
@@ -7418,6 +7434,7 @@ public sealed partial class ScsKiller : IScsKiller
         Store.SaveGame(g.Id, rec);
         if (!GameFolderWrite(g)) throw new InvalidOperationException($"{g.Name} started while the recorder was installed");
         Place(Path.Combine(dir, preload), CopyOf(src), replace: true);
+        WineNativeFirst(g, preload);
     }
 
     /// <summary>The copy of a preloader a game made in its _storage_ folder (Onimusha), when its bytes are <paramref name="sha"/>.</summary>

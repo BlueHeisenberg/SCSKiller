@@ -80,6 +80,41 @@ static class WineReg
         return subs;
     }
 
+    /// <summary>Sets the string value <paramref name="name"/> of <paramref name="key"/> (the hive's own path) to
+    /// <paramref name="value"/> in the registry file, adding the key at its end when it isn't there; the rest of the file
+    /// as it was. Written to a temp file renamed over it. Only while no wineserver holds the prefix: one running writes its
+    /// own copy over the file when it stops.</summary>
+    public static void Set(string file, string key, string name, string value)
+    {
+        var lines = File.ReadAllLines(file).ToList();
+        var want = Escape(key);
+        var pair = $"\"{Quote(name)}\"=\"{Quote(value)}\"";
+        var at = lines.FindIndex(l => l.StartsWith('[') && Section(l)?.Equals(want, StringComparison.OrdinalIgnoreCase) == true);
+        if (at < 0)
+        {
+            if (lines.Count > 0 && lines[^1].Length > 0) lines.Add("");
+            lines.AddRange([$"[{want}] {DateTimeOffset.UtcNow.ToUnixTimeSeconds()}", $"#time={DateTime.UtcNow.ToFileTimeUtc():x}", pair, ""]);
+        }
+        else
+        {
+            var end = at + 1;
+            while (end < lines.Count && !lines[end].StartsWith('[')) end++;
+            var old = Enumerable.Range(at + 1, end - at - 1).FirstOrDefault(i => Pair(lines[i]) is var (n, _) && n.Equals(name, StringComparison.OrdinalIgnoreCase), -1);
+            if (old >= 0) lines[old] = pair;
+            else
+            {
+                var last = end;
+                while (last > at + 1 && lines[last - 1].Length == 0) last--;
+                lines.Insert(last, pair);
+            }
+        }
+        var temp = file + ".scskiller-new";
+        File.WriteAllText(temp, string.Join('\n', lines) + "\n");
+        File.Move(temp, file, overwrite: true);
+    }
+
+    static string Quote(string s) => s.Replace(@"\", @"\\").Replace("\"", "\\\"");
+
     static IEnumerable<string> Lines(string file)
     {
         try { return File.ReadAllLines(file); }

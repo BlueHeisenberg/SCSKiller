@@ -509,4 +509,33 @@ public sealed partial class ScsKiller
         var list = SteamPipelineCache.Sources(File.Exists(RecordingPath(g.Id)) ? bucket with { Recorded = [] } : bucket, null);
         if (list.Count > 0) sources = list;
     }
+
+    // the prefix's user.reg and the key of the exe's own overrides; null off Wine or before the prefix is made
+    (string Reg, string Key)? WineOverrides(Game g) =>
+        GameFiles.PrefixOf(g, PlaceSteamRoot) is { } pfx && Path.Combine(pfx, "user.reg") is var reg && File.Exists(reg)
+            ? (reg, $@"Software\Wine\AppDefaults\{Path.GetFileName(g.ExePath)}\DllOverrides") : null;
+
+    static string WineName(string dll) => Path.GetFileNameWithoutExtension(dll).ToLowerInvariant();
+
+    partial void WineNativeMissing(Game g, string dll, ref bool missing) =>
+        missing = WineOverrides(g) is var (reg, key) && WineReg.Value(reg, key, WineName(dll)) is not ("native,builtin" or "native" or "n,b" or "n");
+
+    partial void WineNativeFirst(Game g, string dll)
+    {
+        if (WineOverrides(g) is not var (reg, key) || !WineNativeMissing(g, dll)) return;
+        // a wineserver of the prefix keeps the registry in memory and writes its copy over the file when it stops: the next
+        // check finds the entry missing and sets it then
+        var pfx = Libc.RealPath(Path.GetDirectoryName(reg)!);
+        if (AppCacheFiles.Processes().Any(p => p.Exe == "wineserver" && ProcessTree.StartEnvironment(p.Pid, "WINEPREFIX") is { Length: > 0 } w && Libc.RealPath(w) == pfx))
+        {
+            RecorderLog($"{g.Name}: {WineName(dll)} not set native first in its Wine prefix yet: its wineserver still runs");
+            return;
+        }
+        try
+        {
+            WineReg.Set(reg, key, WineName(dll), "native,builtin");
+            RecorderLog($"{g.Name}: {WineName(dll)} set native first for {Path.GetFileName(g.ExePath)} in {reg}, so Wine loads the preloader");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { RecorderLog($"{g.Name}: couldn't set {WineName(dll)} native first in {reg}: {e.Message}"); }
+    }
 }
