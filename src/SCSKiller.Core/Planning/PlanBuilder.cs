@@ -1969,7 +1969,7 @@ sealed class PlanBuilder
         return plan;
     }
 
-    bool MeshTier(SortedDictionary<int, string> stages) => platOfSha.GetValueOrDefault(stages.Values.First())?.Split(' ')[0] == "PCD3D_SM6"; // and its wave<N> platforms
+    bool MeshTier(SortedDictionary<int, string> stages) => stages.Count > 0 && platOfSha.GetValueOrDefault(stages.Values.First())?.Split(' ')[0] == "PCD3D_SM6"; // and its wave<N> platforms
     SortedDictionary<Stage, ShaderInfo> Infos(SortedDictionary<int, string> stages) => new(stages.ToDictionary(s => (Stage)s.Key, s => bc[s.Value]));
     string PsOut(SortedDictionary<int, string> stages) => stages.TryGetValue((int)Stage.Pixel, out var ps) ? Planner.Sig(bc[ps].Outputs, false) : "";
     (uint[], uint) Targets(SortedDictionary<int, string> stages) => stages.TryGetValue((int)Stage.Pixel, out var ps) ? Planner.Targets(bc[ps]) : ([], 0);

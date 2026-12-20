@@ -4,6 +4,10 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Windows, Linux: Compiling a game no longer crashes when a recorded pipeline has no shader stages.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**
