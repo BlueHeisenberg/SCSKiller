@@ -1929,6 +1929,7 @@ public sealed partial class ScsKiller : IScsKiller
             playing) with { LaunchChecks = reason.ToString() == D3DSCachePendingReason && RunRewrites(g, rec), Kept = KeptState(g.Id), CacheInUse = CacheInUseOf(g, engine, rec), WindowsCache = WindowsCacheOf(g, rec), DeliveredShaders = D3DSCache.Delivered(g.ExePath)?.Bytes is > 0 and var asd ? asd : null, DeliveryFits = DeliveryFitsOf(g),
                 D3DSCacheCleanup = trimmed != null && D3D12Kept(rec) != null && D3DSCacheTrimmed(g.Id, rec) != null && D3DSCache.CleanedAutomatically(), KeptApis = KeptApis(rec, gpuNow), LastWarmNeedsRecording = rec.LastWarmNeedsRecording, LastWarmCrashed = rec.LastWarmCrashed, LastWarmDriverSkipped = rec.LastWarmDriverSkipped, LastWarmKnown = rec.LastWarmKnown, LastWarmCrashedBefore = rec.LastWarmCrashedBefore,
                 LastWarmUnbuilt = rec.LastWarmUnbuilt, LastWarmInvalid = rec.LastWarmInvalid, LastWarmUnsupported = rec.LastWarmUnsupported,
+                WholePipelineCache = !CapsOf(g.Id).PerStageCache, LaunchSinceWarm = rec.FirstLaunch is { } launch && (rec.WarmedAt == null || launch.At >= rec.WarmedAt) ? launch : null,
                 LastWarmTried = rec.LastWarmTried ?? rec.WarmedPlanCount, WarmedRoomLeft = rec.WarmedRoomLeft, LastWarmFailedBy = rec.LastWarmFailedBy,
                 Careful = cap != null ? new CarefulCompile(rec.Careful, rec.FirstLaunch?.Compiled, careful, recorded) : null,
                 NewShadersOverride = rec.NewShaders, RtSkipped = rtSkipped, RayTracingOverride = rec.RayTracing, TraversalOverride = rec.Traversal, LeftOutOfAddAll = rec.LeftOutOfAddAll, SharedHashes = SharedHashesOn(g.Id, free: true), SharedChoice = SharedChoice(rec), CacheCapGB = rec.CacheCapGB, PlanCacheCapGB = rec.PlanCacheCapGB,
@@ -2599,7 +2600,23 @@ public sealed partial class ScsKiller : IScsKiller
     /// or that it skipped for hanging it, the D3D11 ones SCSKiller can't build yet, the Vulkan ones whose shaders fail validation)
     /// over the plan's items less those that need a feature the GPU lacks: the last compile's own result. Pipelines new since it
     /// (<see cref="NewShaders.Count"/>) are the status's line, never a lower ring. Floored; null without a plan, when the compile doesn't serve the game or when the GPU supports none of the plan.</summary>
-    public static int? ShownPercent(GameState s)
+    public static int? ShownPercent(GameState s) => s.WholePipelineCache ? LaunchPercent(s) : PlanPercent(s);
+
+    /// <summary>The ring where the driver caches whole pipelines (<see cref="GameState.WholePipelineCache"/>): the share of the
+    /// pipelines the game asked for that came from a cache (the driver's or the game's library), in the last session played,
+    /// else the first launch after the last compile. There the plan's share of every VS x PS pairing (<see cref="PlanPercent"/>)
+    /// counts pairings the game never draws; a session measures what a player feels. A compile after the session only adds to
+    /// the cache, so its rate stands until the next. Floored, never 100 while it compiled any; null until a session is measured.</summary>
+    public static int? LaunchPercent(GameState s)
+    {
+        if (s.CompileUnreached || s.Plan == null) return null;
+        var (hits, compiles) = s.LastSession is { } l && l.CacheHits + l.FromGameLibrary + l.Compiles > 0 ? (l.CacheHits + l.FromGameLibrary, l.Compiles)
+            : s.LaunchSinceWarm is { } f ? (f.Hits, f.Compiles) : (0, 0);
+        return hits + compiles <= 0 ? null : (int)Math.Min(100 * hits / (hits + compiles), compiles > 0 ? 99 : 100);
+    }
+
+    /// <summary>The plan's coverage of the stage sets the planner found (see <see cref="ShownPercent"/>).</summary>
+    public static int? PlanPercent(GameState s)
     {
         if (s.CompileUnreached || s.Plan is not { } p || PlanItems(p) is not { } n || n <= 0 || OnlyRecorded(s)) return null;
         var (covered, sets) = p.StageSets > 0 && !Only11(p) ? (p.StageSets - p.LeftOut, p.StageSets) : (1L, 1L);   // in integers: 0.29 * 100 floors to 28 in doubles

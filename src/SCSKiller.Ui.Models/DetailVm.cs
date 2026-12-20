@@ -462,6 +462,8 @@ public sealed class DetailVm(string id) : Bindable
     PlanStats? P => s.Plan;
     // a compile that didn't help: the ring is greyed out, nothing of it counts for the game
     int? Pct => PagePercent(s);
+    // the plan's own share of the pairings found, where the ring is the launch's hit rate (ScsKiller.LaunchPercent)
+    int? PlanPct => OnOldDriver(s) ? null : ScsKiller.PlanPercent(s);
     /// <summary>The coverage the game's page shows.</summary>
     public static int? PagePercent(GameState s) => OnOldDriver(s) ? null : ScsKiller.ShownPercent(s);
     // the last compile filled the old driver's cache, which the new driver doesn't use
@@ -470,7 +472,7 @@ public sealed class DetailVm(string id) : Bindable
     public bool HasCoverageCard => ScsKiller.ShowsCoverage(s) || CanCompile;
     public bool HasPlan => P != null;
     public bool HasMeter => Pct != null;
-    public bool LowCoverage => !s.CompileUnreached && (Pct is { } pct ? pct < 90 : Partial);   // more than 10% left out, like ScsKiller.IsPartial (the test for a plan without the count)
+    public bool LowCoverage => !s.CompileUnreached && (Pct is { } pct ? pct < 90 : !s.WholePipelineCache && Partial);   // more than 10% left out, like ScsKiller.IsPartial (the test for a plan without the count)
     public bool GoodCoverage => HasMeter && !LowCoverage;
     bool Dx11Only => P is { StageSets: 0, Generated: 0, D3D11Shaders: > 0 } && !ScsKiller.OnlyRecorded(s);
     public string CoverageHeadline => P == null ? "Known once its first compile starts"
@@ -478,12 +480,14 @@ public sealed class DetailVm(string id) : Bindable
         : DriverChanged ? $"Its last compile was for driver {s.WarmedDriverVersion}"
         : Dx11Only && Pct is null or 100 ? (Compiled ? "Covers" : "Will cover") + " every DirectX 11 shader in the game files" + (Core.Planning.Planner.D3D11CoversVs(Host.Core.Vendor.Caps) || P.D3D11Draws > 0 ? "" : " but the vertex shaders")
         : ScsKiller.OnlyRecorded(s) ? "Compiles only the recorded pipelines"
+        : s.WholePipelineCache ? (Pct is { } hit ? $"{hit}% of the pipelines the game asked for last time you played came from the cache"
+            : "Measured when you play: how many of its pipelines come from the cache")
         : Pct is not { } pct ? "Measured again on the next compile"
         : (Compiled || s.NewOnly ? "Covers" : s.WarmedAt != null ? "Its last compile covered" : "Will cover")
           + ScsKiller.CoverageWhat(s, pct, RecordOn)
           + (ScsKiller.CoverageUnread(s) is { } unread ? ". " + unread : "");
     // the headline's own words under the ring while no recording has confirmed the engine rule
-    public bool HasRuleNote => Pct == 100 && !Dx11Only && ScsKiller.RuleUnconfirmed(s);
+    public bool HasRuleNote => PlanPct == 100 && !Dx11Only && ScsKiller.RuleUnconfirmed(s);
     public string? UnreadNote => ScsKiller.CoverageUnread(s);
     public bool HasUnreadNote => UnreadNote != null;
     bool Rt => ScsKiller.NeedsRtRecording(s);
@@ -497,7 +501,7 @@ public sealed class DetailVm(string id) : Bindable
     public IReadOnlyList<DetailRow> Sources => P is not { } p ? [] : new DetailRow?[]
     {
         p.Generated > 0 ? new(ScsKiller.BothApis(p) ? "DirectX 12, from the game files" : "Found in the game files", Fmt.N(p.Generated),
-            Pct == 100 && s.ShaderCount is { } n && p.Generated > n ? "Each shader is used in many combinations, so there are more of these than shaders in the game." : null) : null,
+            PlanPct == 100 && s.ShaderCount is { } n && p.Generated > n ? "Each shader is used in many combinations, so there are more of these than shaders in the game." : null) : null,
         !Vk && FromPlay > 0 ? new(RecordingSource, Fmt.N(FromPlay), CommunityLine) : null,
         p.FromDownload > 0 ? new("From Steam's shader download", Fmt.N(p.FromDownload)) : null,
         Vk && p.FromCommunity > 0 ? new("From the community database", Fmt.N(p.FromCommunity)) : null,
@@ -587,7 +591,7 @@ public sealed class DetailVm(string id) : Bindable
     public string LeftTitle => Rt || RtUnseen ? "Ray-traced effects aren't compiled yet" : "Some shaders still compile while you play";
 
     public string CoverageValue => Pct is { } pct ? $"{pct}%" : Dx11Only && !s.CompileUnreached ? "All" : Format.Dash;
-    public string CoverageLabel => s.CompileUnreached ? "not used" : Pct != null || Dx11Only ? "covered" : ScsKiller.OnlyRecorded(s) ? "recorded only" : "not yet";
+    public string CoverageLabel => s.CompileUnreached ? "not used" : Pct != null && s.WholePipelineCache ? "from cache" : Pct != null || Dx11Only ? "covered" : ScsKiller.OnlyRecorded(s) ? "recorded only" : s.WholePipelineCache && s.WarmedAt != null ? "not played yet" : "not yet";
     /// <summary>The ring's arc as path data, in a 120 px box with a 12 px stroke; null when it isn't drawn in that colour.</summary>
     public string? GoodArc => GoodCoverage ? Arc() : null;
     public string? LowArc => LowCoverage ? Arc() : null;

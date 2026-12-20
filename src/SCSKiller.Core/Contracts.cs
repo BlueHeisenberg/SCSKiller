@@ -498,6 +498,8 @@ public sealed record GameState(
     long? LastWarmUnbuilt = null,   // the last complete warm: D3D11 items SCSKiller can't build a draw for yet (ScsKiller.Unbuilt11)
     long? LastWarmInvalid = null,   // ...and Vulkan pipelines whose shaders fail SPIR-V validation (WarmResult.Invalid)
     long? LastWarmUnsupported = null,   // ...and pipelines needing a feature the GPU lacks (WarmResult.Unsupported)
+    bool WholePipelineCache = false,   // the driver caches whole pipelines, not stages (VendorCaps.PerStageCache false: NVIDIA and Mesa on Linux): the ring is the launch's hit rate (ScsKiller.LaunchPercent)
+    App.LaunchCheck? LaunchSinceWarm = null,   // the first launch after the last complete warm (GameRecord.FirstLaunch); null = none yet
     long? LastWarmTried = null,     // ...of the items it replayed (GameRecord.LastWarmTried); null = not known
     long? WarmedRoomLeft = null,    // ...the items it didn't reach, the compile's cache full (GameRecord.WarmedRoomLeft)
     int? LastWarmFailedBy = null,   // ...what most of its failures were (ScsKiller.TopFailKind); null = not known

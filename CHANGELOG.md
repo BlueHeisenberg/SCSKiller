@@ -4,6 +4,12 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Improved**
+
+- Linux: A game's coverage now shows how many of the pipelines the game asked for came from the cache the last time you
+  played, instead of the plan's share of every shader pairing found, which read a few percent after a compile that
+  covered most of a session.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**
