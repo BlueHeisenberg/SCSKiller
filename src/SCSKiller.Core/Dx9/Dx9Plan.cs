@@ -21,8 +21,8 @@ public static class Dx9Plan
     /// 28,045), about 3 GB, which leaves room for what the game adds.</summary>
     public const int MaxShaders = 110_000;
 
-    /// <summary>A Source game with more shaders than <see cref="MaxShaders"/>, some of them of many combinations: what the game's
-    /// page and <see cref="App.ScsKiller.CombosQuestion"/> let the user choose about.</summary>
+    /// <summary>A Source game with more shaders than <see cref="MaxShaders"/>, some of them of many combinations: what
+    /// <see cref="App.ScsKiller.CombosQuestion"/> asks about.</summary>
     internal static bool OverLimit(ShaderIndex index) => index.Shaders.Count >= MaxShaders && index.Maps.Any(m => m.Library.EndsWith(Dx9Reader.Many, StringComparison.Ordinal));
 
     /// <summary>In a work folder: its plan is a DirectX 9 one, warmed by scskiller_warm9 (<see cref="WarmExe"/>).</summary>
@@ -58,7 +58,7 @@ public static class Dx9Plan
     public static (Stage Stage, string Sha1) ParseItem(ReadOnlySpan<byte> payload) => ((Stage)BitConverter.ToUInt32(payload), Hex(payload.Slice(4, 20)));
 
     /// <summary>The plan: vertex shaders then pixel shaders, each by SHA-1; without the ones only a Source shader of many
-    /// combinations has when the game's page leaves those out (<see cref="VendorCaps.FewCombos"/>).</summary>
+    /// combinations has when the user skips those (<see cref="VendorCaps.FewCombos"/>).</summary>
     public static Plan Build(Game game, ShaderIndex index, VendorCaps caps, string outDir, IProgress<string>? log)
     {
         var few = !caps.FewCombos || !index.Maps.Any(m => m.Library.EndsWith(Dx9Reader.Many, StringComparison.Ordinal)) ? null

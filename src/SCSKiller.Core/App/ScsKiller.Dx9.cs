@@ -34,35 +34,37 @@ public sealed partial class ScsKiller
 
     /// <summary>The window's question once a compile read a game with more shaders than the driver's cache holds
     /// (<see cref="Dx9Plan.OverLimit"/>), as <see cref="OldPlansQuestion"/>: true leaves out the ones of many combinations, false
-    /// compiles them up to the limit, null: not answered.</summary>
-    public Func<(string Title, string Text), CancellationToken, Task<bool?>>? CombosQuestion { get; set; }
+    /// compiles them up to the limit, null: not answered. Few: the choice in use.</summary>
+    public Func<(string Title, string Text, bool Few), CancellationToken, Task<bool?>>? CombosQuestion { get; set; }
 
-    public static (string Title, string Text) CombosText(string name) => ($"{name} has more shaders than the driver's cache holds",
-        "NVIDIA's cache for this game loses what is past 4 GB. A few of its shaders have thousands of combinations, of which the game uses "
-        + "few. All the others compile either way. You can change this later on the game's page.");
+    public static (string Title, string Text, bool Few) CombosText(string name, bool few) => ($"{name} has more shaders than the driver's cache holds",
+        "NVIDIA's cache for this game loses what is past 4 GB. A few of its shaders have over 1,000 combinations each, of which the game uses "
+        + "few. All the others compile either way, and what isn't compiled now compiles while you play.", few);
 
-    /// <summary>Asks <see cref="CombosQuestion"/> before the plan of a compile a person started, until the game has an answer. None, or
-    /// no window to ask in: the compile goes on up to the limit, and the next one asks again.</summary>
+    /// <summary>Asks <see cref="CombosQuestion"/> before the plan of a compile a person started, each time. No answer, or
+    /// no window to ask in: the compile goes on with the last one (<see cref="GameRecord.DxvkFewCombos"/>).</summary>
     async Task AskCombos(Game game, GameRecord rec, EngineInfo engine, ShaderIndex index, CancellationToken ct)
     {
-        if (!Dx9Reader.Is(engine) || rec.DxvkCombosChosen || !Dx9Plan.OverLimit(index) || CombosQuestion is not { } ask || Unseen()) return;
+        if (!Dx9Reader.Is(engine)) return;
+        if (!Dx9Plan.OverLimit(index)) { rec.DxvkFewCombos = false; return; }   // all of them fit (an earlier build's may not have)
+        if (CombosQuestion is not { } ask || Unseen()) return;
         lock (_lock)
             if (!_asksOldPlans.Contains(game.Id)) return;   // a compile no person just started
         bool? few = null;
         using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
         wait.CancelAfter(OldPlansWait);
         ShowWait(QueueStage.Paused, OldPlansWaitNote);
-        try { few = await ask(CombosText(game.Name), wait.Token).WaitAsync(wait.Token); }
+        try { few = await ask(CombosText(game.Name, rec.DxvkFewCombos), wait.Token).WaitAsync(wait.Token); }
         catch (Exception e) when (!ct.IsCancellationRequested) { Log?.Report($"{game.Name}: no answer about its shaders of many combinations: {e.Message}"); }
         finally { EndWait(OldPlansWaitNote); }
         ct.ThrowIfCancellationRequested();
-        Log?.Report($"{game.Name}: more than {Dx9Plan.MaxShaders:N0} shaders, the ones of many combinations {(few == true ? "left out" : "up to the limit")}{(few == null ? " (no answer)" : "")}");
+        Log?.Report($"{game.Name}: more than {Dx9Plan.MaxShaders:N0} shaders, the ones of many combinations {((few ?? rec.DxvkFewCombos) ? "left out" : "up to the limit")}{(few == null ? " (no answer)" : "")}");
         if (few is not { } answer) return;
-        (rec.DxvkFewCombos, rec.DxvkCombosChosen) = (answer, true);
+        rec.DxvkFewCombos = answer;
         AppStore.Locked(Path.Combine(Store.GameDir(game.Id), "state.json"), () =>
         {
             var r = Store.LoadGame(game.Id);
-            (r.DxvkFewCombos, r.DxvkCombosChosen) = (answer, true);
+            r.DxvkFewCombos = answer;
             Store.SaveGame(game.Id, r);
         }, TimeSpan.FromSeconds(5));
     }

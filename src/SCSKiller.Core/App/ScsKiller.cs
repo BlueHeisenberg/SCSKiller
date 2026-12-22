@@ -14477,18 +14477,6 @@ public sealed partial class ScsKiller : IScsKiller
         Refresh(s.Game);
     }
 
-    public void SetGameDxvkFewCombos(string gameId, bool on)
-    {
-        var s = Find(gameId);
-        lock (_lock)
-            if (_current == gameId) throw new InvalidOperationException($"a compile of {s.Game.Name} is in progress");
-        var rec = Store.LoadGame(gameId);
-        if (rec.DxvkFewCombos == on && rec.DxvkCombosChosen) return;
-        (rec.DxvkFewCombos, rec.DxvkCombosChosen) = (on, true);
-        Store.SaveGame(gameId, rec);
-        Refresh(s.Game);
-    }
-
     public void SetGameDxvkVac(string gameId, bool on)
     {
         var s = Find(gameId);

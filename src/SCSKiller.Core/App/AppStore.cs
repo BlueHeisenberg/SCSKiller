@@ -133,8 +133,7 @@ public sealed class GameRecord
     public string? RecorderExe { get; set; }                 // the game's exe while a recorder is installed: uninstall finds it without a scan
     public string? Dxvk9Dll { get; set; }                    // DXVK's d3d9.dll SCSKiller put beside the exe of a DirectX 9 game (Dx9.DxvkD3D9): taken out by hash, by the setting or an uninstall
     public bool DxvkOverlayOff { get; set; }                 // the game page's "Hide the FPS and graphics card overlay" (Dx9.Dx9Games.SetOverlay)
-    public bool DxvkFewCombos { get; set; }                  // the game page's choice for a Source game's shaders of many combinations: true = left out (Dx9.SourceShaders.ManyCombos)
-    public bool DxvkCombosChosen { get; set; }               // DxvkFewCombos is the user's answer (ScsKiller.CombosQuestion) or their page's choice: not asked again
+    public bool DxvkFewCombos { get; set; }                  // the last answer to ScsKiller.CombosQuestion for a Source game's shaders of many combinations: true = left out (Dx9.SourceShaders.ManyCombos)
     public bool PlanFewCombos { get; set; }                  // DxvkFewCombos the plan was built with
     public bool WarmedFewCombos { get; set; }                // PlanFewCombos of the plan the last complete warm replayed
     public bool DxvkVac { get; set; }                        // the user accepted the risk of DXVK in this VAC game, on its page (ScsKiller.SetGameDxvkVac)

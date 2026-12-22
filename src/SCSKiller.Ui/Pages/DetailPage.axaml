@@ -391,13 +391,6 @@
                             <c:InfoBar IsClosable="False" Severity="Warning" Title="This game uses VAC"
                                        Message="{x:Static m:DetailVm.DxvkVacRisk}" />
                         </StackPanel>
-                        <StackPanel Spacing="4" IsVisible="{Binding HasDxvkCombos}">
-                            <TextBlock Text="Shaders with over 1,000 combinations" Classes="BodyStrong" TextWrapping="Wrap" />
-                            <ComboBox x:Name="DxvkCombosBox" ItemsSource="{x:Static m:DetailVm.DxvkCombosChoices}" SelectedIndex="{Binding DxvkCombosIndex, Mode=OneWay}"
-                                      IsEnabled="{Binding CanChangeDxvkCombos}" SelectionChanged="OnDxvkCombosChanged" AutomationProperties.Name="Shaders with over 1,000 combinations" />
-                            <TextBlock Text="The game uses few of them. The driver loses what is past 4 GB, so about 1 GB stays free for the game. Those left out compile while you play."
-                                       Classes="Secondary" TextWrapping="Wrap" />
-                        </StackPanel>
                         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" IsVisible="{Binding HasDxvkOverlay}">
                             <StackPanel Spacing="2">
                                 <TextBlock Text="Hide the FPS and graphics card overlay" Classes="BodyStrong" TextWrapping="Wrap" />

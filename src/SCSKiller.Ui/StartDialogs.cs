@@ -190,15 +190,15 @@ static class StartDialogs
     public static Task<bool?> AskBeforeWarmAsync((string Title, string Text, bool Compile) n, CancellationToken close) =>
         AskAsync(() => OldPlansDialog(n), r => r == ContentDialogResult.Primary, close);
 
-    internal static ContentDialog CombosDialog((string Title, string Text) n) => new()
+    internal static ContentDialog CombosDialog((string Title, string Text, bool Few) n) => new()
     {
         Title = n.Title, Content = new TextBlock { Text = n.Text, TextWrapping = Avalonia.Media.TextWrapping.Wrap },
-        PrimaryButtonText = "Compile them up to about 3 GB", SecondaryButtonText = "Leave them out", DefaultButton = ContentDialogButton.Primary,
+        PrimaryButtonText = "Compile all, up to about 3 GB", SecondaryButtonText = "Skip those over 1,000", DefaultButton = n.Few ? ContentDialogButton.Secondary : ContentDialogButton.Primary,
     };
 
     /// <summary>While a compile waits (<see cref="ScsKiller.CombosQuestion"/>): true leaves them out, false compiles up to the limit,
     /// null when it wasn't shown or closed unanswered.</summary>
-    public static Task<bool?> AskCombosAsync((string Title, string Text) n, CancellationToken close) =>
+    public static Task<bool?> AskCombosAsync((string Title, string Text, bool Few) n, CancellationToken close) =>
         AskAsync(() => CombosDialog(n), r => r switch { ContentDialogResult.Primary => false, ContentDialogResult.Secondary => true, _ => null }, close);
 
     static Task<bool?> AskAsync(Func<ContentDialog> make, Func<ContentDialogResult, bool?> read, CancellationToken close)
