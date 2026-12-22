@@ -29,6 +29,10 @@ public sealed class RulesFile
 
     public const string IdentityCap = "d3ds.identity.v1";
 
+    /// <summary>A game's key by its exe's file name, "exe:game-win64-shipping.exe", beside its <see cref="Game.Id"/> in
+    /// <see cref="PlanRule.Aftermath"/>: NVIDIA keys its cache on that name, and a game the user added has no store id.</summary>
+    public static string ExeKey(Game g) => "exe:" + g.ExePath[(g.ExePath.LastIndexOfAny(['\\', '/']) + 1)..].ToLowerInvariant();
+
     /// <summary>ff7: <see cref="RootSig.BuildUe"/>; bindless / spaceBindless: the UE 4 forks' bindless tables; avalancheSrvs:
     /// SRV tables of 128 when a shader carries Avalanche's bindless marker (<see cref="RootSig.MaxSrvsFor"/>); dagor /
     /// dagorCbvRanges: built from each shader's header (<see cref="Dagor.DagorRootSig"/>), constant buffers as root CBVs or in

@@ -4,6 +4,11 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- With NVIDIA, Borderlands 4 always compiles with NVIDIA Aftermath started as the game does, also when it was added by
+  hand. It was a guess that one launch could turn off, and without it the game uses nothing of what was compiled.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**
