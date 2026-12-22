@@ -24,5 +24,5 @@ public static partial class GameFiles
 
     public static partial IEnumerable<DirectoryInfo> EnumerateDirectories(DirectoryInfo dir, string pattern, EnumerationOptions options) => dir.EnumerateDirectories(pattern, options);
 
-    internal static partial IEnumerable<FileSystemInfo>? MarkerEntries(DirectoryInfo dir, int left, Func<bool> over) => dir.EnumerateFileSystemInfos("*", AllNames);
+    internal static partial IEnumerable<FileSystemInfo>? MarkerEntries(DirectoryInfo dir, int left, Func<bool> over, bool names) => dir.EnumerateFileSystemInfos("*", AllNames);
 }

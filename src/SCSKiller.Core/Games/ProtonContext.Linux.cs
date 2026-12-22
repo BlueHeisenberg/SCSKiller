@@ -34,7 +34,7 @@ public sealed record ProtonContext(uint AppId, string SteamRoot, string CompatDa
                 return null;
             }
             return In(app, steamRoot, SteamData(apps, app, steamRoot), Path.Combine(apps, "common", folder), Path.GetDirectoryName(apps)!,
-                SteamSource.CompatTool(steamRoot, app), toolFolders, out why);
+                SteamSource.CompatTool(steamRoot, app), toolFolders, out why, exe: game.ExePath);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
@@ -60,7 +60,7 @@ public sealed record ProtonContext(uint AppId, string SteamRoot, string CompatDa
             }
             var install = shortcut.StartDir.Length > 0 ? shortcut.StartDir : Path.GetDirectoryName(shortcut.Exe)!;
             return In(app, steamRoot, ShortcutData(steamRoot, shortcut), Path.TrimEndingDirectorySeparator(install), null,
-                tool, toolFolders, out why);
+                tool, toolFolders, out why, exe: shortcut.Exe.Trim('"'));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
@@ -75,7 +75,9 @@ public sealed record ProtonContext(uint AppId, string SteamRoot, string CompatDa
     /// running Proton). App id 0, as umu runs it. The reasons say to start it from that launcher.</summary>
     /// <param name="sandboxed">the warm runs in the launcher's Flatpak: its prefix's Steam folder is the Flatpak's, and with
     /// <see cref="LauncherPrefix.Umu"/> off it runs Proton's script without a runtime (none is looked for, Runtime "")</param>
-    public static ProtonContext? For(LauncherPrefix p, string install, string steamRoot, out string? why, IEnumerable<string>? toolFolders = null, bool sandboxed = false)
+    /// <param name="exe">the game's exe (null: it may run on any API)</param>
+    public static ProtonContext? For(LauncherPrefix p, string install, string steamRoot, out string? why, IEnumerable<string>? toolFolders = null, bool sandboxed = false,
+        string? exe = null)
     {
         why = null;
         if (File.Exists(Path.Combine(p.Prefix, "pfx", "system.reg")) && SteamSource.LastProtonFolder(p.Prefix) == null)
@@ -84,7 +86,7 @@ public sealed record ProtonContext(uint AppId, string SteamRoot, string CompatDa
             return null;
         }
         ProtonContext? ctx = null;
-        try { ctx = In(0, steamRoot, p.Prefix, Path.TrimEndingDirectorySeparator(install), null, null, toolFolders, out why, umu: true, noRuntime: sandboxed && !p.Umu, sandboxed: sandboxed); }
+        try { ctx = In(0, steamRoot, p.Prefix, Path.TrimEndingDirectorySeparator(install), null, null, toolFolders, out why, umu: true, noRuntime: sandboxed && !p.Umu, sandboxed: sandboxed, exe: exe); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { why = $"its prefix's files couldn't be read: {e.Message}"; }
         if (ctx != null && !Same(ctx.Proton, p.Bin)) (ctx, why) = (null, $"{p.Launcher} runs it on {p.Bin} but its prefix last ran on {ctx.Proton}");
         why = why?.Replace("from Steam", "from " + p.Launcher, StringComparison.Ordinal);
@@ -105,8 +107,9 @@ public sealed record ProtonContext(uint AppId, string SteamRoot, string CompatDa
     /// <param name="data">the app's compatdata folder</param>
     /// <param name="library">the game's library, when Steam's files may not list it</param>
     /// <param name="tool">the compatibility tool Steam maps the app to</param>
+    /// <param name="exe">the game's exe, read only when the Proton's script computes a setting of one API in a way SCSKiller doesn't know</param>
     static ProtonContext? In(uint app, string steamRoot, string data, string install, string? library, string? tool, IEnumerable<string>? toolFolders, out string? why, bool umu = false,
-        bool noRuntime = false, bool sandboxed = false)
+        bool noRuntime = false, bool sandboxed = false, string? exe = null)
     {
         var pfx = Path.Combine(data, "pfx");
         if (!GameFiles.ProtonPrefixMade(pfx))
@@ -142,7 +145,7 @@ public sealed record ProtonContext(uint AppId, string SteamRoot, string CompatDa
             why = $"its Proton's script in {proton} couldn't be read";
             return null;
         }
-        if (script.Refreshes(data, version, ref steam, umu, sandboxed) is { } refresh)
+        if (script.Refreshes(data, version, ref steam, umu, sandboxed, () => exe == null || D3d8(exe)) is { } refresh)
         {
             why = refresh;
             return null;
@@ -155,6 +158,19 @@ public sealed record ProtonContext(uint AppId, string SteamRoot, string CompatDa
         var libraries = SteamSource.Libraries(steamRoot).Concat(library == null ? [] : [library])
             .Select(Path.TrimEndingDirectorySeparator).Distinct(StringComparer.Ordinal).ToList();
         return new(app, steam, data, pfx, proton, runtime, install, libraries, note);
+    }
+
+    /// <summary>The game may run on Direct3D 8: its exe or a DLL beside it imports d3d8.dll, or its exe can't be read.</summary>
+    internal static bool D3d8(string exe)
+    {
+        static bool? Imports(string path)
+        {
+            try { return Carved.CarvedReader.PeImports(path, out _).Contains("d3d8.dll", StringComparer.OrdinalIgnoreCase); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or BadImageFormatException or InvalidOperationException) { return null; }
+        }
+        if (Imports(exe) is not false) return true;
+        try { return Directory.EnumerateFiles(Path.GetDirectoryName(exe)!, "*.dll").Any(d => Imports(d) == true); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
     }
 
     /// <summary>The compatdata folder Steam launch options set (<see cref="SteamLaunchOptions.CompatData"/>), read for the native

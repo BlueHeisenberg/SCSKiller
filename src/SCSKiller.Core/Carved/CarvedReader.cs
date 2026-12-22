@@ -480,7 +480,9 @@ public sealed class CarvedReader : IEngineReader
 
     static string SavedGames()
     {
+#if SCSK_TEST_HOOKS
         if (Environment.GetEnvironmentVariable("SCSKILLER_TEST_SAVED_GAMES") is { Length: > 0 } test) return test;
+#endif
         if (OperatingSystem.IsWindows() && SHGetKnownFolderPath(in SavedGamesId, 0, 0, out var p) == 0)
         {
             try { if (Marshal.PtrToStringUni(p) is { Length: > 0 } dir) return dir; }

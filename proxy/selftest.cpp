@@ -57,6 +57,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <csignal>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -1754,6 +1755,59 @@ static int wine_id_rules() {
     CHECK(wine_made_up(bare, exe, made_up) && !made_up);
     CHECK(!wine_made_up(bare + L"\\gone", exe, made_up) && !made_up);   // can't be read: false, refused by its caller
     printf("wineid OK\n");
+    return 0;
+}
+
+// `selftest winestub` (no GPU): wine_builtin_image on made-up images, short ones ending at an inaccessible page, and on ntdll
+static int wine_stub_rules() {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const SIZE_T page = si.dwPageSize;
+    BYTE* mem = (BYTE*)VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(mem);
+    DWORD old;
+    CHECK(VirtualProtect(mem + page, page, PAGE_NOACCESS, &old));
+    // an image whose last byte is the last readable one: whatever reads past size faults
+    auto image = [&](SIZE_T size, LONG lfanew, const char* stub) {
+        BYTE* p = mem + page - size;
+        memset(p, 0, size);
+        BYTE head[0x100] = {};
+        head[0] = 'M', head[1] = 'Z';
+        memcpy(head + 0x3C, &lfanew, sizeof lfanew);
+        if (stub) memcpy(head + 0x40, stub, strlen(stub));
+        else memcpy(head + 0x40, "\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21This program cannot be run in DOS mode.", 53);
+        memcpy(p, head, std::min<SIZE_T>(size, sizeof head));
+        return p;
+    };
+    const char* wine = "Wine builtin DLL";
+    BYTE* p = image(0x100, 0x80, wine);
+    CHECK(readable_at(p) == 0x100 && wine_builtin_image(p, 0x100));
+    CHECK(!wine_builtin_image(image(0x100, 0x80, nullptr), 0x100));                        // Windows' DOS stub
+    CHECK(!wine_builtin_image(image(0x100, 0x80, "Wine placeholder DLL"), 0x100));
+    CHECK(!wine_builtin_image(image(0x100, 0x80, "Wine builtin DL"), 0x100));
+    CHECK(!wine_builtin_image(image(0x100, 0x40, wine), 0x100));                           // the PE header over the stub
+    CHECK(!wine_builtin_image(image(0x100, -1, wine), 0x100));
+    p = image(0x100, 0x80, wine);
+    p[0] = 'X';
+    CHECK(!wine_builtin_image(p, 0x100));
+    for (SIZE_T size : {SIZE_T(0x4F), SIZE_T(0x48), SIZE_T(0x40), SIZE_T(0x3E), SIZE_T(2), SIZE_T(1)}) {
+        p = image(size, 0x80, wine);
+        CHECK(readable_at(p) == size && !wine_builtin_image(p, readable_at(p)));
+    }
+    CHECK(!wine_builtin_image(nullptr, 0x100) && !wine_builtin_image(mem, 0));
+    CHECK(readable_at(nullptr) == 0 && readable_at(mem + page) == 0);
+    CHECK(VirtualProtect(mem, page, PAGE_READWRITE | PAGE_GUARD, &old));
+    CHECK(readable_at(mem) == 0);   // a guard page is never read: its first touch would raise
+    VirtualFree(mem, 0, MEM_RELEASE);
+    const HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    const bool exported = GetProcAddress(nt, "wine_get_version") != nullptr, stub = wine_builtin_image(nt, readable_at(nt));
+    printf("winestub: ntdll readable %zu bytes, wine_get_version %d, stub %d, under_wine %d\n", readable_at(nt), exported, stub, under_wine());
+    CHECK(readable_at(nt) >= 0x1000);
+    CHECK(under_wine() == (exported || stub) && wine_ntdll() == under_wine());
+    if (exported) CHECK(stub);   // Wine's ntdll has both
+    else if (!stub) CHECK(!memcmp((const char*)nt + 0x4E, "This program cannot be run in DOS mode", 38));   // Windows' stub, where Wine's is
+    else printf("winestub: Wine with its exports hidden\n");
+    printf("winestub OK\n");
     return 0;
 }
 
@@ -4512,7 +4566,7 @@ static int vkappkey_parent(const std::wstring& a, const std::wstring& bin, const
     return verdicts[L'A'] == 1 && verdicts[L'C'] == 0 ? 0 : 1;  // the probe works only when the replay is seen and the control isn't
 }
 
-static void arm_self(const std::wstring& dir, const std::wstring& exe);
+static void arm_self(const std::wstring& dir, const std::wstring& exe, bool risk = false);
 static int vkrec_parent(const std::wstring& a, const std::wstring& bin, const std::wstring& dir) {
     namespace fs = std::filesystem;
     std::wstring lock = gpu_lock("selftest vkrec");
@@ -4940,6 +4994,397 @@ static int burst_rows(const std::wstring& dir, long n, unsigned threads, bool re
     printf("burst %s: %ld creates on %u threads in %.1f s (%.0f/s), %ld failed, private MB start %.0f peak %.0f end %.0f, %llu writes\n",
            rec ? "rec" : "plain", n, threads, s, n / s, bad.load(), start, peak.load(), priv(), io1.WriteOperationCount - io0.WriteOperationCount);
     return bad ? 1 : 0;
+}
+
+// `selftest ddstress [n] [threads] [case,...]` (a build with test hooks): the recorder's re-create dedupe through a long
+// start-up compile on WARP, each case in a process and folder of its own. A case creates n distinct compute and n distinct
+// graphics PSOs on <threads> threads (default 20000 and 8), every fourth create a re-create of an earlier desc, the game
+// releasing its reference right after each create. on, off: dedupe=1, dedupe=0. overhit, overevict: the game releases one
+// PSO the dedupe keeps once more, then creates it again (a hit on it) or creates on until it is evicted, overevictoff the
+// same with dedupe off. memhigh, memlow: dedupe on under a commit limit set after the shader compiles, 10% over on's peak
+// and halfway between on's start and its peak. memlowpress: memlow with the memory watch's lines inside that limit, so kept
+// pipelines are released and kept again, memlowpressjob the same under a job-wide limit. onstopped: no limit, keeping stopped
+// from the start (on one thread each re-create is told apart as a hit or the driver's). memlowoff, memlowplain: memlow's limit with dedupe off and with the system
+// d3d12.dll. memmidoff, memmidplain: halfway between that build's own start and peak with dedupe off. SELFTEST_DD_GPU=<vendor
+// id, hex> runs on that GPU, SELFTEST_DD_UNROLL=<k> makes the compute shaders bigger, SELFTEST_DD_FIXED_MB=<MB> sets every
+// memory case's limit, SELFTEST_DD_TIMEOUT_S=<s> ends a case still running then. Prints each case's memory, kept, evicted,
+// hits, released, lock waits and create times over time, how its process ended, the creates it returned before that and
+// its log's last lines. Fails when a case other than the over ones ends other than by returning or the timeout, or a C++
+// exception leaves a create.
+// SELFTEST_DD_TRACE: each C++ throw with a frame in the proxy and each stack overflow, with the module+offset of its
+// frames (the proxy's as "proxy"), written without the heap
+static HMODULE g_dd_proxy;
+static void dd_stack(const char* tag, DWORD c, void** f, USHORT nf);
+// the selftest's own abort (std::terminate on any of its threads): where, before the fast fail
+static void dd_abort(int) {
+    void* f[40];
+    USHORT nf = RtlCaptureStackBackTrace(1, 40, f, nullptr);
+    dd_stack("abort", 0, f, nf);
+}
+static LONG CALLBACK dd_trace(EXCEPTION_POINTERS* e) {
+    static std::atomic<int> told;
+    const DWORD c = e->ExceptionRecord->ExceptionCode;
+    if (c != 0xE06D7363 && c != EXCEPTION_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    void* f[24];
+    USHORT nf = RtlCaptureStackBackTrace(1, 24, f, nullptr);
+    // thrown by the proxy: its first frame past ntdll's and KERNELBASE's (RaiseException) is the proxy's (a static CRT)
+    bool ours = c == EXCEPTION_STACK_OVERFLOW;
+    for (USHORT i = 0; i < nf && !ours; ++i) {
+        HMODULE m = nullptr;
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)f[i], &m)) break;
+        if (m == GetModuleHandleA("ntdll.dll") || m == GetModuleHandleA("KERNELBASE.dll")) continue;
+        ours = m == g_dd_proxy || m == GetModuleHandleA(nullptr);  // the selftest's own throws too
+        break;
+    }
+    if (!ours || told++ >= 60) return EXCEPTION_CONTINUE_SEARCH;
+    dd_stack("trace", c, f, nf);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+// the selftest's own std::terminate (an exception out of one of its threads, its noexcept frames): where, before abort
+static void dd_terminate() {
+    void* f[32];
+    USHORT nf = RtlCaptureStackBackTrace(1, 32, f, nullptr);
+    const char* what = "not a std::exception";
+    try {
+        if (auto e = std::current_exception()) std::rethrow_exception(e);
+        what = "no exception in flight";
+    } catch (const std::exception& e) {
+        what = e.what();
+    } catch (...) {
+    }
+    char tag[160];
+    _snprintf_s(tag, _TRUNCATE, "terminate (%s)", what);
+    dd_stack(tag, 0, f, nf);
+    abort();
+}
+static void dd_stack(const char* tag, DWORD c, void** f, USHORT nf) {
+    char line[2400];
+    int at = _snprintf_s(line, _TRUNCATE, "  %s: 0x%08lx thread %lu:", tag, c, GetCurrentThreadId());
+    for (USHORT i = 0; i < nf && at > 0 && at < (int)sizeof line - 80; ++i) {
+        HMODULE m = nullptr;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)f[i], &m)) GetModuleFileNameA(m, name, MAX_PATH);
+        const char* base = m && m == g_dd_proxy ? "\\proxy" : strrchr(name, '\\');
+        at += _snprintf_s(line + at, sizeof line - at, _TRUNCATE, " %s+0x%llx", base ? base + 1 : name, (unsigned long long)((uintptr_t)f[i] - (uintptr_t)m));
+    }
+    if (at < 0 || at > (int)sizeof line - 2) at = (int)sizeof line - 2;
+    line[at++] = '\n';
+    DWORD w;
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line, (DWORD)at, &w, nullptr);
+}
+
+static int ddstress_child(const std::wstring& dir, const std::wstring& kase, long n, unsigned threads) {
+    if (GetEnvironmentVariableW(L"SELFTEST_DD_TRACE", nullptr, 0)) AddVectoredExceptionHandler(1, dd_trace), std::set_terminate(dd_terminate), signal(SIGABRT, dd_abort);
+    auto mem = [] {
+        PROCESS_MEMORY_COUNTERS_EX m{sizeof m};
+        K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&m, sizeof m);
+        return std::pair{m.PrivateUsage / 1048576.0, m.WorkingSetSize / 1048576.0};
+    };
+    const bool plain = kase.ends_with(L"plain");
+    SetEnvironmentVariableW(L"SCSKILLER_MODE", L"record");
+    SetEnvironmentVariableW(L"SCSKILLER_DEDUPE", kase.ends_with(L"off") ? L"0" : L"1");
+    HMODULE m = plain ? load_system(L"d3d12.dll") : LoadLibraryW((dir + L"d3d12.dll").c_str());
+    CHECK(m);
+    if (!plain) g_dd_proxy = m;
+    auto test_dedupe = (void(WINAPI*)(uint64_t*))GetProcAddress(m, "SCSKiller_TestDedupe");
+    auto create_device = (decltype(&D3D12CreateDevice))GetProcAddress(m, "D3D12CreateDevice");
+    auto ser = (decltype(&D3D12SerializeRootSignature))GetProcAddress(m, "D3D12SerializeRootSignature");
+    if (!test_dedupe && !plain) return printf("FAIL: the proxy has no SCSKiller_TestDedupe (not a build with test hooks)\n"), 1;
+    auto stats = [&](uint64_t* s) { test_dedupe ? test_dedupe(s) : (void)std::fill_n(s, 6, 0); };
+    auto pressure = (void(WINAPI*)(uint64_t*))GetProcAddress(m, "SCSKiller_TestDedupePressure");
+    std::atomic<bool> told{false};
+    IDXGIFactory4* f = nullptr;
+    IDXGIAdapter* warp = nullptr;
+    CHECK(create_device && ser && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f))) && SUCCEEDED(f->EnumWarpAdapter(IID_PPV_ARGS(&warp))));
+    // SELFTEST_DD_GPU=<PCI vendor id, hex>: that vendor's first adapter instead of WARP
+    if (wchar_t v[16]; GetEnvironmentVariableW(L"SELFTEST_DD_GPU", v, 16)) {
+        IDXGIAdapter1* a1 = nullptr;
+        DXGI_ADAPTER_DESC1 d{};
+        for (UINT i = 0; f->EnumAdapters1(i, &a1) == S_OK; ++i, a1->Release())
+            if (SUCCEEDED(a1->GetDesc1(&d)) && d.VendorId == wcstoul(v, nullptr, 16)) break;
+        if (!a1) return printf("FAIL: no adapter of vendor %ls\n", v), 1;
+        printf("adapter: %ls\n", d.Description);
+        warp = a1;
+    }
+    ID3D12Device* dev = nullptr;
+    CHECK(SUCCEEDED(create_device(warp, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))));
+    D3D12_ROOT_SIGNATURE_DESC rd = {0, nullptr, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    ID3DBlob *rb = nullptr, *err = nullptr;
+    ID3D12RootSignature *rs = nullptr, *crs = nullptr;
+    // SELFTEST_DD_UNROLL=<k>: compute shaders of k unrolled steps, closer to a game's in size than one store
+    wchar_t un[16] = {};
+    const int unroll = GetEnvironmentVariableW(L"SELFTEST_DD_UNROLL", un, 16) ? _wtoi(un) : 0;
+    auto cs_src = [&](long k) {
+        if (!unroll) return "RWByteAddressBuffer b : register(u0); [numthreads(1, 1, 1)] void main() { b.Store(0, " + std::to_string(k + 1) + "); }";
+        return std::format("RWByteAddressBuffer b : register(u0); [numthreads(64,1,1)] void main(uint i : SV_DispatchThreadID) {{"
+                           " float4 v = asfloat(b.Load4(i * 16)), w = asfloat(b.Load4(i * 16 + 4096));"
+                           " [unroll] for (int k = 0; k < {}; ++k) {{ v = v * float4({}.0 + k, k * 1.5 + 0.25, {}.0 - k, k + 3.0) + w.yzwx;"
+                           " w = w * float4(k + 0.5, {}.0 + k * 2, k * 0.75 + 1, 7.0) + v.wxyz; }}"
+                           " b.Store4(i * 16, asuint(v + w)); }}", unroll, k + 1, k * 7 % 100003, k * 13 % 100019);
+    };
+    CHECK(SUCCEEDED(ser(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &rb, &err)) && SUCCEEDED(dev->CreateRootSignature(0, rb->GetBufferPointer(), rb->GetBufferSize(), IID_PPV_ARGS(&rs))));
+    D3D12_ROOT_PARAMETER up = {D3D12_ROOT_PARAMETER_TYPE_UAV};
+    D3D12_ROOT_SIGNATURE_DESC crd = {1, &up};
+    CHECK(SUCCEEDED(ser(&crd, D3D_ROOT_SIGNATURE_VERSION_1, &rb, &err)) && SUCCEEDED(dev->CreateRootSignature(0, rb->GetBufferPointer(), rb->GetBufferSize(), IID_PPV_ARGS(&crs))));
+    ID3DBlob* vs = compile("float4 main(float3 p : POSITION) : SV_Position { return float4(p, 1); }", "vs_5_0");
+    CHECK(vs);
+    const int nps = 16;
+    const long ncs = n + 128;  // the over cases' burst starts 201 descs in
+    std::vector<ID3DBlob*> cs(ncs), ps(nps);
+    std::atomic<long> next_cs{0};
+    std::vector<std::thread> ts;
+    for (unsigned t = 0; t < threads; ++t)
+        ts.emplace_back([&] {
+            for (long k; (k = next_cs++) < ncs + nps;)
+                if (k < ncs) cs[k] = compile(cs_src(k), "cs_5_0");
+                else ps[k - ncs] = compile("float4 main(float4 p : SV_Position) : SV_Target { return float4(p.xy * " + std::to_string(k - ncs + 1) + ".0, 0, 1); }", "ps_5_0");
+        });
+    for (auto& t : ts) t.join();
+    ts.clear();
+    for (auto* b : cs) CHECK(b);
+    for (auto* b : ps) CHECK(b);
+    D3D12_INPUT_ELEMENT_DESC ie = {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
+    // distinct desc d: even a compute PSO of shader d/2, odd a graphics PSO with depth bias d/2
+    auto create = [&](long d, ID3D12PipelineState** pso) {
+        if (d % 2 == 0) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC c = {crs, {cs[d / 2]->GetBufferPointer(), cs[d / 2]->GetBufferSize()}};
+            return dev->CreateComputePipelineState(&c, IID_PPV_ARGS(pso));
+        }
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC g = {};
+        g.pRootSignature = rs, g.InputLayout = {&ie, 1};
+        g.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+        g.PS = {ps[d / 2 % nps]->GetBufferPointer(), ps[d / 2 % nps]->GetBufferSize()};
+        g.SampleMask = UINT_MAX, g.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE}, g.RasterizerState.DepthClipEnable = TRUE;
+        g.RasterizerState.DepthBias = (INT)(d / 2);
+        g.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, g.NumRenderTargets = 1, g.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.SampleDesc = {1, 0};
+        return dev->CreateGraphicsPipelineState(&g, IID_PPV_ARGS(pso));
+    };
+    // i % 8 == 3: the desc ten distinct creates back (usually still kept), i % 8 == 7: half as far back as the burst has come
+    const long total = 2 * n / 3 * 4;
+    std::vector<float> ms(total), sorted(total), again;  // again: the re-creates', each a desc made before
+    again.reserve(total / 4 + 1);  // all of the report's memory before the limit: its own bad_alloc would end this process
+    uint64_t st[6] = {};
+    // one thread: each create's own hit, from the hit count around it
+    const bool one = threads == 1 && test_dedupe;
+    std::vector<char> hit(one ? total : 0);
+    auto [start, ws0] = mem();
+    std::atomic<double> peak{start};
+    long first = 0;  // the burst's first distinct desc
+    if (kase.starts_with(L"over")) {
+        // the game's bug: one Release too many on a PSO only the dedupe's reference still keeps alive
+        ID3D12PipelineState* p = nullptr;
+        CHECK(SUCCEEDED(create(0, &p)));
+        stats(st);
+        printf("%ls: PSO %p created, kept %llu; the game releases it twice\n", kase.c_str(), (void*)p, st[0]);
+        fflush(stdout);
+        p->Release();
+        ULONG left = p->Release();
+        printf("%ls: second Release returned %lu\n", kase.c_str(), left);
+        fflush(stdout);
+        first = 1;
+        if (kase == L"overhit") {
+            for (; first <= 200; ++first)
+                if (ID3D12PipelineState* q = nullptr; SUCCEEDED(create(first, &q))) q->Release();
+            printf("overhit: 200 other PSOs created, now the released one again\n");
+            fflush(stdout);
+            ID3D12PipelineState* again = nullptr;
+            HRESULT hr = create(0, &again);
+            stats(st);
+            printf("overhit: created again: hr 0x%08lx, %p (%s), hits %llu\n", (unsigned long)hr, (void*)again, again == p ? "the freed object" : "another object", st[2]);
+            fflush(stdout);
+            if (again) again->Release();
+        }
+    }
+    std::atomic<long> next{0}, done_n{0}, bad{0}, escaped{0};
+    std::atomic<bool> done{false}, go{false};
+    // SELFTEST_DD_PROGRESS=<inherited section handle>: creates returned and succeeded, which the parent reads after a death
+    std::atomic<long>* progress = nullptr;
+    if (wchar_t v[24]; GetEnvironmentVariableW(L"SELFTEST_DD_PROGRESS", v, 24))
+        progress = (std::atomic<long>*)MapViewOfFile((HANDLE)(uintptr_t)_wcstoui64(v, nullptr, 10), FILE_MAP_WRITE, 0, 0, 2 * sizeof(long));
+    auto t0 = std::chrono::steady_clock::now();
+    auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    const std::wstring mem_file = dir + L"ddstress.mem";
+    std::thread watch([&] {
+        while (!go) Sleep(1);
+        for (int tick = 0; !done; ++tick) {
+            for (double p = mem().first, q = peak; p > q && !peak.compare_exchange_weak(q, p);) {}
+            if (tick % 200 == 0) {
+                uint64_t s[6];
+                stats(s);
+                auto [c, w] = mem();
+                uint64_t p[3] = {};
+                if (pressure) pressure(p);
+                printf("  t %5.1f s  creates %6ld  private %6.0f MB  ws %6.0f MB  kept %5llu  evicted %6llu  hits %5llu  lock waits %6llu (%.0f ms)  released %llu%s\n",
+                       secs(), done_n.load(), c, w, s[0], s[1], s[2], s[4], s[5] / 1e6, p[0], p[2] ? " (stopped)" : "");
+                fflush(stdout);
+            }
+            Sleep(5);
+        }
+    });
+    for (unsigned t = 0; t < threads; ++t)
+        ts.emplace_back([&] {
+            while (!go) Sleep(1);
+            for (long i; (i = next++) < total;) {
+                long base = first + i / 4 * 3;
+                long d = i % 8 == 3 ? std::max(first, base - 10) : i % 8 == 7 ? first + (base - first) / 2 : base + i % 4;
+                ID3D12PipelineState* pso = nullptr;
+                uint64_t h0[6] = {}, h1[6] = {};
+                if (one) stats(h0);
+                auto c0 = std::chrono::steady_clock::now();
+                HRESULT hr = E_FAIL;
+                try {
+                    hr = create(d, &pso);
+                } catch (const std::exception& e) {
+                    if (++escaped, !told.exchange(true)) printf("  an exception left a create: %s\n", e.what());
+                } catch (...) {
+                    if (++escaped, !told.exchange(true)) printf("  an exception that isn't a std::exception left a create\n");
+                }
+                ms[i] = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - c0).count();
+                if (one) stats(h1), hit[i] = h1[2] > h0[2];
+                if (SUCCEEDED(hr) && pso) {
+                    pso->Release();
+                    if (progress) ++progress[1];
+                } else ++bad;
+                ++done_n;
+                if (progress) ++progress[0];
+            }
+        });
+    // the commit limit from here on, the threads made: the shader compiles before it peak higher than the creates without
+    // dedupe, and a thread's own start needs memory too
+    if (wchar_t lim[32]; GetEnvironmentVariableW(L"SELFTEST_DD_LIMIT_MB", lim, 32)) {
+        // a ...job case: the limit on the whole job, not the process
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {};
+        if (kase.ends_with(L"job")) li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY, li.JobMemoryLimit = (SIZE_T)_wtoi(lim) * 1048576;
+        else li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY, li.ProcessMemoryLimit = (SIZE_T)_wtoi(lim) * 1048576;
+        HANDLE job = CreateJobObjectW(nullptr, nullptr);
+        if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li) || !AssignProcessToJobObject(job, GetCurrentProcess()))
+            printf("FAIL: no commit limit (error %lu)\n", GetLastError()), fflush(stdout), TerminateProcess(GetCurrentProcess(), 1);
+    }
+    t0 = std::chrono::steady_clock::now();
+    go = true;
+    for (auto& t : ts) t.join();
+    double s = secs();
+    done = true, watch.join();
+    stats(st);
+    std::copy(ms.begin(), ms.end(), sorted.begin());
+    for (long i = 3; i < total; i += 4) again.push_back(ms[i]);
+    std::sort(sorted.begin(), sorted.end());
+    std::sort(again.begin(), again.end());
+    double sum = 0, sum_again = 0;
+    for (float x : ms) sum += x;
+    for (float x : again) sum_again += x;
+    if (!again.empty())
+        printf("  re-create ms mean %.2f p50 %.2f p99 %.2f max %.1f\n", sum_again / again.size(), again[again.size() / 2], again[again.size() * 99 / 100], again.back());
+    if (one) {
+        std::vector<float> h, miss;
+        for (long i = 3; i < total; i += 4) (hit[i] ? h : miss).push_back(ms[i]);
+        for (auto [name, v] : {std::pair<const char*, std::vector<float>*>{"dedupe hit", &h}, {"driver re-create", &miss}}) {
+            if (v->empty()) continue;
+            std::sort(v->begin(), v->end());
+            double t = 0;
+            for (float x : *v) t += x;
+            printf("  re-create, %s: %zu, ms mean %.2f p50 %.2f p99 %.2f max %.1f\n", name, v->size(), t / v->size(), (*v)[v->size() / 2], (*v)[v->size() * 99 / 100], v->back());
+        }
+    }
+    auto [end, ws1] = mem();
+    printf("ddstress %ls: %ld creates (%ld distinct) on %u threads in %.1f s (%.0f/s), %ld failed, %ld exceptions out of a create, private MB start %.0f peak %.0f end %.0f, "
+           "kept %llu evicted %llu hits %llu held %llu, lock waits %llu (%.1f ms in all), create ms mean %.2f p50 %.2f p99 %.2f max %.1f\n",
+           kase.c_str(), total, total / 4 * 3 + first, threads, s, total / s, bad.load(), escaped.load(), start, peak.load(), end, st[0], st[1], st[2], st[3], st[4], st[5] / 1e6,
+           sum / total, sorted[total / 2], sorted[total * 99 / 100], sorted.back());
+    if (pressure) {
+        uint64_t p[3];
+        pressure(p);
+        printf("ddstress %ls: dedupe under memory pressure: %llu kept released, keeping stopped %llu times, stopped at the end %llu\n", kase.c_str(), p[0], p[1], p[2]);
+    }
+    if (FILE* mf = _wfopen(mem_file.c_str(), L"w")) fprintf(mf, "%.0f %.0f\n", start, peak.load()), fclose(mf);
+    fflush(stdout);
+    return escaped ? 3 : bad ? 2 : 0;
+}
+
+static int ddstress_parent(const std::wstring& a, const std::wstring& run, long n, unsigned threads, const std::wstring& only) {
+    double on_start = 0, on_peak = 0, off_start = 0, off_peak = 0, plain_start = 0, plain_peak = 0;
+    int r = 0;
+    int at_case = 0;
+    // the memory cases three times each: where an allocation fails first differs from run to run
+    // SELFTEST_DD_FIXED_MB: that limit for every memory case, SELFTEST_DD_TIMEOUT_S: a case still running then is ended
+    wchar_t fixed[16] = {}, tmo[16] = {};
+    GetEnvironmentVariableW(L"SELFTEST_DD_FIXED_MB", fixed, 16), GetEnvironmentVariableW(L"SELFTEST_DD_TIMEOUT_S", tmo, 16);
+    SECURITY_ATTRIBUTES inherit = {sizeof inherit, nullptr, TRUE};
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0, 2 * sizeof(long), nullptr);
+    auto* progress = section ? (volatile long*)MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, 2 * sizeof(long)) : nullptr;
+    if (!progress) return printf("FAIL: no progress section\n"), 1;
+    SetEnvironmentVariableW(L"SELFTEST_DD_PROGRESS", std::to_wstring((uintptr_t)section).c_str());
+    for (const wchar_t* kase : {L"on", L"off", L"onstopped", L"overhit", L"overevict", L"overevictoff", L"memhigh", L"memlow", L"memlow", L"memlow", L"memlowpress",
+                                L"memlowpressjob", L"memlowoff", L"memlowplain", L"memmidoff", L"memmidoff", L"memmidoff", L"memmidplain"}) {
+        if (!only.empty() && (L"," + only + L",").find(L"," + std::wstring(kase) + L",") == std::wstring::npos) continue;
+        std::wstring sub = run + std::to_wstring(++at_case) + kase + L"\\", exe = sub + L"selftest.exe";
+        std::wstring dll = a.substr(0, a.find_last_of(L'\\') + 1) + L"d3d12.dll";
+        CreateDirectoryW(sub.c_str(), nullptr);
+        if (!CopyFileW(a.c_str(), exe.c_str(), FALSE) || !CopyFileW(dll.c_str(), (sub + L"d3d12.dll").c_str(), FALSE)) return printf("FAIL: can't copy into %ls\n", sub.c_str()), 1;
+        const bool limited = !wcsncmp(kase, L"mem", 3);
+        SIZE_T limit = 0;
+        if (limited) {
+            const bool mid = !wcsncmp(kase, L"memmid", 6);
+            limit = (SIZE_T)((*fixed ? _wtoi(fixed) : !wcscmp(kase, L"memhigh") ? on_peak * 1.1 : !wcscmp(kase, L"memmidplain") ? (plain_start + plain_peak) / 2
+                              : mid ? (off_start + off_peak) / 2 : (on_start + on_peak) / 2) * 1048576);
+            if (!limit) return printf("FAIL: %ls needs the case its limit comes from (on, off or memlowplain) before it\n", kase), 1;
+        }
+        // memlowpress: kept ones go at half the headroom memlow's limit leaves past on's start, keeping resumes 2 s above 3/4.
+        // Polled every 10 ms: WARP commits about 460 MB/s here.
+        // onstopped: keeping stopped from the start (a stop line no system has), every re-create the driver's
+        std::wstring press = !wcscmp(kase, L"onstopped") ? L"1000000000,1000000000,10000,250" : L"";
+        if (!wcsncmp(kase, L"memlowpress", 11)) {
+            const unsigned room = (unsigned)std::max(8.0, limit / 1048576.0 - on_start);
+            press = std::format(L"{},{},2000,10", room / 2, room * 3 / 4);
+        }
+        SetEnvironmentVariableW(L"SCSKILLER_TEST_DD_PRESSURE", press.empty() ? nullptr : press.c_str());
+        progress[0] = progress[1] = 0;
+        printf("== %ls%s\n", kase, limited ? std::format(" (commit limit {} MB)", limit / 1048576).c_str() : "");
+        fflush(stdout);
+        std::wstring cmd = L"\"" + exe + L"\" ddstresschild " + kase + L" " + std::to_wstring(n) + L" " + std::to_wstring(threads);
+        STARTUPINFOW si = {sizeof si};
+        si.dwFlags = STARTF_USESTDHANDLES;  // this output, also when it's a pipe
+        si.hStdOutput = si.hStdError = GetStdHandle(STD_OUTPUT_HANDLE);
+        SetHandleInformation(si.hStdOutput, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        SetEnvironmentVariableW(L"SELFTEST_DD_LIMIT_MB", limited ? std::to_wstring(limit / 1048576).c_str() : nullptr);
+        PROCESS_INFORMATION pi;
+        const BOOL started = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, sub.c_str(), &si, &pi);
+        SetEnvironmentVariableW(L"SELFTEST_DD_LIMIT_MB", nullptr);
+        SetEnvironmentVariableW(L"SCSKILLER_TEST_DD_PRESSURE", nullptr);
+        if (!started) return printf("FAIL: can't start %ls\n", exe.c_str()), 1;
+        const auto c0 = std::chrono::steady_clock::now();
+        const bool timed_out = WaitForSingleObject(pi.hProcess, *tmo ? _wtoi(tmo) * 1000 : INFINITE) == WAIT_TIMEOUT;
+        if (timed_out) TerminateProcess(pi.hProcess, 0xDD71AE0F), WaitForSingleObject(pi.hProcess, INFINITE);
+        const double ran_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count();
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        PROCESS_MEMORY_COUNTERS pm{sizeof pm};
+        K32GetProcessMemoryInfo(pi.hProcess, &pm, sizeof pm);
+        CloseHandle(pi.hProcess), CloseHandle(pi.hThread);
+        printf("%ls: exit 0x%08lx (%s), peak commit %.0f MB\n", kase, code,
+               timed_out ? "still running at the timeout, ended" : code == 0 ? "clean" : code == 2 ? "returned, creates failed"
+               : code == 3 ? "returned, an exception left a create" : "the process died",
+               pm.PeakPagefileUsage / 1048576.0);
+        printf("%ls: %ld creates returned, %ld succeeded, in %.1f s\n", kase, progress[0], progress[1], ran_s);
+        std::string log = read_all(sub + L"scskiller.log");
+        size_t at = log.size();
+        for (int k = 0; k < 5 && at != std::string::npos && at > 0; ++k) at = log.rfind('\n', at - 1);
+        printf("%ls: log tail:%s\n", kase, log.substr(at == std::string::npos ? 0 : at).c_str());
+        for (size_t b = log.find("] dedupe: "); b != std::string::npos; b = log.find("] dedupe: ", b + 1)) {
+            const size_t ls = log.rfind('\n', b), le = log.find('\n', b);
+            printf("%ls: %s\n", kase, log.substr(ls == std::string::npos ? 0 : ls + 1, le == std::string::npos ? std::string::npos : le - ls - 1).c_str());
+        }
+        // memlowplain never reaches its limit: its start and peak are the system d3d12.dll's
+        if (double* sp = !wcscmp(kase, L"on") ? &on_start : !wcscmp(kase, L"off") ? &off_start : !wcscmp(kase, L"memlowplain") ? &plain_start : nullptr) {
+            double* pk = sp == &on_start ? &on_peak : sp == &off_start ? &off_peak : &plain_peak;
+            std::string mf = read_all(sub + L"ddstress.mem");
+            if (sscanf_s(mf.c_str(), "%lf %lf", sp, pk) != 2 && (sp != &plain_start || !limit)) return printf("FAIL: %ls left no ddstress.mem\n", kase), 1;
+        }
+        // a memory case may fail creates (E_OUTOFMEMORY): an exception out of one, or a death, is the recorder's
+        if (wcsncmp(kase, L"over", 4) && !timed_out && !(code == 0 || (code == 2 && limited))) r = 1, printf("FAIL: %ls\n", kase);
+    }
+    return r;
 }
 
 // `selftest dxcfill <count> <unroll> <seed> [hold s]`: grows the D3D12 driver cache under this exe's name (copy it to a
@@ -5732,12 +6177,23 @@ static int frames_fs30_rows(const std::wstring& dir, const wchar_t* how) {
     return 0;
 }
 
-// `selftest slload [first]`: fakenext.dll as Streamline 1.x's sl.interposer.dll, loaded after the proxy (first: before
+// `selftest slload [first|risk|risklate|riskpid|risktime]`: fakenext.dll as Streamline 1.x's sl.interposer.dll, loaded after the proxy (first: before
 // it), loads System32's d3d12.dll by full path (FakeNext_SlLoad) and makes a WARP device from that module's export, as
 // Streamline 1.1 does. Prints "full|upper|ex <1: the proxy>", "dxgi <1: System32's>", "byname <1: the proxy>", "data <1:
 // not the proxy>", "exe <1: this exe's own load gets System32's>" and "device <1: made>".
-static int sl_load_rows(const std::wstring& dir, bool first) {
+// risk: signed as a risk session of this process (risk=1). The device comes from the interposer's load as in a normal run, one
+// compute pipeline is made on it for the recording ("pipeline <1: made>"), admission admits,
+// and the interposer's three LoadLibrary imports lead into the proxy, as in a normal run: "risk patched 3", else FAIL. risklate:
+// signed as a normal run until the hook went in, then as a risk session before the device: the imports stay.
+// riskpid, risktime: signed as another process's risk session, or as one of an earlier process with this one's pid: "risk
+// patched 0", else FAIL. Under Wine risk too: a risk session's hooks stay out there.
+static int g_arm_other;   // what arm_self signs a risk session for instead of this process: 1 another pid, 2 another creation time
+static int sl_load_rows(const std::wstring& dir, bool first, int risk = 0) {
     SetEnvironmentVariableW(L"SCSKILLER_MODE", L"record");
+    wchar_t exe[MAX_PATH];
+    CHECK(GetModuleFileNameW(nullptr, exe, MAX_PATH) < MAX_PATH);
+    g_arm_other = risk > 2 ? risk - 2 : 0;
+    if (risk == 1 || risk > 2) arm_self(dir, exe, true);
     HMODULE sl = first ? LoadLibraryW((dir + L"sl.interposer.dll").c_str()) : nullptr;
     HMODULE proxy = LoadLibraryW((dir + L"d3d12.dll").c_str());
     if (!first) sl = LoadLibraryW((dir + L"sl.interposer.dll").c_str());
@@ -5751,12 +6207,53 @@ static int sl_load_rows(const std::wstring& dir, bool first) {
     printf("byname %d\ndata %d\n", load(4) == proxy, load(5) != proxy);
     HMODULE own = LoadLibraryW((sys + L"/d3d12.dll").c_str());
     printf("exe %d\n", own && own != proxy && own == GetModuleHandleW((sys + L"\\d3d12.dll").c_str()));
+    if (risk == 2) arm_self(dir, exe, true);
     auto create = (decltype(&D3D12CreateDevice))GetProcAddress(load(0), "D3D12CreateDevice");
     IDXGIFactory4* f = nullptr;
     IDXGIAdapter* warp = nullptr;
     ID3D12Device* dev = nullptr;
     CHECK(create && SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&f))) && SUCCEEDED(f->EnumWarpAdapter(IID_PPV_ARGS(&warp))));
     printf("device %d\n", SUCCEEDED(create(warp, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))));
+    if (!risk) return 0;
+    auto serialize = (decltype(&D3D12SerializeRootSignature))GetProcAddress(own, "D3D12SerializeRootSignature");
+    ID3DBlob* cs = compile("RWByteAddressBuffer b : register(u0); [numthreads(1,1,1)] void main() { b.Store(0, " + std::to_string(GetTickCount()) + "); }", "cs_5_0");
+    D3D12_ROOT_PARAMETER uav = {D3D12_ROOT_PARAMETER_TYPE_UAV};
+    D3D12_ROOT_SIGNATURE_DESC rsd = {1, &uav};
+    ID3DBlob *rsb = nullptr, *err = nullptr;
+    ID3D12RootSignature* rs = nullptr;
+    ID3D12PipelineState* pso = nullptr;
+    CHECK(dev && cs && serialize && SUCCEEDED(serialize(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &err)));
+    CHECK(SUCCEEDED(dev->CreateRootSignature(0, rsb->GetBufferPointer(), rsb->GetBufferSize(), IID_PPV_ARGS(&rs))));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC c = {rs, {cs->GetBufferPointer(), cs->GetBufferSize()}};
+    printf("pipeline %d\n", SUCCEEDED(dev->CreateComputePipelineState(&c, IID_PPV_ARGS(&pso))));
+    int ours = 0;
+    auto b = (BYTE*)sl;
+    auto nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
+    const auto& idir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    for (auto* imp = (IMAGE_IMPORT_DESCRIPTOR*)(b + idir.VirtualAddress); idir.VirtualAddress && imp->Name; ++imp) {
+        if (!imp->OriginalFirstThunk) continue;
+        auto* names = (IMAGE_THUNK_DATA*)(b + imp->OriginalFirstThunk);
+        auto* slots = (IMAGE_THUNK_DATA*)(b + imp->FirstThunk);
+        for (; names->u1.AddressOfData; ++names, ++slots) {
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) continue;
+            const char* n = ((IMAGE_IMPORT_BY_NAME*)(b + names->u1.AddressOfData))->Name;
+            HMODULE to = nullptr;
+            if ((!strcmp(n, "LoadLibraryW") || !strcmp(n, "LoadLibraryA") || !strcmp(n, "LoadLibraryExW"))
+                && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)slots->u1.Function, &to) && to == proxy)
+                ++ours;
+        }
+    }
+    const std::string log = read_all(dir + L"scskiller.log");
+    const bool admitted = log.find("risk=1: recording at the user's own risk") != std::string::npos;
+    printf("risk admitted %d\nrisk patched %d\n", admitted, ours);
+    const bool hooked = log.find("LoadLibrary imports: 3 of 3 hooked") != std::string::npos, back = log.find("LoadLibrary imports put back") != std::string::npos;
+    printf("risk hooked %d\nrisk put back %d\n", hooked, back);
+    if (risk > 2 || risk == 1 && under_wine()) {
+        if (ours || hooked) return printf("FAIL: the recorder patched Streamline's imports for a risk session that isn't this process's, or under Wine\n"), 1;
+        return 0;
+    }
+    if (!admitted || ours != 3 || !hooked || back)
+        return printf("FAIL: a risk session's recorder didn't keep Streamline's imports hooked, or wasn't admitted\n"), 1;
     return 0;
 }
 
@@ -6840,7 +7337,8 @@ static int unload_rows(const std::wstring& dir) {
 // What the app writes after a clean anti-cheat check (ScsKiller.IniText, ScsKiller.Signed): this exe's size and write time
 // in scskiller.cfg here, root= (this folder) unless the ini names one, and sig= under the recorder folder's recorder.key
 // (SCSKILLER_TEST_RECORDER_DIR's, made there when missing; else the app's own, never made). Without a key: unsigned.
-static void arm_self(const std::wstring& dir, const std::wstring& exe) {
+// risk: also pid=, pid_time= (this process) and risk=1, as ScsKiller.StartRisk signs a session.
+static void arm_self(const std::wstring& dir, const std::wstring& exe, bool risk) {
     WIN32_FILE_ATTRIBUTE_DATA self;
     if (!GetFileAttributesExW(exe.c_str(), GetFileExInfoStandard, &self)) return;
     const std::wstring ini = dir + L"scskiller.cfg";
@@ -6848,6 +7346,14 @@ static void arm_self(const std::wstring& dir, const std::wstring& exe) {
     const std::wstring time = std::to_wstring((uint64_t)self.ftLastWriteTime.dwHighDateTime << 32 | self.ftLastWriteTime.dwLowDateTime);
     WritePrivateProfileStringW(L"scskiller", L"exe_size", size.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"scskiller", L"exe_time", time.c_str(), ini.c_str());
+    std::wstring pid, pid_time;
+    if (FILETIME created, x1, x2, x3; risk && GetProcessTimes(GetCurrentProcess(), &created, &x1, &x2, &x3)) {
+        pid = std::to_wstring(GetCurrentProcessId()), pid_time = std::to_wstring(((uint64_t)created.dwHighDateTime << 32 | created.dwLowDateTime) + (g_arm_other == 2));
+        if (g_arm_other == 1) pid = L"4";
+        WritePrivateProfileStringW(L"scskiller", L"pid", pid.c_str(), ini.c_str());
+        WritePrivateProfileStringW(L"scskiller", L"pid_time", pid_time.c_str(), ini.c_str());
+        WritePrivateProfileStringW(L"scskiller", L"risk", L"1", ini.c_str());
+    }
     wchar_t root[1024];
     if (!GetPrivateProfileStringW(L"scskiller", L"root", L"", root, 1024, ini.c_str())) {
         WritePrivateProfileStringW(L"scskiller", L"root", L".", ini.c_str());
@@ -6902,7 +7408,7 @@ static void arm_self(const std::wstring& dir, const std::wstring& exe) {
             }
     }
     WritePrivateProfileStringW(L"scskiller", L"arm", arm.c_str(), ini.c_str());
-    const std::wstring stamp = signed_stamp(size, time, L"", L"", L"", line(L"vendor"), line(L"overlay"), line(L"ab_play_s"), line(L"ab_tag"), L"", arm, line(L"shaders"), line(L"out"));
+    const std::wstring stamp = signed_stamp(size, time, pid, pid_time, pid.empty() ? L"" : L"1", line(L"vendor"), line(L"overlay"), line(L"ab_play_s"), line(L"ab_tag"), L"", arm, line(L"shaders"), line(L"out"));
     const std::wstring sig = recorder_sig(std::string(key, n), file_key(exe), file_key(dir.substr(0, dir.size() - 1)), stamp, root, file_key(root_dir));
     if (!sig.empty()) WritePrivateProfileStringW(L"scskiller", L"sig", sig.c_str(), ini.c_str());
     // the path form in stamps\, as ScsKiller.Signed keeps it
@@ -7726,6 +8232,10 @@ static int nvopts_parent(const std::wstring& a, const std::wstring& bin, const s
 // still counts every item ok once, natively it never does. One thread: 65 items are 5 batches, a recreation after each
 // but the last. The last item's blob isn't there: its key alone is in scskiller_failed.keys.
 static int recycle11_rows(const std::wstring& d) {
+#ifndef SCSK_TEST_HOOKS
+    (void)d;
+    return printf("recycle11: skipped: needs test hooks\n"), 0;
+#else
     ID3DBlob* cs = compile("RWBuffer<uint> b : register(u0); [numthreads(1,1,1)] void main() { b[0] = 1; }", "cs_5_0");
     if (!cs) return printf("FAIL: recycle11: the CS didn't compile\n"), 1;
     const std::string bytes((const char*)cs->GetBufferPointer(), cs->GetBufferSize()), h(20, '\x11');
@@ -7736,7 +8246,7 @@ static int recycle11_rows(const std::wstring& d) {
     gen += rec('1', missing);
     const Hash20 missing_key = sha1_of('1', missing);
     for (bool wine : {true, false}) {
-        if (!wine && GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) { printf("recycle11 native: skipped, this is Wine\n"); continue; }
+        if (!wine && under_wine()) { printf("recycle11 native: skipped, this is Wine\n"); continue; }
         const std::wstring sub = d + (wine ? L"recycle11wine\\" : L"recycle11native\\");
         CreateDirectoryW(sub.c_str(), nullptr);
         DeleteFileW((sub + L"scskiller.log").c_str()), DeleteFileW((sub + L"scskiller_failed.keys").c_str());  // the log appends
@@ -7759,6 +8269,46 @@ static int recycle11_rows(const std::wstring& d) {
                           wine ? "wine" : "native", made, log.c_str()), 1;
         printf("recycle11 %s: %zu recreations, 64 items ok, the one without its blob in the failed keys\n", wine ? "wine" : "native", made);
     }
+    return 0;
+#endif
+}
+
+// D3D11 warm of PSs reading SV_InstanceID (Unity's instancing). Their pass-through VS is built with a placeholder for it,
+// which Wine's compiler takes, and gets the name back in its bytecode: the runtime checks the checksum at
+// CreateVertexShader, the debug layer the VS-PS linkage at the draw. The last one's VS ends past 56 bytes of a checksum block.
+static int sv11_rows(const std::wstring& d) {
+    const char* ins[] = {
+        "float2 uv:TEXCOORD0; nointerpolation uint id:SV_InstanceID; float3 n:TEXCOORD1;",
+        "nointerpolation uint id:SV_InstanceID; nointerpolation uint2 uv:TEXCOORD0;",
+        "nointerpolation uint a:TEXCOORD0; nointerpolation uint id:SV_InstanceID; nointerpolation uint2 uv:TEXCOORD1;",
+        "float4 t0:TEXCOORD0; float4 t1:TEXCOORD1; float3 n:TEXCOORD2; float2 uv:TEXCOORD3; nointerpolation uint id:SV_InstanceID;"};
+    auto rec = [](char tag, const std::string& p) { const uint32_t n = (uint32_t)p.size(); return tag + std::string((const char*)&n, 4) + p; };
+    std::string gen;
+    for (int i = 0; i < 4; ++i) {
+        ID3DBlob* ps = compile(std::string("struct I{float4 pos:SV_Position;") + ins[i] + "};float4 main(I i):SV_Target{return float4(i.uv.xy, i.id, 1);}", "ps_5_0");
+        if (!ps) return printf("FAIL: sv11: PS %d didn't compile\n", i), 1;
+        const std::string h(20, (char)(0x31 + i));
+        gen += rec('B', h + std::string((const char*)ps->GetBufferPointer(), ps->GetBufferSize())) + rec('1', std::string("\x02\0\0\0", 4) + h);  // stage 2: PS
+        ps->Release();
+    }
+    const std::wstring sub = d + L"sv11\\";
+    CreateDirectoryW(sub.c_str(), nullptr);
+    DeleteFileW((sub + L"scskiller.log").c_str()), DeleteFileW((sub + L"scskiller_failed.keys").c_str());  // the log appends
+    if (!CopyFileW((d + L"selftest.exe").c_str(), (sub + L"selftest.exe").c_str(), FALSE) || !CopyFileW((d + L"d3d12.dll").c_str(), (sub + L"d3d12.dll").c_str(), FALSE))
+        return printf("FAIL: sv11: its folder couldn't be made\n"), 1;
+    FILE* f = _wfopen((sub + L"scskiller_gen.db").c_str(), L"wb");
+    if (!f) return 1;
+    fwrite(gen.data(), 1, gen.size(), f), fclose(f);
+    SetEnvironmentVariableW(L"SCSKILLER_D3D11_DEBUG", L"1"), SetEnvironmentVariableW(L"SCSKILLER_THREADS", L"1");
+    const int rc = run(sub + L"selftest.exe", L"warmonly 1");
+    SetEnvironmentVariableW(L"SCSKILLER_D3D11_DEBUG", nullptr), SetEnvironmentVariableW(L"SCSKILLER_THREADS", nullptr);
+    if (rc) return rc;
+    const std::string log = read_all(sub + L"scskiller.log");
+    const bool debug = log.find("no D3D11 debug layer") == std::string::npos;
+    if (log.find("warm11: PS ok x4") == std::string::npos || log.find("debug layer error") != std::string::npos
+        || log.find("debug layer corruption") != std::string::npos || !read_all(sub + L"scskiller_failed.keys").empty())
+        return printf("FAIL: sv11: not 4 PSs ok, a debug-layer error or a failed key:\n%s\n", log.c_str()), 1;
+    printf("sv11: 4 PSs reading SV_InstanceID ok%s\n", debug ? ", no debug-layer error" : " (no debug layer here: linkage unchecked)");
     return 0;
 }
 
@@ -7798,7 +8348,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc > 2 && !wcscmp(argv[1], L"framesfg") && !wcscmp(argv[2], L"fs30")) return frames_fs30_rows(dir, argc > 3 ? argv[3] : nullptr);
     if (argc > 2 && !wcscmp(argv[1], L"framesfg") && !wcscmp(argv[2], L"ffx"))
         return frames_ffx_rows(dir, argc > 3 && !wcscmp(argv[3], L"play"), argc > 3 && !wcscmp(argv[3], L"late"), argc <= 4 ? 0 : !wcscmp(argv[4], L"rtss") ? 1 : !wcscmp(argv[4], L"rtsskeep") ? 2 : !wcscmp(argv[4], L"ucrtss") ? 3 : !wcscmp(argv[4], L"rtssuc") ? 4 : !wcscmp(argv[4], L"uclate") ? 5 : !wcscmp(argv[4], L"uconly") ? 6 : !wcscmp(argv[4], L"ucdisp") ? 7 : !wcscmp(argv[4], L"ucrax") ? 8 : !wcscmp(argv[4], L"ucpush") ? 9 : 0);
-    if (argc > 1 && !wcscmp(argv[1], L"slload")) return sl_load_rows(dir, argc > 2 && !wcscmp(argv[2], L"first"));
+    if (argc > 1 && !wcscmp(argv[1], L"slload")) return sl_load_rows(dir, argc > 2 && !wcscmp(argv[2], L"first"), argc > 2 && !wcscmp(argv[2], L"risk") ? 1 : argc > 2 && !wcscmp(argv[2], L"risklate") ? 2 : argc > 2 && !wcscmp(argv[2], L"riskpid") ? 3 : argc > 2 && !wcscmp(argv[2], L"risktime") ? 4 : 0);
     if (argc > 1 && !wcscmp(argv[1], L"framescapture")) return frames_capture_rows(dir);
     if (argc > 1 && !wcscmp(argv[1], L"framesstorm")) return frames_storm_rows(dir);
     if (argc > 1 && !wcscmp(argv[1], L"framesdummy")) return frames_dummy_rows(dir);
@@ -7812,6 +8362,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc > 1 && !wcscmp(argv[1], L"factoryrejected")) return factory_rejected_rows(dir);
     if (argc > 2 && !wcscmp(argv[1], L"factorylate")) return factory_late_rows(dir, argv[2]);
     if (argc > 1 && !wcscmp(argv[1], L"recycle11")) return recycle11_rows(dir);
+    if (argc > 1 && !wcscmp(argv[1], L"sv11")) return sv11_rows(dir);
     if (argc > 2 && !wcscmp(argv[1], L"rec11frames")) return rec11_frames(dir, _wtoi(argv[2]));
     if (argc > 2 && !wcscmp(argv[1], L"rec11")) return rec11_rows(dir, argv[2], argc > 3 && !wcscmp(argv[3], L"ctx"));
     if (argc > 2 && !wcscmp(argv[1], L"chain")) return chain_rows(dir, (unsigned)_wtoi(argv[2]), argc > 3 && !wcscmp(argv[3], L"swap"));
@@ -7835,6 +8386,14 @@ int wmain(int argc, wchar_t** argv) {
         RunDir r(dir, what, keep);
         return r.path.empty() ? 1 : probe(r.path);
     };
+    if (argc > 1 && !wcscmp(argv[1], L"ddstress")) {
+        RunDir r(dir, L"ddstress");
+        int rc = r.path.empty() ? 1 : ddstress_parent(a, r.path, argc > 2 ? std::max(1000L, _wtol(argv[2])) : 20000, argc > 3 ? std::max(1, _wtoi(argv[3])) : 8, argc > 4 ? argv[4] : L"");
+        if (rc && !r.path.empty()) r.keep = true, printf("kept %ls\n", r.path.c_str());
+        printf(rc ? "ddstress FAILED\n" : "ddstress OK\n");
+        return rc;
+    }
+    if (argc > 4 && !wcscmp(argv[1], L"ddstresschild")) return ddstress_child(dir, argv[2], _wtol(argv[3]), (unsigned)std::max(1, _wtoi(argv[4])));
     if (argc > 1 && !wcscmp(argv[1], L"cacheprobe")) return in_run(L"cacheprobe", true, [&](const std::wstring& dir) { return cacheprobe_parent(a, dir); });
     if (argc > 4 && !wcscmp(argv[1], L"cacheprobechild")) return cacheprobe_child(_wtoi(argv[2]), (unsigned)_wtoi(argv[3]), argv[4]);
     if (argc > 1 && !wcscmp(argv[1], L"bindless")) return in_run(L"bindless", false, [&](const std::wstring& dir) { return bindless_parent(a, dir, argc > 2 ? std::max(1, _wtoi(argv[2])) : 1, argc > 3 ? argv[3] : L""); });
@@ -7869,6 +8428,7 @@ int wmain(int argc, wchar_t** argv) {
     if (argc > 1 && !wcscmp(argv[1], L"ledgerdir")) return ledger_dir_rules();
     if (argc > 3 && !wcscmp(argv[1], L"finaldir")) return final_dir_rules(argv[2], argv[3]);
     if (argc > 1 && !wcscmp(argv[1], L"wineid")) return wine_id_rules();
+    if (argc > 1 && !wcscmp(argv[1], L"winestub")) return wine_stub_rules();
     if (argc > 2) return child(dir, argv[1], (unsigned)_wtoi(argv[2]));
     int r = in_run(L"selftest", false, [&](const std::wstring& d) {  // the proxy writes its db and log next to itself: in there
         if (!CopyFileW(a.c_str(), (d + L"selftest.exe").c_str(), TRUE) || !CopyFileW((dir + L"d3d12.dll").c_str(), (d + L"d3d12.dll").c_str(), TRUE)) return 1;
@@ -7949,6 +8509,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (!rc) rc = run(d + L"selftest.exe", L"warm" + seed);
         if (!rc) rc = recycle11_rows(d);
+        if (!rc) rc = sv11_rows(d);
         if (rc) return rc;
         // every item created: the warm's list of what it didn't create is there and empty
         if (GetFileAttributesW((d + L"scskiller_failed.keys").c_str()) == INVALID_FILE_ATTRIBUTES || !read_all(d + L"scskiller_failed.keys").empty())

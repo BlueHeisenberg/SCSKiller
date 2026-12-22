@@ -71,7 +71,7 @@ public sealed partial class ScsKiller
 
     // updates applying (Updater) and offline sessions starting: one excludes the other
     readonly object _updateGate = new();
-    int _updating, _offlineStarting;
+    int _updating, _offlineStarting, _cacheWrites;
     public const string UpdateInstalling = "An update is being installed. Try again after it.";
 
     /// <summary>An update's apply stops every process under the install root, an offline session's cleanup helper too: not
@@ -101,6 +101,31 @@ public sealed partial class ScsKiller
     {
         lock (_updateGate) _updating--;
     }
+
+    /// <summary>A placement in Steam's folder begins, outside the queue: false while an update is handed over.</summary>
+    bool BeginCacheWrite()
+    {
+        lock (_updateGate)
+        {
+            if (_updating > 0) return false;
+            _cacheWrites++;
+            return true;
+        }
+    }
+
+    void EndCacheWrite()
+    {
+        lock (_updateGate) _cacheWrites--;
+    }
+
+    /// <summary>A placement in Steam's folder runs. None starts between <see cref="BeginUpdate"/> and <see cref="EndUpdate"/>.</summary>
+    public bool PlacesCaches
+    {
+        get { lock (_updateGate) return _cacheWrites > 0; }
+    }
+
+    /// <summary>A game's cache files are written now outside a compile: a placement in Steam's folder or a D3DSCache fold.</summary>
+    public bool WritesCaches => PlacesCaches || FoldingLine != null;
 
     /// <summary>The cleanup helper of the game runs: it holds this mutex for its whole run.</summary>
     internal static string HelperMutex(string gameId) => @"Local\SCSKiller-offline-cleanup-" + gameId.Replace('\\', '_');
@@ -191,8 +216,8 @@ public sealed partial class ScsKiller
             {
                 if (!confirmed) throw new InvalidOperationException($"{s.Game.Name}: Always record goes on only after you confirm it");
                 if (!s.RiskEligible || !rec.OfflineRecord) throw new InvalidOperationException($"{s.Game.Name}: Always record isn't available for this game");
-                if (GameFiles.DetectAntiCheat(s.Game) is var found && found != shown)
-                    throw new InvalidOperationException($"{s.Game.Name}: {AntiCheatName(found, s.Vac)} was found, not {AntiCheatName(shown, s.Vac)}: confirm again");
+                if (SessionFinds(s.Game, out _) is var found && found != shown)
+                    throw found == AntiCheat.None && s.VacUnknown ? new InvalidOperationException($"{s.Game.Name}: its anti-cheat check didn't finish") : new InvalidOperationException($"{s.Game.Name}: {AntiCheatName(found, s.Vac)} was found, not {AntiCheatName(shown, s.Vac)}: confirm again");
             }
             (rec.AlwaysRecord, rec.AlwaysRecordShown) = (on, on ? shown : AntiCheat.None);
             Store.SaveGame(gameId, rec);
@@ -250,7 +275,7 @@ public sealed partial class ScsKiller
     void ArmAlways()
     {
         foreach (var id in _armed.Keys.Where(id => !AlwaysAllowed(id)).ToList()) Disarm(id);
-        foreach (var s in Games.Where(s => s.AlwaysRecord)) Arm(s.Game.Id);
+        foreach (var s in Games.Where(s => s.AlwaysRecord && !SteamManifests.Silent(s.Game))) Arm(s.Game.Id);
     }
 
     /// <summary>The game may record every launch now: a session is offered for it (RiskEligible, which includes
@@ -281,7 +306,7 @@ public sealed partial class ScsKiller
     };
 
     /// <summary><see cref="AntiCheatName(AntiCheat)"/>; "VAC" for a game whose only anti-cheat is VAC.</summary>
-    public static string AntiCheatName(GameState s) => AntiCheatName(s.AntiCheatUnfinished ? AntiCheat.None : s.AntiCheat, s.Vac);
+    public static string AntiCheatName(GameState s) => AntiCheatName(s.AntiCheatUnfinished ? AntiCheat.None : s.AntiCheat, s.Vac && !s.VacUnknown);
 
     static string AntiCheatName(AntiCheat a, bool vac) => a == AntiCheat.None && vac ? "VAC" : AntiCheatName(a);
 
@@ -424,14 +449,29 @@ public sealed partial class ScsKiller
         CleanOfflineSessions();
     }
 
+    /// <summary>A session's fresh check of the install. An earlier finding stands while a Steam library is passed over, as in every
+    /// check, or Always record would take it for gone and turn itself off.</summary>
+    AntiCheat SessionFinds(Game g, out bool late)
+    {
+        var (before, since, open) = (t_passed, _earlier.Now, false);
+        t_passed = false;
+        var found = GameFiles.DetectAntiCheat(g, late: () => open = true, passed: PassedOver);
+        found = _earlier.Settle(g.Id, found, ref open, t_passed, since, LeftOutLibraries(g, found != AntiCheat.None), out _);
+        t_passed = before;
+        late = open;
+        return found;
+    }
+
+    // the findings were lost and no finished check came since: finding none doesn't undo what the user confirmed
+    bool Forgotten(Game g, AntiCheat found, AntiCheat confirmed) => found == AntiCheat.None && confirmed != AntiCheat.None && _earlier.Unknown(g.Id);
+
     public Task<AntiCheatCheck> CheckAntiCheatAsync(string gameId)
     {
         var g = Find(gameId).Game;
         return Task.Run(() =>
         {
-            var late = false;
-            var found = GameFiles.DetectAntiCheat(g, late: () => late = true);
-            return new AntiCheatCheck(found, late);
+            var found = SessionFinds(g, out var late);
+            return new AntiCheatCheck(found, late || found == AntiCheat.None && _unknown.ContainsKey(g.Id));
         });
     }
 
@@ -497,8 +537,8 @@ public sealed partial class ScsKiller
                 if (vulkan && VulkanBlocked(g, key!, VulkanManifest(key!)) is { } blocked) return blocked;
                 if (stamp == null) return "its exe can't be read";
                 // fresh, not the scan's: what the confirmation named is what is there
-                var late = false;
-                (found, vac) = (GameFiles.DetectAntiCheat(g, late: () => late = true), VacCheck(g));
+                (found, vac) = (SessionFinds(g, out var late), VacCheck(g) && !VacUnknownCheck(g));
+                if (always && Forgotten(g, found, shown)) found = shown;
                 if (late) return "its anti-cheat check didn't finish";   // unknown: no session, Always record stays on and tries again
                 if (found != shown)
                 {
@@ -721,10 +761,9 @@ public sealed partial class ScsKiller
     {
         if (!AlwaysAllowed(g.Id)) throw new InvalidOperationException("Always record isn't available for this game now");
         var stamp = Stamp(g.ExePath) ?? throw new InvalidOperationException("its exe can't be read");
-        var late = false;
-        if (GameFiles.DetectAntiCheat(g, late: () => late = true) is var found && late)
+        if (SessionFinds(g, out var late) is var found && late)
             throw new InvalidOperationException("its anti-cheat check didn't finish");   // unknown: Always record stays on, armed again
-        if (found != confirmed)
+        if (found != confirmed && !Forgotten(g, found, confirmed))
         {
             var off = Store.LoadGame(g.Id);
             off.AlwaysRecord = false;
@@ -909,7 +948,7 @@ public sealed partial class ScsKiller
         {
             if (_removedFromAll) throw new InvalidOperationException(RemovedFromAllNote);
             if (!RecordsAntiCheat) throw new InvalidOperationException("allow recording in games with anti-cheat in Settings first");
-            if (!RecorderInstallAllowed(Store.DataDir, AppStore.Moved, Environment.GetEnvironmentVariable("SCSKILLER_TEST_RECORDER"))) throw new InvalidOperationException(MovedDataRefusal);
+            if (!RecorderInstallAllowed(Store.DataDir, AppStore.Moved, TestRecorder)) throw new InvalidOperationException(MovedDataRefusal);
             var stamp = AlwaysStamp(g, confirmed);
             if (TrustedLaunch(g)) throw new InvalidOperationException("the game blocks unsigned modules");
             // the setting or the switches turned off during the check (RiskSwitchesOff takes no recorder lock): checked again,
@@ -1136,8 +1175,10 @@ public sealed partial class ScsKiller
     internal static void Place(string path, Action<Stream> write, bool replace = false, string suffix = TempSuffix)
     {
         // E2E: an antivirus refusing the recorder's copy (800700E1, 800700E2)
+#if SCSK_TEST_HOOKS
         if (Environment.GetEnvironmentVariable("SCSKILLER_TEST_PLACE_FAIL") is { Length: > 0 } hr && path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
             throw new IOException(hr, Convert.ToInt32(hr, 16));
+#endif
         var (file, temp) = CreateTemp(path, suffix);
         try
         {
@@ -1277,7 +1318,7 @@ public sealed partial class ScsKiller
     /// <summary><see cref="CleanOfflineSession"/> for a session not running in this app. True when nothing of it is left.</summary>
     bool CleanOffline(string id)
     {
-        if (OfflineLive(id)) return false;
+        if (OfflineLive(id) || SteamManifests.Silent(Store.LoadGame(id).OfflineSession?.Exe)) return false;
         bool done;
         lock (_recorderLock) done = !OfflineLive(id) && CleanOfflineSession(Store, id, OfflineRuns, RecorderLog, Only != null) == null;
         if (done) _offlineLeft?.TryRemove(id, out _);
@@ -1331,6 +1372,7 @@ public sealed partial class ScsKiller
             return null;
         }
         var name = OfflineEac.Current.FirstOrDefault(e => e.Id == id || e.Exe.Equals(Path.GetFileName(s.Exe), StringComparison.OrdinalIgnoreCase))?.Name ?? id;
+        AdoptRecord(store, rec, log);
         // a folder that can't be listed shows nothing of whose it is: the session and its journal wait for a retry
         if (CantList(Path.GetDirectoryName(s.Exe)!)) return [Path.GetDirectoryName(s.Exe)!];
         if (Foreign(Path.GetDirectoryName(s.Exe)!))   // a journal copied with another copy's data (a portable first start): that copy's session

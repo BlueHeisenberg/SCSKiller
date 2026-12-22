@@ -17,8 +17,10 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <map>
@@ -45,7 +47,7 @@ static std::string_view chunk(std::string_view c, const char* fourcc) {
     return {};
 }
 
-struct Sig { std::string name; uint32_t index, sv, type, reg, minp; uint8_t mask; };  // sv: D3D10_SB_NAME, type: 1 uint 2 int 3 float
+struct Sig { std::string name; uint32_t index, sv, type, reg, minp; uint8_t mask; size_t name_at; };  // sv: D3D10_SB_NAME, type: 1 uint 2 int 3 float, name_at: offset in the blob
 enum { SV_POSITION = 1, SV_VERTEX_ID = 6, SV_INSTANCE_ID = 8, SV_SAMPLE_INDEX = 10 };
 
 // ISGN/OSGN: 24-byte elements; ISG1/OSG1: + leading stream and trailing min precision (32); OSG5: + stream (28).
@@ -59,7 +61,7 @@ static std::vector<Sig> signature(std::string_view c, bool in, std::string* raw 
             size_t b = u32(d, 4) + e * size + lead, name = u32(d, b);
             if (b + size - lead > d.size() || name >= d.size()) break;
             v.push_back({std::string(d.data() + name, strnlen(d.data() + name, d.size() - name)), u32(d, b + 4), u32(d, b + 8),
-                         u32(d, b + 12), u32(d, b + 16), size == 32 ? u32(d, b + 24) : 0, (uint8_t)d[b + 20]});
+                         u32(d, b + 12), u32(d, b + 16), size == 32 ? u32(d, b + 24) : 0, (uint8_t)d[b + 20], size_t(d.data() - c.data()) + name});
         }
         if (raw) *raw = std::string(k, 4) + std::string(d);
         return v;
@@ -125,6 +127,14 @@ static bool parse(std::string_view c, Shader& s) {
 
 static bool linked(const Sig& e) { return e.sv <= 5; }  // user, position, clip/cull distance, RT/viewport index; the rest the rasterizer makes
 
+static bool iequal(const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) == 0; }
+
+// A consumer input named SV_* that it reads as a plain value (sv 0: SV_InstanceID in a PS). fxc writes that VS output as a
+// plain value too, Wine's compiler (vkd3d-shader) refuses the name (E5013): the VS is built with a placeholder of the same
+// length and the name is written back into its output signature (named_back).
+static bool plain_sv(const Sig& e) { return !e.sv && !_strnicmp(e.name.c_str(), "SV_", 3); }
+static std::string placeholder(const std::string& name) { return "SK_" + name.substr(3); }
+
 static std::string hlsl_type(const Sig& e, int w) {
     const char* t = e.minp == 1 ? "min16float" : e.minp == 2 ? "min10float" : e.minp == 4 ? "min16int" : e.minp == 5 ? "min16uint"
                   : e.type == 1 ? "uint" : e.type == 2 ? "int" : "float";
@@ -155,19 +165,16 @@ static std::string partner_vs(const Shader& s) {
             if (start < c) return {};  // overlapping elements: not a signature fxc produced
             if (start > c) pad(start - c);
             if (e->sv == SV_POSITION) f += "float4 pos:SV_Position;", pos = true, w = 4 - start;
-            else f += (e->sv ? "" : m) + hlsl_type(*e, w) + " e" + std::to_string(fields++) + ":" + e->name + std::to_string(e->index) + ";";
+            else f += (e->sv ? "" : m) + hlsl_type(*e, w) + " e" + std::to_string(fields++) + ":" + (plain_sv(*e) ? placeholder(e->name) : e->name) + std::to_string(e->index) + ";";
             c = start + w;
         }
-        // fxc packs nothing after a system value, also one a PS reads as a plain value (SV_InstanceID: sv 0, constant):
-        // a pad there would shift every later register
-        if (c < 4 && !(es.size() && (es.back()->sv || !_strnicmp(es.back()->name.c_str(), "SV_", 3)))) pad(4 - c);
+        // fxc packs nothing after a system value: a pad there would shift every later register
+        if (c < 4 && !(es.size() && es.back()->sv)) pad(4 - c);
     }
     // only a PS needs a position from it; a HS or GS may already take all 32 registers
     if (!pos && (s.type == 0 || f.empty())) f += "float4 pos:SV_Position;", pos = true;
     return "struct O{" + f + "};O main(uint i:SV_VertexID){O o=(O)0;" + (pos ? "o.pos=float4(i==1?3:-1,i==2?3:-1,0.5,1);" : "") + "return o;}";
 }
-
-static bool iequal(const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) == 0; }
 
 // Every consumer input has its element at the same register, with the components, type and precision.
 static bool lines_up(const std::vector<Sig>& in, const std::vector<Sig>& out) {
@@ -179,6 +186,43 @@ static bool lines_up(const std::vector<Sig>& in, const std::vector<Sig>& out) {
         if (!ok) return false;
     }
     return true;
+}
+
+// DXBC's checksum: MD5 over the blob from byte 20 on, with its own last block: bit count, the tail, 0x80, (bits >> 2) | 1
+static void dxbc_checksum(std::string& bc) {
+    static const uint8_t r[4][4] = {{7, 12, 17, 22}, {5, 9, 14, 20}, {4, 11, 16, 23}, {6, 10, 15, 21}};
+    static const auto k = [] { std::array<uint32_t, 64> k; for (int i = 0; i < 64; ++i) k[i] = (uint32_t)(std::abs(std::sin(i + 1.0)) * 4294967296.0); return k; }();
+    uint32_t h[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
+    auto block = [&](const char* p) {
+        uint32_t m[16], a = h[0], b = h[1], c = h[2], d = h[3];
+        memcpy(m, p, 64);
+        for (int i = 0; i < 64; ++i) {
+            uint32_t f = i < 16 ? (b & c) | (~b & d) : i < 32 ? (d & b) | (~d & c) : i < 48 ? b ^ c ^ d : c ^ (b | ~d);
+            int g = i < 16 ? i : i < 32 ? (5 * i + 1) & 15 : i < 48 ? (3 * i + 5) & 15 : (7 * i) & 15;
+            f += a + k[i] + m[g], a = d, d = c, c = b, b += std::rotl(f, r[i / 16][i & 3]);
+        }
+        h[0] += a, h[1] += b, h[2] += c, h[3] += d;
+    };
+    const size_t n = bc.size() - 20, full = n & ~size_t(63);
+    const uint32_t bits = (uint32_t)n * 8, last = (bits >> 2) | 1;
+    for (size_t o = 0; o < full; o += 64) block(bc.data() + 20 + o);
+    std::string t = bc.substr(20 + full) + '\x80';
+    if (t.size() > 56) t.resize(64, '\0'), block(t.data()), t.clear();
+    t.insert(0, (const char*)&bits, 4);
+    t.resize(60, '\0'), t.append((const char*)&last, 4);
+    block(t.data());
+    memcpy(bc.data() + 4, h, 16);
+}
+
+// The placeholder outputs get their consumer input's name back: the pair links as the game's own VS and PS do (DXVK
+// matches them by semantic name too). The name has the same length, so it is written over the placeholder.
+static std::string named_back(std::string_view vs, const std::vector<Sig>& in) {
+    std::string bc(vs);
+    for (auto& o : signature(vs, false))
+        for (auto& e : in)
+            if (plain_sv(e) && o.reg == e.reg && o.index == e.index && iequal(o.name, placeholder(e.name))) memcpy(bc.data() + o.name_at, e.name.data(), e.name.size());
+    if (bc != vs) dxbc_checksum(bc);
+    return bc;
 }
 
 static ComPtr<ID3DBlob> compile(const std::string& src, const char* target, std::string* err = nullptr) {
@@ -379,7 +423,7 @@ static ID3D11VertexShader* partner(Dev11& v, const Shader& s, const char** why) 
     if (fresh) {
         std::string src = partner_vs(s), err;
         ComPtr<ID3DBlob> b = src.empty() ? nullptr : compile(src, "vs_5_0", &err);
-        std::string_view bc = b ? std::string_view((const char*)b->GetBufferPointer(), b->GetBufferSize()) : std::string_view();
+        const std::string bc = b ? named_back({(const char*)b->GetBufferPointer(), b->GetBufferSize()}, s.in) : std::string();
         if (b && lines_up(s.in, signature(bc, false))) v.d->CreateVertexShader(bc.data(), bc.size(), nullptr, &it->second);
         else if (static std::atomic<int> logged; logged++ < 10) logf("warm11: no pass-through VS for an input signature (%s): %s", b ? "outputs don't line up" : err.c_str(), src.c_str());
     }

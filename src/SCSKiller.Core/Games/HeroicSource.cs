@@ -54,6 +54,7 @@ public sealed class HeroicSource(HeroicSource.Runner runner, IReadOnlyList<strin
                     var (install, exe) = (listedInstall, listedExe);
                     if (runner == Runner.Sideload && exe != null)
                     {
+                        if (LeftOut(exe)) continue;   // its folder_name need not hold the exe
                         var r = ManualSource.Resolve(exe);
                         (install, exe) = ManualSource.RootProblem(r.InstallDir, r.Exe, []) == null ? (r.InstallDir, r.Exe) : (install, null);
                     }

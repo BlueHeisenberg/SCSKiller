@@ -117,6 +117,11 @@ public static class MesaLinux
         foreach (var library in SteamSource.Libraries(root))
         {
             var apps = Path.Combine(library, "steamapps");
+            if (SteamManifests.Silent(library))
+            {
+                if (strict) throw new InvalidOperationException($"files can't be listed ({library} doesn't answer)");
+                continue;
+            }
             IEnumerable<string> manifests;
             try { manifests = Directory.EnumerateFiles(apps, "appmanifest_*.acf").ToList(); }
             catch (DirectoryNotFoundException) { continue; }

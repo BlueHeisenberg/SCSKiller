@@ -7,7 +7,7 @@
 //                  [--stop-event <name>] [--adapter-luid <hex>] [--rt-threads N] [--skip i,j,...]
 //                  [--memory-mb N] [--memory-restart 1|2] [--package <app user model id>] [--stage-path <install folder>\<dir>\<exe>]
 //                  [--skip-keys <sha1 hex>,...|@<file>] [--known-keys <sha1 hex>,...|@<file>] [--isolate i,j,...]
-//                  [--died-alone i,j,...]
+//                  [--died-alone i,j,...] [--front 0]
 //                  [--ags <amd_ags_x64.dll> --ags-app <name> --ags-engine <name> [--ags-version <app hex>,<engine hex>]]
 //                  [--pass K] [--layer <folder>]
 //                  [--d3d12 <the game's Agility SDK folder>] [--d3d11 <the game's d3d11.dll>] [--vulkan]
@@ -48,6 +48,8 @@
 // exit's checkpoint.
 // --known-keys: items that crashed or hung this driver in an earlier compile, skipped like --skip and counted apart ("known"
 // in the retry and done lines, of driverSkipped). Those lines' "culprits" are this run's own such items, by key.
+// scskiller_front.db: the recording's first pipelines, which every D3D12 child on NVIDIA under Windows creates before its
+// items (proxy.cpp g_front). A child that ends in them says "front":true in its retry. --front 0: the child starts without.
 // --asd-*: the game's Advanced Shader Delivery registration (its identity, and per adapter family its delivered db), made
 // again for the staged exe in the user's hive while the child runs: the runtime then serves what the delivery holds and the
 // driver compiles only the rest, as for the game. Under this process's own installer key SCSKiller-Warm-<pid>, removed when
@@ -81,6 +83,7 @@
 #include "fossilize_external_replayer.hpp"
 #include "warm_items.h"
 #include "gen_mem.h"
+#include "wine_stub.h"
 
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "ole32.lib")
@@ -146,6 +149,7 @@ struct Opts {
     std::vector<uint8_t> skip_keys;  // 20 bytes each: items that removed the device in an earlier run
     std::vector<uint8_t> known_keys;  // 20 bytes each: items that crashed or hung this driver in an earlier compile
     std::vector<uint64_t> isolate;   // a retry: in flight when the device was removed, created alone first
+    bool front = true;           // scskiller_front.db's pipelines first (NVIDIA on Windows), 0 after a process ended in them
     std::vector<uint64_t> died_alone;  // this compile's items that ended their process alone
     std::wstring package;        // app user model id whose package identity the child runs with
     std::wstring stage_path;
@@ -199,6 +203,7 @@ static bool parse(int argc, wchar_t** argv, int i, Opts& o) {
         }
         else if (k == L"--pass") o.pass = (int)wcstol(v.c_str(), &end, 10);
         else if (k == L"--d3dscache-noflush") o.ds_noflush = v == L"1";
+        else if (k == L"--front") o.front = v == L"1";
         else if (k == L"--layer") o.layer = v;
         else if (k == L"--d3d12") o.d3d12 = v;
         else if (k == L"--d3d11") o.d3d11 = v;
@@ -360,8 +365,11 @@ static int background_threads() {
     return n;
 }
 
+static bool nvidia_on_windows(const DXGI_ADAPTER_DESC1& adapter) {
+    return adapter.VendorId == 0x10DE && !wine_ntdll();
+}
 static bool amd_on_windows(const DXGI_ADAPTER_DESC1& adapter) {
-    return adapter.VendorId == 0x1002 && !GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version");
+    return adapter.VendorId == 0x1002 && !wine_ntdll();
 }
 
 // AMD's queue behind the creates runs on the runtime's background workers, 4 by default: measured, 16 end it three times as fast.
@@ -547,7 +555,7 @@ static bool retry_after_death(const std::wstring& file, DWORD pid, const Opts& o
         ~Unmap() { UnmapViewOfFile(v); }
     } unmap{v};
     const ItemsHeader h = *(const ItemsHeader*)v;
-    if (h.magic != kItemsMagic || h.pid != pid || (uint64_t)size.QuadPart != sizeof h + h.n12 || h.first > h.n12) return false;
+    if (h.magic != kItemsMagic || h.pid != pid || (uint64_t)size.QuadPart != sizeof h + h.n12 + 1 || h.first > h.n12) return false;
     const uint8_t* s = v + sizeof h;
     uint64_t from = h.first, failed = 0, skipped = 0;
     for (; from < h.n12 && item_finished(s[from]); ++from) failed += s[from] == 2, skipped += s[from] == 5;
@@ -565,11 +573,12 @@ static bool retry_after_death(const std::wstring& file, DWORD pid, const Opts& o
         for (uint64_t k : v) r += (r.empty() ? "" : ",") + std::to_string(k);
         return r;
     };
+    const bool front = s[h.n12] != 0;
     err_printf(L"the warm process died (exit code %ls): a new process goes on from item %llu, %zu item%ls in flight %ls\n", code,
-             (unsigned long long)from, flight.size(), flight.size() == 1 ? L"" : L"s", alone ? L"skipped (it died alone)" : L"created alone first");
+             (unsigned long long)from, flight.size(), flight.size() == 1 ? L"" : L"s", alone ? L"skipped (it died alone)" : front ? L"(it died in its front, the next one starts without it)" : L"created alone first");
     emit("{\"event\":\"retry\",\"from\":%llu,\"rtThreads\":%d,\"failedItem\":-1,\"done\":%llu,\"total\":%llu,\"failed\":%llu,\"driverSkipped\":%llu,"
-         "\"seconds\":%.1f,\"reason\":\"died\",\"crashed\":[],\"isolate\":[%s],\"skip\":[%s]}",
-         from, o.rt_threads, from, h.total, failed, skipped, seconds, list(isolate).c_str(), list(skip).c_str());
+         "\"seconds\":%.1f,\"reason\":\"died\",\"crashed\":[],\"isolate\":[%s],\"skip\":[%s]%s}",
+         from, o.rt_threads, from, h.total, failed, skipped, seconds, list(isolate).c_str(), list(skip).c_str(), front ? ",\"front\":true" : "");
     return true;
 }
 
@@ -918,7 +927,9 @@ static int child(DWORD parent_pid, const Opts& o) {
         _dup2(_open_osfhandle((intptr_t)h, _O_WRONLY), _fileno(s));
     }
     wchar_t arm[16] = {};  // throttled: the class without the opt-out, normal: the Normal class without it
+#ifdef SCSK_TEST_HOOKS
     GetEnvironmentVariableW(L"SCSKILLER_TEST_WARM_PRIORITY", arm, 16);
+#endif
     bool normal = !o.idle && !wcscmp(arm, L"normal"), opt_out = o.idle || (!normal && wcscmp(arm, L"throttled"));
     SetPriorityClass(GetCurrentProcess(), o.idle ? IDLE_PRIORITY_CLASS : normal ? NORMAL_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS);  // the driver's own compile threads start at the class's normal
     // Windows 11 runs a throttled low-priority process on the E-cores of Intel hybrid CPUs only. Fails on older Windows 10
@@ -964,9 +975,11 @@ static int child(DWORD parent_pid, const Opts& o) {
     auto warm_known = (void(WINAPI*)(const uint8_t*, uint32_t))proc("SCSKiller_WarmKnown");
     auto known = (void(WINAPI*)(uint64_t*, const char**))proc("SCSKiller_Known");
     auto memory_stop = (BOOL(WINAPI*)(uint64_t*))proc("SCSKiller_MemoryStop");  // optional: then never a memory retry
+    auto warm_front = (void(WINAPI*)())proc("SCSKiller_WarmFront");
+    auto front_ended = (BOOL(WINAPI*)())proc("SCSKiller_FrontEnded");
     auto died_alone = (void(WINAPI*)(const uint64_t*, uint32_t))proc("SCSKiller_WarmDiedAlone");  // optional: then no shader is skipped for them
     if (!create_device || !options || !start || !progress || !control || !warm_rt || !retry || !memory || !warm_crash || !crashes || !skipped || !hung || !load ||
-        !warm_known || !known ||
+        !warm_known || !known || !warm_front || !front_ended ||
         (o.pass >= 0 && !warm_pass))
         return fail(L"proxy d3d12.dll missing or too old");
     HKEY asd;
@@ -999,6 +1012,7 @@ static int child(DWORD parent_pid, const Opts& o) {
     warm_crash(o.skip_keys.data(), (uint32_t)(o.skip_keys.size() / 20), o.isolate.data(), (uint32_t)o.isolate.size());
     warm_known(o.known_keys.data(), (uint32_t)(o.known_keys.size() / 20));
     if (died_alone) died_alone(o.died_alone.data(), (uint32_t)o.died_alone.size());
+    if (o.front && nvidia_on_windows(bd)) warm_front();
     // the dbs before the device, which would read them: the parent's start window leaves this out (millions of records take minutes)
     HANDLE loading = OpenEventW(EVENT_MODIFY_STATE, FALSE, loading_name(parent_pid).c_str());
     if (loading) SetEvent(loading);
@@ -1105,10 +1119,10 @@ static int child(DWORD parent_pid, const Opts& o) {
     };
     if (r[0] && !stopping) {
         emit("{\"event\":\"retry\",\"from\":%llu,\"rtThreads\":%llu,\"failedItem\":%lld,\"done\":%llu,\"total\":%llu,\"failed\":%llu,\"driverSkipped\":%llu,\"seconds\":%.1f,"
-             "\"privateMB\":%llu,\"freeMB\":%llu,\"reason\":\"%s\",\"crashed\":[%s],\"isolate\":[%s],\"skip\":[%s],\"passedOver\":%lld,\"unsupported\":%llu,\"cached\":%llu,\"known\":%llu,\"culprits\":[%s]}",
+             "\"privateMB\":%llu,\"freeMB\":%llu,\"reason\":\"%s\",\"crashed\":[%s],\"isolate\":[%s],\"skip\":[%s],\"passedOver\":%lld,\"unsupported\":%llu,\"cached\":%llu,\"known\":%llu,\"culprits\":[%s]%s}",
              r[1], r[2], r[4] == ~0ull ? -1ll : (long long)r[4], r[1], p[1], r[3], s[1], (GetTickCount64() - t0) / 1000.0, mem[0], mem[1],
              removed == 2 ? "fault" : removed ? "removed" : hang ? "hang" : freed ? "memory" : "rt", crashed, isolate, hung_skip, passed_over ? (long long)passed_over(r[1]) : -1ll,
-             unsupported ? unsupported() : 0ull, cached ? cached() : 0ull, kn[1], culprits);
+             unsupported ? unsupported() : 0ull, cached ? cached() : 0ull, kn[1], culprits, front_ended() ? ",\"front\":true" : "");
         return ended(3, !removed && !hang, lost);  // a lost or hung driver finishes nothing
     }
     if (p[0] < p[1] && !stopping)
@@ -1571,7 +1585,7 @@ static int parent(int argc, wchar_t** argv, bool vulkan) {
         ~Unstage() { f(); }
     } unstage{[&] {  // only inside this run's folder: the staged inputs go, the proxy's outputs stay in flat
         for (auto n : {exe, std::wstring(L"d3d12.dll"), std::wstring(L"scskiller.db"), std::wstring(L"scskiller_gen.db"), std::wstring(L"scskiller_gen.mem"), std::wstring(L"scskiller_pass.bin"),
-                    std::wstring(L"scskiller_hold.bin")})
+                    std::wstring(L"scskiller_hold.bin"), std::wstring(L"scskiller_front.db")})
             unput(n);
         for (auto& n : layer) unput(n);
         for (auto& n : agility) unput(n);
@@ -1597,7 +1611,7 @@ static int parent(int argc, wchar_t** argv, bool vulkan) {
     if (!put(self, exe, false) || !put(proxy, L"d3d12.dll", false) || !put(work + L"scskiller.db", L"scskiller.db", true) ||
         !put(work + L"scskiller_gen.db", L"scskiller_gen.db", true) || !put(work + L"scskiller_gen.mem", L"scskiller_gen.mem", true) ||
         !put(work + L"scskiller_pass.bin", L"scskiller_pass.bin", true) ||
-        !put(work + L"scskiller_hold.bin", L"scskiller_hold.bin", true))
+        !put(work + L"scskiller_hold.bin", L"scskiller_hold.bin", true) || !put(work + L"scskiller_front.db", L"scskiller_front.db", true))
         return fail(L"staging into " + stage + L" failed (error " + std::to_wstring(GetLastError()) + L")");
     // a child without it would call every pipeline of the plan failed
     if (GetFileAttributesW((work + L"scskiller_gen.mem").c_str()) != INVALID_FILE_ATTRIBUTES) {

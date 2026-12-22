@@ -68,6 +68,7 @@ public sealed partial class LibraryPage : Page
     }
 
     void OnDismissGpuNotice(InfoBar _, object __) => Vm.DismissGpuNotice();
+    void OnCloseDeadLibraries(InfoBar _, object __) => Vm.CloseDeadLibraries();
 
     void OnSortName(object _, RoutedEventArgs __) => Vm.SortBy(LibrarySort.NameAscending, LibrarySort.NameDescending);
     void OnSortPipelines(object _, RoutedEventArgs __) => Vm.SortBy(LibrarySort.PipelinesDescending, LibrarySort.PipelinesAscending);

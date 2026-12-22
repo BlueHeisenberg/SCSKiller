@@ -90,10 +90,15 @@ public sealed partial class MainWindow : Window
     void RestorePlacement(AppStore store)
     {
         placement = store;
-        if (store.LoadWindow() is not { } saved || RestoreBounds(saved) is not { } client) return;
-        (Width, Height) = client;   // Show sizes the window to these
-        if (saved.Maximized) WindowState = WindowState.Maximized;
+        var saved = store.LoadWindow();
+        if (saved != null && RestoreBounds(saved) is { } client) (Width, Height) = client;   // Show sizes the window to these
+        else saved = null;
+        FitScreen(first: saved == null);
+        if (saved is { Maximized: true }) WindowState = WindowState.Maximized;
     }
+
+    /// <summary>Fits the hidden window to its monitor's work area. <paramref name="first"/>: it has no saved placement.</summary>
+    partial void FitScreen(bool first);
 
     /// <summary>Saves where the window is (<see cref="RestorePlacement"/>) while it shows: as it closes, hides, quits,
     /// restarts to update or Windows ends the session. Hidden, it keeps what was saved as it hid.</summary>

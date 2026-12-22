@@ -34,7 +34,8 @@ public sealed partial class AppLog : IProgress<string>
         });
     }
 
-    public void Report(string value) => _lines.Writer.TryWrite(Mask(value, _profile, _user));
+    // before the user name's mask, whose <user> would end the userinfo the strip looks for
+    public void Report(string value) => _lines.Writer.TryWrite(Mask(UriUserInfo.Strip(value), _profile, _user));
 
     const string StartMark = " started (pid ", ExitMark = " exiting (pid ";
 
@@ -122,4 +123,16 @@ public sealed partial class AppLog : IProgress<string>
 
     // the 8.3 alias (C:\Users\BOBSMI~1) a short %TEMP% hands out; null when the volume has none
     private static partial string? ShortPath(string path);
+}
+
+/// <summary>Takes the user name and password out of every URI in a text (scheme://user:pass@host becomes scheme://host), for
+/// every log file, the command line's output and a problem report: .NET's proxy errors name the proxy's whole URI.</summary>
+public static partial class UriUserInfo
+{
+    // to the authority's last @, so a raw @ in a password goes too, a scheme only from its first character
+    [GeneratedRegex(@"(?<![A-Za-z0-9+.\-])(?<s>[A-Za-z][A-Za-z0-9+.\-]*://)[^\s/?#""<>\\]*@", RegexOptions.CultureInvariant)]
+    private static partial Regex UserInfo();
+
+    public static string Strip(string text) =>
+        text.Contains('@') && text.Contains("://", StringComparison.Ordinal) ? UserInfo().Replace(text, "${s}") : text;
 }

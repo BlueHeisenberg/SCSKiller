@@ -77,6 +77,9 @@ if [[ -n $version ]]; then
     grep -Eq '\["rules-a"\][[:space:]]*=[[:space:]]*"[A-Za-z0-9+/]{43}="' "$repo/src/SCSKiller.Core/App/ContentTrust.cs" ||
         die "ContentTrust.RulesKeys has no rules-a key: pin it before a release"
     version_args=("-p:Version=$version" "-p:IncludeSourceRevisionInInformationalVersion=false")
+else
+    # the SDK sets Version after Directory.Build.props: without it the test hooks' version check there sees none
+    version_args=("-p:Version=0.0.0-internal.0")
 fi
 stamp=${version:-0.0.0-internal.0}
 echo "version: ${version:-0.0.0-internal.0 (dev)}"
@@ -352,5 +355,6 @@ reported=$(SCSKILLER_DATA_DIR=$tmp/data "$out/scskiller" --version)
 # the workflow's VERSION env (with its v) reaches MSBuild as the Version property: restore fails on it
 "$dotnet" run --project "$repo/tools/keyscan" -c Release "${version_args[@]}" -- --known "$repo/build/keyscan/known-keys.txt" \
     --allow "$repo/build/keyscan/allow.txt" "$out" || die "tools/keyscan: a game key or an unreviewed key-shaped constant in dist/SCSKiller-linux"
+python3 -I "$repo/build/check-test-hooks.py" "$stamp" "$out" || die "version $stamp: the test hooks in dist/SCSKiller-linux don't follow the version"
 
 echo "dist/SCSKiller-linux: $(du -sm "$out" | cut -f1) MB, version $stamp"

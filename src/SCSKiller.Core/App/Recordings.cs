@@ -186,9 +186,124 @@ public static class Recordings
                                && !Dxbc.IsRootSignatureOnly(r.Payload.AsSpan(20));
         WriteCompact(store, Union().Where(r => !Dropped(r)));
         KeyFiles.Forget(store);
+        if (added.Count > 0 && File.Exists(OriginsPath(store))) NoteOrigin(store, null, added);
         nvAdded = nv;
         pipelines = count;
         return added;
+    }
+
+    static string OriginsPath(string store) => Path.ChangeExtension(store, ".gpu");
+
+    /// <summary>The record keys of <paramref name="store"/> by the GPU they were made on (<see cref="ScsKiller.OriginGpu"/>).
+    /// A record in none is of unknown origin, a key the store lacks means nothing.</summary>
+    public static Dictionary<string, HashSet<string>> Origins(string store)
+    {
+        try
+        {
+            return (System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, byte[]?>>(File.ReadAllBytes(OriginsPath(store))) ?? [])
+                .ToDictionary(o => o.Key, o => (o.Value ?? []).Chunk(20).Where(k => k.Length == 20).Select(k => Hex(k)).ToHashSet());
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return []; }
+    }
+
+    static void WriteOrigins(string store, Dictionary<string, HashSet<string>> origins)
+    {
+        try
+        {
+            AppStore.WriteAtomic(OriginsPath(store), System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                origins.ToDictionary(o => o.Key, o => o.Value.SelectMany(Convert.FromHexString).ToArray())));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }   // the records stay of unknown origin
+    }
+
+    /// <summary>Notes the GPU the <paramref name="added"/> records were made on (<see cref="Origins"/>); null: unknown.</summary>
+    public static void NoteOrigin(string store, string? gpu, IReadOnlySet<string> added)
+    {
+        var origins = Origins(store);
+        foreach (var keys in origins.Values) keys.ExceptWith(added);
+        if (gpu != null && !origins.TryAdd(gpu, [.. added])) origins[gpu].UnionWith(added);
+        WriteOrigins(store, origins);
+    }
+
+    /// <summary>The end of the recorder's log now, for <see cref="LogGpu"/> to read on from: its length and a hash of the bytes
+    /// before it, which another log grown past that length doesn't have. Null when it can't be read.</summary>
+    public static string? LogMark(string log)
+    {
+        try
+        {
+            if (!File.Exists(log)) return Mark(System.IO.Stream.Null, 0);
+            using var f = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return Mark(f, f.Length);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    static string Mark(Stream log, long at)
+    {
+        var before = new byte[Math.Min(at, 256)];
+        if (at > 0) log.Position = at - before.Length;
+        log.ReadExactly(before);
+        return $"{at}:{Hex(System.Security.Cryptography.SHA1.HashData(before))}";
+    }
+
+    /// <summary>The GPU vendor every session of the recorder's log after <paramref name="mark"/> (null: all of them) made its
+    /// D3D12 devices on, as the kernel names it: a layer can fake DXGI's. Null when the log isn't the one marked, a session has
+    /// no such line, two vendors are named or one that isn't NVIDIA, AMD or Intel.</summary>
+    public static string? LogGpu(string log, string? mark)
+    {
+        try
+        {
+            using var f = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (mark != null)
+            {
+                if (!long.TryParse(mark.Split(':')[0], out var at) || at > f.Length || Mark(f, at) != mark) return null;
+                f.Position = at;
+            }
+            GpuVendor? all = null;
+            bool begun = false, named = true;
+            using var r = new StreamReader(f);
+            while (r.ReadLine() is { } line)
+            {
+                var stamp = ProblemReport.RecorderStamp.Match(line);
+                var text = line[stamp.Length..];
+                if (stamp.Success && text.StartsWith("loaded into ", StringComparison.Ordinal))   // the first line of each session
+                {
+                    if (!named) return null;
+                    (begun, named) = (true, false);
+                }
+                else if (!begun || line.Contains("] loaded into ", StringComparison.Ordinal)) return null;   // or a session after a line cut short
+                else if (ProblemReport.AdapterLine.Match(text) is { Success: true } m)
+                {
+                    if (m.Groups[1].Value == "1414") continue;   // Microsoft's software device, which a game may make beside the GPU's
+                    var gpu = (GpuVendor)Convert.ToInt32(m.Groups[1].Value, 16);
+                    if (m.Groups[2].Value != "kernel" || gpu is not (GpuVendor.Nvidia or GpuVendor.Amd or GpuVendor.Intel) || all is { } other && other != gpu) return null;
+                    (all, named) = (gpu, true);
+                }
+            }
+            return named ? all?.ToString() : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>Takes <paramref name="from"/>'s <see cref="Origins"/> along once it is merged into <paramref name="to"/>, whose own stand.</summary>
+    public static void MoveOrigins(string from, string to)
+    {
+        if (!File.Exists(OriginsPath(from))) return;
+        var origins = Origins(to);
+        var known = origins.Values.SelectMany(k => k).ToHashSet();
+        foreach (var (gpu, keys) in Origins(from))
+        {
+            keys.ExceptWith(known);
+            if (!origins.TryAdd(gpu, keys)) origins[gpu].UnionWith(keys);
+        }
+        WriteOrigins(to, origins);
+        ForgetOrigins(from);
+    }
+
+    public static void ForgetOrigins(string store)
+    {
+        try { File.Delete(OriginsPath(store)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }   // an import names its records' GPU anew
     }
 
     // a blob by its hash: cheaper than hashing its bytes again

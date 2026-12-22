@@ -91,6 +91,7 @@ public static class Rehydrate
             }
             File.Move(tmp, outDb, true);
         }
+        catch (Exception e) when (Planner.MarkFileFault(e)) { throw; }   // the records parsed above: what throws here is the install or the disk
         finally { File.Delete(tmp); }
 
         var missing = want.Where(h => !found.Contains(h)).Order(StringComparer.Ordinal).ToList();

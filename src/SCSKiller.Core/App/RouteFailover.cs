@@ -7,7 +7,7 @@ namespace SCSKiller.Core.App;
 /// can't be reached: DNS, connect, TLS or timeout, or a 5xx that isn't ours (no X-SCSK header: Cloudflare's 52x/530).
 /// 4xx and our own 5xx are answers and never fail over. A POST fails over only when it can't have been sent.
 /// After a failover the fallback stays first for <see cref="Sticky"/>, then a probe decides. Requests to other hosts pass through.
-/// SCSKILLER_API overrides the routes (comma-separated, e.g. http://localhost:5080) for development.</summary>
+/// In a test-hook build SCSKILLER_API overrides the routes (comma-separated, e.g. http://localhost:5080).</summary>
 public sealed class RouteFailover : DelegatingHandler
 {
     public static readonly Uri[] DefaultRoutes = [new("https://api.scskiller.com/"), new("https://api.scskiller.io/")];
@@ -37,9 +37,13 @@ public sealed class RouteFailover : DelegatingHandler
         this.headersTimeout = headersTimeout ?? TimeSpan.FromSeconds(15);
     }
 
+#if SCSK_TEST_HOOKS
     static Uri[]? FromEnvironment() => Environment.GetEnvironmentVariable("SCSKILLER_API") is { Length: > 0 } v
         ? v.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(h => new Uri(h.TrimEnd('/') + "/")).ToArray()
         : null;
+#else
+    static Uri[]? FromEnvironment() => null;
+#endif
 
     /// <summary>The route requests try first right now (the browser's sign-in page opens on it too).</summary>
     public Uri Current => Routes[First()];

@@ -35,7 +35,10 @@ public sealed class PurpleSource(IEnumerable<(string Code, string Name, string I
         return games;
     }
 
-    /// <summary>PurpleLauncher.exe, from the command of PURPLE's nc-purple: protocol; null when PURPLE isn't installed.</summary>
+    /// <summary>Whether PurpleLauncher.exe's folder is left out: read before <see cref="LauncherExe"/> looks for the file.</summary>
+    internal static Func<string, bool> LauncherLeftOut { get; set; } = _ => false;
+
+    /// <summary>PurpleLauncher.exe, from the command of PURPLE's nc-purple: protocol; null when PURPLE isn't installed, or is in a left-out folder.</summary>
     [SupportedOSPlatform("windows")]
     public static string? LauncherExe() =>
         LauncherIn(Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Classes\nc-purple\shell\open\command", null, null) as string);
@@ -47,7 +50,8 @@ public sealed class PurpleSource(IEnumerable<(string Code, string Name, string I
         var m = Regex.Match(command, @"^\s*(?:""(?<exe>[^""]+)""|(?<exe>.+?\.exe)(?=\s|$))", RegexOptions.IgnoreCase);
         if (!m.Success) return null;
         var exe = m.Groups["exe"].Value;
-        return Path.GetFileName(exe).Equals("PurpleLauncher.exe", StringComparison.OrdinalIgnoreCase) && File.Exists(exe) ? exe : null;
+        return Path.GetFileName(exe).Equals("PurpleLauncher.exe", StringComparison.OrdinalIgnoreCase)
+            && !LauncherLeftOut(Path.GetDirectoryName(exe) ?? exe) && File.Exists(exe) ? exe : null;
     }
 
     [SupportedOSPlatform("windows")]

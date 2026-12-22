@@ -30,6 +30,7 @@ public sealed partial class ScsKiller
             AppStore.DefaultDir, NativeTools.Find("d3d12.dll"), only) { Adapters = GpuBackends.Adapters, AgsDll = NativeTools.Find("scskiller_ags.dll"), SteamRoot = steam };
         k.RedetectGpu();   // DriverId from Vulkan before anything compares it
         SessionIdle.Log = line => k.Log?.Report(line);
+        ProtonScript.Log = line => k.Log?.Report(line);
         return k;
     }
 
@@ -342,6 +343,16 @@ public sealed partial class ScsKiller
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
         catch (UnauthorizedAccessException e) { throw new IOException($"couldn't open the {LedgerStamp} in {dir}", e); }
     }
+
+    // AdoptMoved is Windows only
+    private static partial (Microsoft.Win32.SafeHandles.SafeFileHandle Pin, string Final)? PinFolder(string dir) => null;
+
+    private static partial string? PinnedId(Microsoft.Win32.SafeHandles.SafeFileHandle pin) => null;
+
+    private static partial byte[]? ReadPinned((Microsoft.Win32.SafeHandles.SafeFileHandle Pin, string Final) folder, string path, int max) => null;
+
+    private static partial void ReplacePinned((Microsoft.Win32.SafeHandles.SafeFileHandle Pin, string Final) folder, string name, byte[] was, byte[] text) =>
+        throw new IOException($"{name} isn't replaced on this system");
 
     // ponytail: checked through a handle, deleted by its path while it still names that file (inode); main's Libc.TakeOutAt unlinks in a pinned folder
     private static partial bool DeleteIfOurs(string path, Func<Microsoft.Win32.SafeHandles.SafeFileHandle, long, bool> ours)

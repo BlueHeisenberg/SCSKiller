@@ -76,7 +76,11 @@ public sealed unsafe class NvidiaBackend : IGpuVendorBackend, IRefreshableGpu
     GpuInfo _gpu;
 
     /// <summary>SCSKILLER_TEST_DRIVER: a test run's stand-in driver version.</summary>
+#if SCSK_TEST_HOOKS
     static readonly string? TestDriver = Environment.GetEnvironmentVariable("SCSKILLER_TEST_DRIVER") is { Length: > 0 } v ? v : null;
+#else
+    const string? TestDriver = null;
+#endif
     public VendorCaps Caps { get; } = new("nvidia-1", CacheKeyedByExeName: true, StateIndependentCache: true, CacheSizeConfigurable: true,
         PerStageCache: true,    // measured: a pipeline of stages cached in other pairings costs 0.40 ms, as an exact hit
         RtCacheGranularity: RtCacheGranularity.Collection,   // selftest dxr: collections cached on their own; Jedi's recorded ones 42.7 -> 3.35 ms after synthesized ones
@@ -90,7 +94,11 @@ public sealed unsafe class NvidiaBackend : IGpuVendorBackend, IRefreshableGpu
     {
         get
         {
+#if SCSK_TEST_HOOKS
             var test = Environment.GetEnvironmentVariable("SCSKILLER_TEST_APPDATA") is { Length: > 0 } t ? t : null;
+#else
+            const string? test = null;
+#endif
             var local = test != null ? Path.Combine(test, "Local") : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             var current = Path.Combine(local, "NVIDIA", "DXCache");
             var legacy = Path.Combine([test != null ? Path.Combine(test, "LocalLow") : local + "Low", .. NvidiaAppCache.LegacyTail]);
@@ -314,9 +322,13 @@ public sealed unsafe class NvidiaBackend : IGpuVendorBackend, IRefreshableGpu
         var found = new List<string>();
         try
         {
+#if SCSK_TEST_HOOKS
             using var cls = Environment.GetEnvironmentVariable("SCSKILLER_TEST_DISPLAY_CLASS") is { Length: > 0 } test
                 ? Registry.CurrentUser.OpenSubKey(test)
                 : Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
+#else
+            using var cls = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
+#endif
             foreach (var name in cls?.GetSubKeyNames() ?? [])
             {
                 if (name.Length != 4 || !name.All(char.IsAsciiDigit)) continue;   // 0000, 0001, ... ("Properties" is locked)
@@ -342,7 +354,7 @@ public sealed unsafe class NvidiaBackend : IGpuVendorBackend, IRefreshableGpu
 
     static string? QueryTaskXml(string name)
     {
-        var psi = new ProcessStartInfo("schtasks.exe", ["/Query", "/TN", name, "/XML"])
+        var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), ["/Query", "/TN", name, "/XML"])
             { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
         using var p = Process.Start(psi)!;
         var err = p.StandardError.ReadToEndAsync();

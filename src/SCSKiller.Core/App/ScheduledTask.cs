@@ -50,7 +50,7 @@ public static class ScheduledTask
 
     static bool Schtasks(bool throwOnError, params string[] args)
     {
-        var psi = new ProcessStartInfo("schtasks.exe") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
+        var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe")) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
         foreach (var a in args) psi.ArgumentList.Add(a);
         using var p = Process.Start(psi)!;
         _ = p.StandardOutput.ReadToEndAsync();
@@ -76,7 +76,9 @@ public static class ScheduledTask
     /// <summary>The published app, one folder above the CLI (dist\SCSKiller\SCSKiller.exe next to cli\). Null in dev builds.</summary>
     public static string? AppExe(string? baseDir = null)
     {
-        var app = Path.GetFullPath(Path.Combine(baseDir ?? AppContext.BaseDirectory, "..", "SCSKiller.exe"));
+        baseDir ??= AppContext.BaseDirectory;
+        if (!AppStore.InCliFolder(baseDir)) return null;
+        var app = Path.GetFullPath(Path.Combine(baseDir, "..", "SCSKiller.exe"));
         return File.Exists(app) ? app : null;
     }
 }

@@ -223,83 +223,98 @@ public static class UnityFiles
 
     public sealed record Segment(uint Platform, int Offset, int CompressedLength, int DecompressedLength);
 
+    /// <summary>A Shader object whose d3d11 blob was found but isn't decoded: over a bound, or its LZ4 doesn't decode.</summary>
+    public sealed class ShaderRefused(string why) : IOException(why);
+
+    public const int MaxSegments = 4096, MaxSegmentBytes = 256 << 20;
+
+    /// <summary>The d3d11 bytes one Shader object may decode to, all its segments together.</summary>
+    public const long MaxDecodedBytes = 512L << 20;
+
     /// <summary>The compressed blob of a Shader object, found by its shape: <c>platforms</c> (u32 array), then
     /// <c>offsets</c>, <c>compressedLengths</c>, <c>decompressedLengths</c> (u32 arrays per platform before 2019.3, arrays of
     /// arrays after), then <c>compressedBlob</c> (u32 length + bytes). The first candidate whose d3d11 segments all
     /// LZ4-decode to their stated size wins. Returns each d3d11 segment decompressed; null = no such blob (no d3d11 code).
+    /// Throws <see cref="ShaderRefused"/> when no candidate decodes and one was over a bound or didn't decode.
     /// ponytail: a shape scan over the object instead of the per-version SerializedShader layout (m_ParsedForm is ~100 fields
     /// that change every few versions); a false match must also decode as LZ4 to exact sizes. Parse m_ParsedForm per version
     /// if a game ever breaks it.</summary>
     public static List<byte[]>? ShaderBlob(ReadOnlySpan<byte> o)
     {
+        string? refused = null;
         for (var p = 0; p + 16 <= o.Length; p += 4)
         {
             var n = U(o, p);
             if (n is 0 or > 32) continue;
-            foreach (var nested in (bool[])[true, false])
-                if (Shape(o, p, (int)n, nested) is var (segs, blobAt) && Decode(o, segs, blobAt) is { } d) return d;
+            for (var k = 0; k < 2; k++)
+                if (Shape(o, p, (int)n, nested: k == 0, ref refused) is var (segs, blobAt) && Decode(o, segs, blobAt, ref refused) is { } d) return d;
         }
-        return null;
+        return refused == null ? null : throw new ShaderRefused(refused);
     }
 
-    static (List<Segment>, int)? Shape(ReadOnlySpan<byte> o, int p, int n, bool nested)
+    static (List<Segment>, int)? Shape(ReadOnlySpan<byte> o, int p, int n, bool nested, ref string? refused)
     {
         var q = p + 4;
         if (q + 4 * n > o.Length) return null;
-        var plats = new uint[n];
+        Span<uint> plats = stackalloc uint[n];
         for (var i = 0; i < n; i++) if ((plats[i] = U(o, q + 4 * i)) > 64) return null;
         q += 4 * n;
-        var arrays = new List<uint[]>[3];
+        Span<int> at = stackalloc int[3 * n];   // where each platform's elements start in offsets, compressedLengths, decompressedLengths
+        Span<int> counts = stackalloc int[n];
         for (var a = 0; a < 3; a++)
         {
-            arrays[a] = [];
-            if (nested)
+            if (q + 4 > o.Length || U(o, q) != n) return null;
+            if (!nested)
             {
-                if (q + 4 > o.Length || U(o, q) != n) return null;
-                q += 4;
-                for (var i = 0; i < n; i++)
-                    if (UArray(o, ref q, 16) is { Length: > 0 } x && (a == 0 || x.Length == arrays[0][i].Length)) arrays[a].Add(x);
-                    else return null;
+                if (q + 4 + 4L * n > o.Length) return null;
+                for (var i = 0; i < n; i++) (counts[i], at[a * n + i]) = (1, q + 4 + 4 * i);
+                q += 4 + 4 * n;
+                continue;
             }
-            else if (UArray(o, ref q, n) is { } x && x.Length == n) arrays[a].AddRange(x.Select(v => new[] { v }));
-            else return null;
+            q += 4;
+            for (var i = 0; i < n; i++)
+            {
+                if (q + 4 > o.Length) return null;
+                var c = U(o, q);
+                if (c == 0 || q + 4 + 4L * c > o.Length || a > 0 && c != counts[i]) return null;
+                (counts[i], at[a * n + i]) = ((int)c, q + 4);
+                q += 4 + 4 * (int)c;
+            }
         }
         if (q + 4 > o.Length) return null;
         var len = U(o, q);
         q += 4;
         if (len == 0 || q + len > o.Length) return null;
+        long d3d11 = 0;
+        for (var i = 0; i < n; i++) if (plats[i] == D3D11Platform) d3d11 += counts[i];
+        if (d3d11 == 0) return null;
+        if (d3d11 > MaxSegments) { refused ??= $"over {MaxSegments} d3d11 segments"; return null; }
         var segs = new List<Segment>();
         for (var i = 0; i < n; i++)
-            for (var j = 0; j < arrays[0][i].Length; j++)
+            for (var j = 0; j < counts[i]; j++)
             {
-                uint off = arrays[0][i][j], cl = arrays[1][i][j], dl = arrays[2][i][j];
-                if ((long)off + cl > len || dl > 256u << 20) return null;
-                if (plats[i] == D3D11Platform && cl > 0) segs.Add(new Segment(plats[i], (int)off, (int)cl, (int)dl));
+                uint off = U(o, at[i] + 4 * j), cl = U(o, at[n + i] + 4 * j), dl = U(o, at[2 * n + i] + 4 * j);
+                if ((long)off + cl > len || plats[i] != D3D11Platform && dl > MaxSegmentBytes) return null;
+                if (plats[i] == D3D11Platform && cl > 0) segs.Add(new Segment(plats[i], (int)off, (int)cl, (int)Math.Min(dl, int.MaxValue)));
             }
         return (segs, q);
     }
 
-    static uint[]? UArray(ReadOnlySpan<byte> o, ref int q, int max)
-    {
-        if (q + 4 > o.Length) return null;
-        var n = U(o, q);
-        if (n > max || q + 4 + 4 * n > o.Length) return null;
-        var a = new uint[n];
-        for (var i = 0; i < n; i++) a[i] = U(o, q + 4 + 4 * i);
-        q += 4 + 4 * (int)n;
-        return a;
-    }
-
-    static List<byte[]>? Decode(ReadOnlySpan<byte> o, List<Segment> segs, int blobAt)
+    /// <summary>The d3d11 segments decoded, every bound checked before the first allocation; null with <paramref name="refused"/>
+    /// set the first time a found blob is over a bound or doesn't decode.</summary>
+    static List<byte[]>? Decode(ReadOnlySpan<byte> o, List<Segment> segs, int blobAt, ref string? refused)
     {
         if (segs.Count == 0) return null;
-        var outs = new List<byte[]>();
+        var over = segs.Any(s => s.DecompressedLength > MaxSegmentBytes) ? $"a d3d11 segment over {MaxSegmentBytes >> 20} MiB"
+            : segs.Sum(s => (long)s.DecompressedLength) > MaxDecodedBytes ? $"over {MaxDecodedBytes >> 20} MiB of d3d11 code" : null;
+        if (over != null) { refused ??= over; return null; }
+        var outs = new List<byte[]>(segs.Count);
         foreach (var s in segs)
         {
             var src = o.Slice(blobAt + s.Offset, s.CompressedLength);
             if (s.CompressedLength == s.DecompressedLength) { outs.Add(src.ToArray()); continue; }
             var dst = new byte[s.DecompressedLength];
-            if (LZ4Codec.Decode(src, dst) != dst.Length) return null;
+            if (LZ4Codec.Decode(src, dst) != dst.Length) { refused ??= "d3d11 code that doesn't decode"; return null; }
             outs.Add(dst);
         }
         return outs;

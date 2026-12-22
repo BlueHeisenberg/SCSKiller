@@ -31,6 +31,7 @@
 // D3D11_PRIMITIVE_TOPOLOGY, u32 flags (1: a PS), then the input layout as 'G' writes it. The recorder writes one per input
 // layout the game creates: its VS, a triangle list, a PS. '3' (gen db only) the same payload: warm draws those stages with
 // that layout and topology (warm11_draw).
+// 'K' (gen db only) empty: the pipelines behind it are items after the plan's 'P', before the D3D11 ones (g_late).
 // 'R' CreateStateObject (ray tracing pipeline or collection), 'A' AddToStateObject = base key[20] + the same body; the
 // body and the replay rules are at write_so.
 // 'N' NVAPI state of a record's create = the record's key[20] + u32 extension slot (~0u none), u32 space, u32 scope
@@ -47,6 +48,7 @@
 #include <d3d11_3.h>
 #include <dxgi1_4.h>
 #include <bcrypt.h>
+#include <d3dkmthk.h>
 #include <io.h>
 #include <intrin.h>
 #include <algorithm>
@@ -77,6 +79,7 @@
 #include "frame_enc.h"
 #include "admission.h"
 #include "admit.h"
+#include "early_look.h"
 #include "sys_dxgi.h"
 #include "warm_items.h"
 #include "warm_memory.h"
@@ -137,15 +140,31 @@ static std::vector<Rec> g_recs;                              // every recorded P
 static std::unordered_map<Hash, std::string_view, HashH> g_blob_bytes; // warm mode only: views into the mapped dbs (map_blobs)
 static std::unordered_map<Hash, size_t, HashH> g_rec_idx;       // PSO key -> g_recs index
 static size_t g_main_recs;                                       // g_recs from scskiller.db (recorded), the rest from scskiller_gen.db (generated)
+// scskiller_front.db (warm, NVIDIA on Windows): the recording's first pipelines, created before any item in every process.
+// What a process creates first decides the driver's cache keys of everything after it.
+static std::vector<Rec> g_front;
+static bool g_front_on, g_front_ended;  // SCSKiller_WarmFront; the process ended in it: no item is to blame
+static HashSet g_front_made;            // of them, the ones that stored a compile: the item of the same key is then no cache hit
 static std::vector<std::string> g_plan;                          // warm mode only: 'P' payloads from scskiller_gen.db
+// warm mode only: the records behind scskiller_gen.db's 'K', the middleware packs' pipelines. Items after the plan's: a
+// pack's pipeline created earlier moves the driver's cache keys of what follows it.
+static std::vector<Rec> g_late;
+static size_t items12() { return g_recs.size() + g_plan.size() + g_late.size(); }
+// a D3D12 item's own record, null for a plan item
+static const Rec* rec_of(size_t j) {
+    const size_t behind = g_recs.size() + g_plan.size();
+    return j < g_recs.size() ? &g_recs[j] : j >= behind && j - behind < g_late.size() ? &g_late[j - behind] : nullptr;
+}
 static std::vector<std::string> g_items11;                       // warm mode only: D3D11 items, the tag ('1', '2', '3') + the payload
 static Hash key11(size_t k) { return sha1(g_items11[k].data(), g_items11[k].size()); }  // key_of(tag, payload)
 static HashSet g_known_tuples;                                   // (stages + root sig) tuples known at launch
 static uint64_t g_lib_loads, g_db_records_at_start, g_creates, g_known_hits, g_tuple_hits, g_slow_known, g_slow_tuple, g_slow_unknown, g_unsupported;
 static std::atomic<uint64_t> g_create_fails;
 static std::atomic<uint64_t> g_create_fails_cached;  // of them, stream creates carrying the game's own CachedPSO blob
+static std::atomic<uint64_t> g_unrecorded;  // hooked calls the recorder's own work failed around (threw): passed on unrecorded
 static std::atomic<uint64_t> g_dd_hits, g_dd_held, g_dd_hits_slow, g_dd_held_slow;  // dedupe: re-creates answered, and those whose kept
                                                                                   // pipeline the game still held (driver call); slow: >= 10 ms
+static long long dd_lowest_mb();  // -1 before dedupe's memory watch has read
 static uint64_t g_repeats, g_slow_repeats;  // creates of a desc this process created before, and those over the slow mark
 static HashSet g_created;                    // every key this process created (note)
 static std::atomic<uint64_t> g_warm_ok, g_warm_fail, g_warm_crash;  // crash: skipped, it removed the device in an earlier run
@@ -189,6 +208,77 @@ static double live_ms() { return now_ms() - g_frozen_ms; }
 // A stamp later than a pass's now was made after a resume, before the pass counted the gap: it carries the pause, so
 // the item counts from that now, or a hang in it would be found the pause's length late.
 void logf(const char* fmt, ...);
+// An exception from the recorder's own work in a hook (no memory: a bad_alloc) never reaches the game, whose thread it
+// would end. The game's call still runs exactly once and its result is returned as is, unrecorded. Called in a handler.
+static std::atomic<bool> g_threw;
+static bool loader_lock_held();
+static void threw(const char* where) noexcept {
+    ++g_unrecorded;
+    if (loader_lock_held() || g_threw.exchange(true)) return;  // logf under the loader lock could deadlock: counted only
+    try {
+        const char* what = "not a std::exception";
+        try {
+            throw;
+        } catch (const std::exception& e) {
+            what = e.what();
+        } catch (...) {
+        }
+        logf("recorder: its own work in %s failed (%s): skipped, the game's call unchanged, later failures only counted (unrecorded=)", where, what);
+    } catch (...) {
+        g_threw = false;  // the log couldn't allocate either: the next failure tries again
+    }
+}
+template <class F> static bool ours(const char* where, F&& f) noexcept {
+    try {
+        f();
+        return true;
+    } catch (...) {
+        threw(where);
+        return false;
+    }
+}
+// once() calls game() the first time only. An exception from game() itself goes on to the game, as it
+// would without the recorder.
+template <class R, class Work, class Game> static R shielded(const char* where, Work&& work, Game&& game) {
+    R r{};
+    int ran = 0;  // 1 game() started, 2 it returned
+    auto once = [&] {
+        if (!ran) ran = 1, r = game(), ran = 2;
+        return r;
+    };
+    try {
+        return work(once);
+    } catch (...) {
+        if (ran == 1) throw;
+        threw(where);
+    }
+    return ran ? r : game();
+}
+
+// A thread of ours: its body under ours(), so nothing it throws ends the process. False when it couldn't start.
+template <class F> static bool detached(const char* where, F&& f) noexcept {
+    try {
+        std::thread([where, f = std::forward<F>(f)]() mutable { ours(where, f); }).detach();
+        return true;
+    } catch (...) {
+        threw(where);
+        return false;
+    }
+}
+// A local thread still joinable when its scope unwinds: detached, never std::terminate. What it uses must outlive it.
+// a COM reference released on every way out, a throw's too
+struct Releases {
+    IUnknown*& p;
+    ~Releases() {
+        if (p) p->Release();
+    }
+};
+struct DetachOnUnwind {
+    std::thread& t;
+    ~DetachOnUnwind() {
+        if (t.joinable()) t.detach();
+    }
+};
 static double started(std::atomic<double>& since, double now) {
     double t = since;
     if (!(t > now && since.compare_exchange_strong(t, now))) return t;
@@ -250,7 +340,7 @@ static size_t utf8_cut(const std::string& s, size_t at, size_t n) {
     return end;
 }
 // A path as a shared log shows it, never in full: "<system32>\name", "<windows>\name", "<game>\name" (the exe's own folder),
-// else "<parent folder>\name" with "~" for a folder right under Users and "(root)" for a drive's root. by_parent: always the
+// else "<parent folder>\name" with "~" for a folder right under Users or home and "(root)" for a drive's root. by_parent: always the
 // last form. cls: 0 the game's folder, 1 System32, 2 Windows, 3 other.
 static std::string shown(std::wstring path, bool by_parent = false, int* cls = nullptr) {
     static const auto plain = [](std::wstring s) {  // the loader may report a \\?\ spelling
@@ -258,7 +348,7 @@ static std::string shown(std::wstring path, bool by_parent = false, int* cls = n
         else if (!s.compare(0, 4, L"\\\\?\\")) s.erase(0, 4);
         return s;
     };
-    static const struct Dirs { std::wstring sys, win, game; } d = [] {
+    const struct Dirs { std::wstring sys, win, game; } d = [] {
         wchar_t b[MAX_PATH];
         auto get = [&](DWORD n) { return n && n < MAX_PATH ? plain(std::wstring(b, n)) : std::wstring(); };
         Dirs r{get(GetSystemDirectoryW(b, MAX_PATH)), get(GetWindowsDirectoryW(b, MAX_PATH)), get(GetModuleFileNameW(nullptr, b, MAX_PATH))};
@@ -276,7 +366,7 @@ static std::string shown(std::wstring path, bool by_parent = false, int* cls = n
     if (!by_parent && (c == 1 || c == 2 || (c == 0 && slash + 1 == d.game.size()))) return (c == 1 ? "<system32>\\" : c == 2 ? "<windows>\\" : "<game>\\") + name;
     const size_t from = path.find_last_of(L'\\', slash - 1) + 1;  // npos + 1 = 0: a drive's root
     const size_t above = from > 1 ? path.find_last_of(L'\\', from - 2) + 1 : 0;
-    const bool home = from > 1 && !_wcsnicmp(path.c_str() + above, L"Users\\", 6) && above + 6 == from;
+    const bool home = from > 1 && (!_wcsnicmp(path.c_str() + above, L"Users\\", 6) && above + 6 == from || !_wcsnicmp(path.c_str() + above, L"home\\", 5) && above + 5 == from);
     return (!from ? "(root)" : home ? "~" : utf8(path.substr(from, slash - from))) + "\\" + name;
 }
 // The modules loaded by now, by folder (the game's, System32, Windows, other as shown() has them), and the third-party ones
@@ -354,6 +444,7 @@ static std::atomic<uint32_t> g_nd_creates, g_nd_probes, g_nd_locked;  // D3D12Cr
 static wchar_t g_nd_path[32768];
 static size_t g_nd_dir, g_nd_parent;  // where g_nd_path's refused\ folder and the recorder folder end
 static std::atomic<bool> g_nd_ready;
+static std::atomic<const char*> g_nd_left;  // early_short of the look that kept a load-time hook out, a literal
 #ifndef SCSK_AGS_WRAP
 static DWORD WINAPI nd_find(void* self) {
     try {
@@ -372,7 +463,7 @@ static DWORD WINAPI nd_find(void* self) {
 static void nd_write() {
     if (!g_nd_ready.load(std::memory_order_acquire) || g_admission != 0 || g_asked || g_warm || g_staged || g_nd_creates)
         return;
-    char b[192];
+    char b[320];
     size_t n = 0;
     const auto put = [&](const char* s) { while (*s && n < sizeof b) b[n++] = *s++; };
     const auto num = [&](uint64_t v) {
@@ -385,6 +476,7 @@ static void nd_write() {
     GetSystemTimeAsFileTime(&ft);
     num(((uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime) / 10000 - 11644473600000ull);  // unix ms, as refused() writes
     put(" no DirectX 12 device came through the recorder (D3D12GetInterface under the loader lock "), num(g_nd_locked), put(")");
+    if (const char* left = g_nd_left) put(", early hooks left out: "), put(left);  // before D3D12Core: the app reads that at the end
     put(g_nd_probes ? ", D3D12Core loaded by a support check only" : GetModuleHandleW(L"d3d12core.dll") ? ", D3D12Core loaded" : ", D3D12Core not loaded");
     for (size_t at : {g_nd_parent, g_nd_dir}) g_nd_path[at] = 0, CreateDirectoryW(g_nd_path, nullptr), g_nd_path[at] = L'\\';
     HANDLE h = CreateFileW(g_nd_path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, 0, nullptr);
@@ -451,7 +543,9 @@ static bool admitted() {
     static std::atomic<bool> listed;
     if (g_admission > 0 && !listed.exchange(true)) {
         try {
-            logf("VAC check: Steam's folder %s (%s)", *g_steam_used ? shown(trimmed(g_steam_used), true).c_str() : "unknown", g_steam_from ? g_steam_from : "not read");
+            logf("VAC check: Steam's folder %s (%s)%s", *vac_notes().steam_used ? shown(trimmed(vac_notes().steam_used), true).c_str() : "unknown", vac_notes().steam_from ? vac_notes().steam_from : "not read",
+                 vac_notes().inlined ? ", on the game's own thread" : "");
+            for (auto& p : g_vac_passed) logf("VAC check: %s%s didn't answer, passed over", p.size() > 1 && p[1] == L':' ? (utf8(p.substr(0, 2)) + " ").c_str() : "", shown(trimmed(p), true).c_str());
         } catch (...) {
         }
         log_modules();
@@ -1196,7 +1290,7 @@ static void nv_warm_init() {
     if (g_nv_set_thread && g_warm_dev && g_nv_set_thread(g_warm_dev, ~0u, 0) == -3)
         g_nv_set_thread = nullptr, logf("warm: NVAPI doesn't implement the shader-extension slot here: they replay without it");
 }
-// SCSKILLER_WARM_ROUNDTRIP=1 (development): each recorded 'G' / 'C' / 'S' desc the warm decodes is serialized again and
+// SCSKILLER_WARM_ROUNDTRIP=1 (SCSK_TEST_HOOKS builds): each recorded 'G' / 'C' / 'S' desc the warm decodes is serialized again and
 // compared with its record (the log's "round trip" line); =only: compare without creating anything (fast, any adapter).
 static int g_roundtrip;
 static std::atomic<uint64_t> g_roundtrip_ok, g_roundtrip_bad;
@@ -1298,6 +1392,7 @@ static void load_file(const std::wstring& path, bool main, bool with_bytes) {
     FILE* f = _wfopen(path.c_str(), L"rbN");
     if (!f) return;
     long long good = 0, flen = _filelengthi64(_fileno(f));
+    bool late = false;  // past a 'K'
     std::vector<std::pair<Hash, std::pair<long long, uint32_t>>> blobs;  // with_bytes: each blob's offset and size
     for (;;) {
         int tag = fgetc(f);
@@ -1337,10 +1432,16 @@ static void load_file(const std::wstring& path, bool main, bool with_bytes) {
                 Override o;
                 if (const Rec* t = parse_plan(r, o)) g_known_tuples.insert(rec_tuple(*t, &o));
                 if (with_bytes) g_plan.push_back(std::move(p));
-            } else {  // gen templates (synthesized, recording-free) replay like recorded PSOs but aren't main db keys
+            } else if (tag == 'K') late = true;
+            else {  // gen templates (synthesized, recording-free) replay like recorded PSOs but aren't main db keys
                 Hash k = key_of((char)tag, p);
                 if (main) g_keys.insert(k);
-                if (g_rec_idx.try_emplace(k, g_recs.size()).second) {
+                if (late) {
+                    if (!g_rec_idx.count(k) && g_known.insert(k).second) {
+                        g_late.push_back({(char)tag, std::move(p)});
+                        g_known_tuples.insert(rec_tuple(g_late.back()));
+                    }
+                } else if (g_rec_idx.try_emplace(k, g_recs.size()).second) {
                     g_known.insert(k);
                     g_recs.push_back({(char)tag, std::move(p)});
                     if (tag != 'R' && tag != 'A') g_known_tuples.insert(rec_tuple(g_recs.back()));  // state objects have no tuple
@@ -1433,6 +1534,10 @@ static void load_db(bool with_bytes) {
         Sleep(100), waited = true;
     if (!g_db && !g_staged) logf("db: scskiller.db is open in another process: nothing is recorded in this one");
     else if (waited) logf("db: scskiller.db was open in another process, free after %.1f s", (now_ms() - asked) / 1000);
+    if (with_bytes && g_front_on) {  // before the dbs, whose 'N' states win
+        load_file(g_dir + L"scskiller_front.db", false, true);
+        g_front.swap(g_recs), g_rec_idx.clear(), g_known.clear(), g_known_tuples.clear();
+    }
     load_file(g_out + L"scskiller.db", true, with_bytes);
     g_main_recs = g_recs.size();
     if (size_t n = with_bytes ? 0 : load_keys(g_out + L"scskiller.keys")) logf("db: %zu keys of records and blobs imported earlier or shipped with the game", n);
@@ -1441,7 +1546,7 @@ static void load_db(bool with_bytes) {
     size_t rec_tuples = g_known_tuples.size();
     load_file(g_dir + L"scskiller_gen.db", false, with_bytes);
     if (with_bytes) load_ram(g_dir + L"scskiller_gen.mem");
-    g_total = g_recs.size() + g_plan.size() + g_items11.size();
+    g_total = items12() + g_items11.size();
     WIN32_FILE_ATTRIBUTE_DATA fa;
     if (GetFileAttributesExW((g_out + L"scskiller.db").c_str(), GetFileExInfoStandard, &fa)) g_db_bytes = (uint64_t)fa.nFileSizeHigh << 32 | fa.nFileSizeLow;
     wchar_t cap[32];  // not cfg(): a staged warm child may inherit SCSKILLER_* variables
@@ -1571,9 +1676,9 @@ static void note(Writer& w, double ms, bool lib, double pre_ms) {
                 GetCurrentThreadId(), (int)t_presenting);
     }
     if (g_creates % 500 == 0) {
-        logf("creates=%llu (library loads %llu) known=%llu tuple_known=%llu | slow: known=%llu tuple_only=%llu unknown=%llu | repeats=%llu slow=%llu | unsupported=%llu failed=%llu (cached blob %llu) db=%zu nvapi_state=%llu dedupe=%llu held=%llu slow: dedupe=%llu held=%llu db_skipped=%llu",
+        logf("creates=%llu (library loads %llu) known=%llu tuple_known=%llu | slow: known=%llu tuple_only=%llu unknown=%llu | repeats=%llu slow=%llu | unsupported=%llu failed=%llu (cached blob %llu) db=%zu nvapi_state=%llu dedupe=%llu held=%llu slow: dedupe=%llu held=%llu db_skipped=%llu unrecorded=%llu dedupe_lowest_free_mb=%lld",
              g_creates, g_lib_loads, g_known_hits, g_tuple_hits, g_slow_known, g_slow_tuple, g_slow_unknown, g_repeats, g_slow_repeats, g_unsupported, g_create_fails.load(), g_create_fails_cached.load(), g_keys.size(),
-             g_nv_creates, g_dd_hits.load(), g_dd_held.load(), g_dd_hits_slow.load(), g_dd_held_slow.load(), g_db_skipped);
+             g_nv_creates, g_dd_hits.load(), g_dd_held.load(), g_dd_hits_slow.load(), g_dd_held_slow.load(), g_db_skipped, g_unrecorded.load(), dd_lowest_mb());
     }
 }
 
@@ -1754,10 +1859,12 @@ static std::unordered_set<size_t> g_crash;      // this run's items with one of 
 static std::vector<size_t> g_alone;             // in flight when an earlier process's device was removed
 static std::vector<size_t> g_blamed, g_alone_next;
 static std::string g_crash_json, g_alone_json;  // SCSKiller_Crashes
-static size_t g_remove_item = SIZE_MAX;         // SCSKILLER_WARM_REMOVE=<item>[-<last>][:shared] (development): its create removes the device first (a range with SCSK_TEST_HOOKS)
+#ifdef SCSK_TEST_HOOKS
+static size_t g_remove_item = SIZE_MAX;         // SCSKILLER_WARM_REMOVE=<item>[-<last>][:shared]: its create removes the device first
 static size_t g_remove_last = SIZE_MAX;         // ...and each one up to last's
 static size_t g_remove_step = 1;                // ...every step-th of them (SCSKILLER_WARM_REMOVE=<item>-<last>/<step>)
 static bool g_remove_shared;                    // ...only when a worker creates it, never alone (a crash no single item makes)
+#endif
 static thread_local bool t_alone;
 // An exception replaying a PSO ends the process as a removal does (g_removed): unwinding a fault out of the driver releases
 // none of its locks or half-built state (the NVIDIA teardown at g_parked), so nothing after it can be trusted.
@@ -1774,8 +1881,10 @@ static size_t losses(bool add) {  // the losses in the last 60 s, after adding o
     wchar_t tmp[MAX_PATH + 1];
     const DWORD n = GetTempPathW(MAX_PATH + 1, tmp);
     std::wstring path = n && n <= MAX_PATH ? std::wstring(tmp, n) + L"scskiller_device_losses.bin" : L"";
+#ifdef SCSK_TEST_HOOKS
     if (GetEnvironmentVariableW(L"SCSKILLER_TEST_DEVICE_LOSSES", nullptr, 0) > 1)  // a test run's file, never the user's: none when too long
         path = env(L"SCSKILLER_TEST_DEVICE_LOSSES", tmp) ? tmp : L"";
+#endif
     HANDLE f = INVALID_HANDLE_VALUE;
     for (int i = 0; !path.empty() && i < 50; ++i, Sleep(10))  // another process has it for a moment
         if ((f = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, 0,
@@ -1815,10 +1924,12 @@ static bool removed() {
     return true;
 }
 
-static SIZE_T g_fault_item = SIZE_MAX;  // SCSKILLER_WARM_FAULT=<item>[-<last>]:<av|hang|die|hold<ms>> (development): a fault / hang in that state object; in PSOs (each up to last) with SCSK_TEST_HOOKS
+#ifdef SCSK_TEST_HOOKS
+static SIZE_T g_fault_item = SIZE_MAX;  // SCSKILLER_WARM_FAULT=<item>[-<last>]:<av|hang|die|hold<ms>>: a fault / hang in that state object; in PSOs (each up to last)
 static SIZE_T g_fault_last = SIZE_MAX;
-static int g_fault_kind;                // 1 access violation after the create, 2 a create that never returns, 3 the process dies, 4 a PSO create that takes g_fault_hold_ms unless created alone (PSOs, with SCSK_TEST_HOOKS)
+static int g_fault_kind;                // 1 access violation after the create, 2 a create that never returns, 3 the process dies, 4 a PSO create that takes g_fault_hold_ms unless created alone (PSOs)
 static DWORD g_fault_hold_ms;
+#endif
 // With SCSK_TEST_HOOKS: SCSKILLER_TEST_WARM_MEM=<ram MB>,<item>,<last>,<MB>: the memory checks take the PC's RAM as ram MB, and
 // each PSO from item to last commits MB that is never freed while it is created, 128 MB per 50 ms, alone too.
 // SCSKILLER_TEST_WARM_OOM=<item>,<last>: those PSOs' creates return E_OUTOFMEMORY.
@@ -1831,6 +1942,7 @@ static Hash g_fault_shader;  // SCSKILLER_WARM_FAULT_SHADER=<sha1 hex>: a genera
 // SCSKILLER_WARM_SO_MS=<ms> (development): no driver call for state objects; each create takes ms per state object it
 // builds on (plus one) and succeeds, so chains of any depth run on WARP. SCSKILLER_WARM_SO_KB=<kb>: each also commits kb that is
 // never freed, as NVIDIA keeps memory after a create that Release doesn't return
+#ifdef SCSK_TEST_HOOKS
 static int g_so_fake_ms = -1, g_so_fake_kb;
 struct FakeSo : IUnknown {  // only Release is called on a created state object here
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** pp) override { return *pp = nullptr, E_NOINTERFACE; }
@@ -1838,15 +1950,20 @@ struct FakeSo : IUnknown {  // only Release is called on a created state object 
     ULONG STDMETHODCALLTYPE Release() override { return 1; }
 };
 static FakeSo g_fake_so;
+#endif
 
 static __declspec(noinline) HRESULT so_call(const Rec& rec, const D3D12_STATE_OBJECT_DESC* d, ID3D12StateObject* base, ID3D12StateObject** out, size_t j, int linked) {
     __try {  // a fault in the driver must not leave the once_flag half done (waiters would hang)
+#ifdef SCSK_TEST_HOOKS
         if (j == g_fault_item && g_fault_kind == 2) Sleep(INFINITE);
         if (g_so_fake_ms >= 0 && g_so_fake_kb) VirtualAlloc(nullptr, size_t(g_so_fake_kb) << 10, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (g_so_fake_ms >= 0) return Sleep(DWORD(g_so_fake_ms) * (linked + 1)), *out = (ID3D12StateObject*)(IUnknown*)&g_fake_so, S_OK;
+#endif
         HRESULT hr = rec.tag == 'A' ? o_addso && g_warm_dev7 ? o_addso(g_warm_dev7, d, base, IID_PPV_ARGS(out)) : E_NOINTERFACE
                                     : o_cso && g_warm_dev5 ? o_cso(g_warm_dev5, d, IID_PPV_ARGS(out)) : E_NOINTERFACE;
+#ifdef SCSK_TEST_HOOKS
         if (j == g_fault_item && g_fault_kind == 1) *(volatile int*)nullptr = 0;
+#endif
         return hr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         rt_stop("an exception in CreateStateObject / AddToStateObject", j);
@@ -1895,13 +2012,15 @@ static double private_mb() {
     return K32GetProcessMemoryInfo(GetCurrentProcess(), &m, sizeof m) ? m.PagefileUsage / 1048576.0 : 0;
 }
 
-// SCSKILLER_WARM_RELEASE_HANG=1 (development): one more state object at the end of the warm, whose Release never returns
+#ifdef SCSK_TEST_HOOKS
+// SCSKILLER_WARM_RELEASE_HANG=1: one more state object at the end of the warm, whose Release never returns
 struct HangSo : IUnknown {
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** pp) override { return *pp = nullptr, E_NOINTERFACE; }
     ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
     ULONG STDMETHODCALLTYPE Release() override { return Sleep(INFINITE), 0; }
 };
 static HangSo g_hang_so;
+#endif
 
 static void release_parked(const char* why) {
     if (g_rt_off || g_fault_code) return;  // a poisoned driver may hang on it: the process exit frees them
@@ -2010,8 +2129,8 @@ static SoSlot& so_make(size_t j) {
 static void note_rejected(size_t j, char tag, HRESULT hr) {
     static std::atomic<int> n;
     if (++n > 500) return;
-    size_t nrec = g_recs.size();
-    Hash k = j < nrec ? key_of(g_recs[j].tag, g_recs[j].payload) : key_of('P', g_plan[j - nrec]);
+    const Rec* rec = rec_of(j);
+    Hash k = rec ? key_of(rec->tag, rec->payload) : key_of('P', g_plan[j - g_recs.size()]);
     logf("warm: rejected '%c' hr=0x%08x key %s", tag, (unsigned)hr, hex(k).data());
 }
 
@@ -2061,8 +2180,9 @@ static std::vector<Hash> item_shaders(size_t j, size_t nrec) {
         build(rec, r, nullptr);
         if (r.ok) t = r.tup;  // a record that doesn't parse fails, never skipped
     };
-    if (j < nrec && g_recs[j].tag != 'R' && g_recs[j].tag != 'A') of(g_recs[j], nullptr);
-    else if (j >= nrec && j - nrec < g_plan.size()) {
+    if (const Rec* rec = rec_of(j)) {
+        if (rec->tag != 'R' && rec->tag != 'A') of(*rec, nullptr);
+    } else if (j >= nrec && j - nrec < g_plan.size()) {
         Reader r{g_plan[j - nrec]};
         Override o;
         if (const Rec* tr = parse_plan(r, o)) of(*tr, &o);
@@ -2079,6 +2199,18 @@ static bool uses_shared(size_t j, size_t nrec) {
     for (auto& set : g_shared)
         if (std::includes(s.begin(), s.end(), set.begin(), set.end())) return true;
     return false;
+}
+
+// an async-PSO ReShade returns its own object at once and compiles on its threads: its GetCachedBlob waits for that
+// compile and returns its result, which keeps the create in flight here for the stuck supervisor and a death's culprit.
+// True for a layer's object, hr then its compile's result
+static bool layer_wait(ID3D12PipelineState* pso, HRESULT& hr) {
+    if (!pso || *(uintptr_t*)pso - g_layer_lo >= g_layer_hi - g_layer_lo) return false;
+    ID3DBlob* blob = nullptr;
+    // asked twice on a failure: a failed compile's result repeats, a blob allocation that failed after a good compile may not
+    if (FAILED(hr = pso->GetCachedBlob(&blob))) hr = pso->GetCachedBlob(&blob);
+    if (blob) blob->Release();
+    return true;
 }
 
 // nv: a plan item's NVAPI state (an 'N' on its 'P'); a record's own is looked up here.
@@ -2114,22 +2246,15 @@ static int replay(size_t j, const Rec& rec, const Override* ovr = nullptr, const
         hr = E_OUTOFMEMORY;
     }
 #endif
-    // an async-PSO ReShade returns its own object at once and compiles on its threads: its GetCachedBlob waits for that
-    // compile and returns its result, which keeps the item in flight here for the stuck supervisor and a death's culprit
-    const bool layers = pso && *(uintptr_t*)pso - g_layer_lo < g_layer_hi - g_layer_lo;
-    if (layers) {
-        ID3DBlob* blob = nullptr;
-        // asked twice on a failure: a failed compile's result repeats, a blob allocation that failed after a good compile may not
-        if (FAILED(hr = pso->GetCachedBlob(&blob))) hr = pso->GetCachedBlob(&blob);
-        if (blob) blob->Release();
-    }
+    const bool layers = layer_wait(pso, hr);
     if (pso) pso->Release();  // the driver keeps the compiled result in its disk cache
-    if (SUCCEEDED(hr) && g_count_cached && !layers && t_cache_adds == adds) ++g_warm_cached;  // a layer's thread compiled it: unseen
+    if (SUCCEEDED(hr) && g_count_cached && !layers && t_cache_adds == adds && (ovr || g_front_made.empty() || !g_front_made.count(key_of(rec.tag, rec.payload))))
+        ++g_warm_cached;  // a layer's thread compiled it: unseen
     if (FAILED(hr) && removed()) return -2;  // its root signature failed on the removed device too: retried, never failed
     if (hr == E_OUTOFMEMORY) return note_oom(j), 2;
     // a recording from another vendor's GPU: not for this one, and done, so a recompile on this driver doesn't retry it.
     // vkd3d-proton refuses nothing for blending: under Wine its refusal is deterministic, a failure with its reason.
-    static const bool vkd3d = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+    const bool vkd3d = under_wine();
     if (hr == E_INVALIDARG && r.ok && r.unblendable) note_unblendable(j, rec.tag, hr, r, vkd3d);
     if (hr == E_INVALIDARG && r.ok && r.unblendable && !vkd3d) {
         std::lock_guard l(g_unsupported_mx);
@@ -2163,8 +2288,8 @@ static bool known_skip(size_t j, size_t nrec) { return g_known_items.count(j) ||
 // device was removed or it faulted
 static __declspec(noinline) int replay_one(size_t j, size_t nrec) {
     if (g_skip.count(j) || g_known_items.count(j)) return 2;
-    if (j == g_remove_item && !g_remove_shared && g_warm_dev5) g_warm_dev5->RemoveDevice();
 #ifdef SCSK_TEST_HOOKS
+    if (j == g_remove_item && !g_remove_shared && g_warm_dev5) g_warm_dev5->RemoveDevice();
     if (j > g_remove_item && j <= g_remove_last && (j - g_remove_item) % g_remove_step == 0 && !g_remove_shared && g_warm_dev5) g_warm_dev5->RemoveDevice();   // alone too
     if (j >= g_remove_item && j <= g_remove_last && g_remove_shared && !t_alone && g_warm_dev5) return g_warm_dev5->RemoveDevice(), removed(), -2;
     if (j == g_fault_item && g_fault_kind == 1 && !is_so(j, nrec)) *(volatile int*)nullptr = 0;
@@ -2174,17 +2299,18 @@ static __declspec(noinline) int replay_one(size_t j, size_t nrec) {
         for (size_t mb = 0; mb < g_mem_item_mb; mb += 128) VirtualAlloc(nullptr, size_t(128) << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), Sleep(50);
     if (j >= g_fault_item && j <= g_fault_last && g_fault_kind == 4 && !t_alone && !is_so(j, nrec)) Sleep(g_fault_hold_ms);
 #endif
-    return j < nrec ? replay(j, g_recs[j]) : replay_plan(j, g_plan[j - nrec]);
+    const Rec* rec = rec_of(j);
+    return rec ? replay(j, *rec) : replay_plan(j, g_plan[j - nrec]);
 }
 // This run's items: 0 not taken, 1 created (or skipped: g_crash), 2 failed, 3 unfinished (left for the retry), 4 not created:
 // the device was removed or a replay faulted while it was in flight, 5 skipped (replay returned 2), 6 in flight.
 // SCSKiller_Retry reads them, and the parent does from scskiller_items.bin when this process dies without a last line.
 struct ItemStates {
-    uint8_t* p = nullptr;
+    uint8_t* p = nullptr;  // the n states, then the front's byte
     size_t n = 0;
     std::vector<uint8_t> heap;  // the file couldn't be mapped: a death then ends the warm as before
     void open(const std::wstring& path, uint64_t first, size_t n12, uint64_t total) {
-        const uint64_t bytes = sizeof(ItemsHeader) + n12;
+        const uint64_t bytes = sizeof(ItemsHeader) + n12 + 1;
         HANDLE f = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS, 0, nullptr);
         HANDLE m = f == INVALID_HANDLE_VALUE ? nullptr : CreateFileMappingW(f, nullptr, PAGE_READWRITE, (DWORD)(bytes >> 32), (DWORD)bytes, nullptr);
         auto* v = m ? (uint8_t*)MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, (SIZE_T)bytes) : nullptr;
@@ -2193,14 +2319,15 @@ struct ItemStates {
         n = n12;
         if (!v) {
             logf("warm: %ls not mapped (error %lu): a death without a last line can't be resumed", kItemsFile, GetLastError());
-            heap.assign(n12, 0), p = heap.data();
+            heap.assign(n12 + 1, 0), p = heap.data();
             return;
         }
         p = v + sizeof(ItemsHeader);
-        memset(p, 0, n12);  // an extended file's new bytes are the file system's to fill
+        memset(p, 0, n12 + 1);  // an extended file's new bytes are the file system's to fill
         *(ItemsHeader*)v = {kItemsMagic, GetCurrentProcessId(), first, n12, total};
     }
     uint8_t& operator[](size_t i) { return p[i]; }
+    void front(bool in) { std::atomic_ref<uint8_t>(p[n]).store(in, std::memory_order_relaxed); }
     uint8_t* begin() { return p; }
     uint8_t* end() { return p + n; }
     size_t size() const { return n; }
@@ -2224,6 +2351,58 @@ static int replay_guarded(size_t j, size_t nrec) {
         logf("warm: exception 0x%08x replaying item %zu: the replay stops, a new process goes on", code, j);
         return -2;
     }
+}
+
+// The front's creates on their one thread, watched by warm_main. Leaked when given up on: its stuck thread may still return into it.
+struct FrontRun {
+    std::vector<const Rec*> recs;
+    std::atomic<double> since{0};  // when the current create started, 0 = between two
+    std::atomic<size_t> at{0};
+    std::atomic<bool> done{false};
+    std::atomic<size_t> made{0}, failed{0};
+};
+#ifdef SCSK_TEST_HOOKS
+static size_t g_front_die = SIZE_MAX;  // SCSKILLER_TEST_WARM_FRONT_DIE=<n>[,remove|hang|av]: the front's n-th create (from 0) ends the process
+static int g_front_die_kind;           // 0 as a driver's fail-fast, 1 the device removed, 2 a hang, 3 an exception
+#endif
+static bool front_one(const Rec& rec) {
+    Reader r{rec.payload};
+    ID3D12PipelineState* pso = nullptr;
+    const uint64_t adds = t_cache_adds;
+    HRESULT hr = build(rec, r, &pso, nvext_of(rec.tag, rec.payload));
+    layer_wait(pso, hr);  // its store is on the layer's thread, not in t_cache_adds: replay counts no layer's pipeline as cached
+    if (pso) pso->Release();
+    if (SUCCEEDED(hr) && t_cache_adds != adds) g_front_made.insert(key_of(rec.tag, rec.payload));
+    return SUCCEEDED(hr);
+}
+static __declspec(noinline) bool front_guarded(const Rec& rec, size_t i) {
+    __try {
+#ifdef SCSK_TEST_HOOKS
+        if (i == g_front_die && g_front_die_kind == 0) TerminateProcess(GetCurrentProcess(), 0xC0000005);
+        if (i == g_front_die && g_front_die_kind == 1 && g_warm_dev5) g_warm_dev5->RemoveDevice();
+        if (i == g_front_die && g_front_die_kind == 2) Sleep(INFINITE);
+        if (i == g_front_die && g_front_die_kind == 3) *(volatile int*)nullptr = 0;
+#endif
+        return front_one(rec);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        DWORD none = 0, code = GetExceptionCode();
+        g_fault_code.compare_exchange_strong(none, code);
+        g_removed = true;
+        logf("warm: exception 0x%08x creating first pipeline %zu: the replay stops, a new process goes on", code, i);
+        return false;
+    }
+}
+static void front_run(FrontRun* f) {
+    for (size_t i = 0; i < f->recs.size() && g_state != STOP; ++i) {
+        while (g_state == PAUSE) Sleep(50);
+        f->at = i, f->since = live_ms();
+        const bool ok = front_guarded(*f->recs[i], i);
+        f->since = 0;
+        if (removed()) break;
+        ++(ok ? f->made : f->failed);
+        ++g_work;  // the app's stall watchdog sees it move
+    }
+    f->done = true;
 }
 
 static size_t g_retry_from = SIZE_MAX;  // set when the warm ends poisoned with items unfinished
@@ -2299,7 +2478,7 @@ static uint8_t state11(int r) { return r == 0 ? 2 : r == 3 ? 5 : 1; }  // of ite
 // DXVK compiles a draw's optimized pipeline in the background, an event query doesn't wait for it, and closing the device drops
 // what's queued: on NVIDIA a compile left 57% of its pipelines (measured). So under Wine a device closes one recycle late, and
 // the last waits until the process is idle.
-static const bool g_wine11 = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+static const bool g_wine11 = under_wine();
 static std::atomic<int> g_settled11_ms{0};  // the longest a worker's last device waited
 static std::atomic<double> g_settle_stop{0};  // when a wait first saw the Stop: every wait's 15 s run from it
 static void settle11() {
@@ -2326,7 +2505,7 @@ static void settle11() {
 
 static void worker11(Worker11& w, std::atomic<size_t>& next, size_t n, bool debug) {
     static const char* names[] = {"?", "VS", "PS", "DS", "HS", "GS", "CS", "HS+DS", "VS+layout"};
-    const size_t batch = 16, n12 = g_recs.size() + g_plan.size();
+    const size_t batch = 16, n12 = items12();
     SetThreadPriority(GetCurrentThread(), g_prio);
     w.busy = live_ms();
     Dev11* d = warm11_open(g_warm_luid, debug);
@@ -2361,12 +2540,16 @@ static void worker11(Worker11& w, std::atomic<size_t>& next, size_t n, bool debu
         why = draw ? "" : !stage ? "malformed item" : b == g_blob_bytes.end() || (pair && b2 == g_blob_bytes.end()) ? "missing blob" : "";
         if (draw) stage = 8;
         if (!g_known_keys.empty() && g_known_keys.count(key11(k))) return 3;
+#ifdef SCSK_TEST_HOOKS
         if (k == g_hang11) g_hold11_frozen = g_frozen_ms;
+#endif
         // the next item's stamp is pinned to one made after the resume, before the supervisor counted the pause
         w.at = k, w.busy = g_hold11_wall && k == g_hang11 + 1 ? now_ms() - g_hold11_frozen : live_ms();
+#ifdef SCSK_TEST_HOOKS
         if (k == g_hang11 && g_hold11_wall) for (ULONGLONG t = GetTickCount64(), u; (u = GetTickCount64()) - t < 5000; t = u) Sleep(1);
         else if (k == g_hang11 || (g_hold11_wall && k == g_hang11 + 1)) Sleep(k == g_hang11 ? g_hold11 : INFINITE);
         else if (k > g_hang11 && k <= g_hang11_last) Sleep(g_hold11);
+#endif
         bool good = !*why && item11_guarded(d, stage, draw ? &it : &b->second, pair ? &b2->second : nullptr, &why);
         w.busy = 0;
         if (w.claimed) return -1;  // abandoned while stuck in that call: touch nothing shared, leak the device
@@ -2505,13 +2688,17 @@ static void warm11_main(size_t first) {
     const int threads = std::min(g_threads, 4);
     // One call (a create + draw, or the flush of a batch of 16) taking this long is a hang, not a slow compile.
     double stuck_ms = 60000, stuck_stop_ms = 2000;  // ponytail: fixed limits, measure the slowest real batch if they bite
+#ifdef SCSK_TEST_HOOKS
     wchar_t test[64];
     if (env(L"SCSKILLER_TEST_HANG11", test)) swscanf_s(test, L"%zu,%lf,%lu,%d", &g_hang11, &stuck_ms, &g_hold11, &g_hold11_wall);  // "<item>,<limit ms>[,<hold ms>[,1: hold until suspended]]"
     if (env(L"SCSKILLER_TEST_HANG11_LAST", test)) g_hang11_last = _wtoi64(test);
     // tests: Wine played by SCSKILLER_TEST_WINE only in a process exporting SCSKiller_WarmHost (selftest)
-    if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") ||
+    if (under_wine() ||
         (GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost") && GetEnvironmentVariableW(L"SCSKILLER_TEST_WINE", nullptr, 0)))
         g_recycle11 = env(L"SCSKILLER_TEST_RECYCLE11", test) ? std::max(1, _wtoi(test)) : 1024;
+#else
+    if (g_wine11) g_recycle11 = 1024;
+#endif
     logf("warm11: private memory %.0f MB at the start", private_mb());
 #ifdef SCSK_TEST_HOOKS
     if (env(L"SCSKILLER_TEST_LOST11", test)) swscanf_s(test, L"%zu,%d,%zu", &g_lost11, &g_lost11_alone, &g_lost11_last), g_lost11_last = std::max(g_lost11_last, g_lost11);
@@ -2524,7 +2711,16 @@ static void warm11_main(size_t first) {
     std::vector<Worker11*> ws;
     std::map<std::string, uint64_t> tally;
     auto t0 = now_ms();
-    auto spawn = [&] { auto w = new Worker11; w->t = std::thread(worker11, std::ref(*w), std::ref(*next), n, debug); ws.push_back(w); };
+    auto spawn = [&] {  // one that can't start is left out: fewer workers
+        auto w = new Worker11;
+        try {
+            ws.push_back(w);
+            w->t = std::thread(worker11, std::ref(*w), std::ref(*next), n, debug);
+        } catch (...) {
+            if (!ws.empty() && ws.back() == w) ws.pop_back();
+            delete w, threw("a D3D11 warm worker's start");
+        }
+    };
     for (int i = 0; i < threads; ++i) spawn();
     int replaced = 0;
     double pass = now_ms();
@@ -2572,11 +2768,11 @@ static void warm11_main(size_t first) {
     }
     if (!g_hung)
         for (auto& [j, c] : stuck)
-            for (size_t k = j; k < j + c; ++k) culprit(g_recs.size() + g_plan.size() + k);
+            for (size_t k = j; k < j + c; ++k) culprit(items12() + k);
     if (!g_abandoned11) delete next;
 }
 
-// Items go in file order (db records, gen templates, plan items, D3D11 items), so a stopped run resumes at item g_start.
+// Items go in file order (db records, gen templates, plan items, the packs' pipelines, D3D11 items), so a stopped run resumes at item g_start.
 // scskiller_hold.bin (u32 count, then u32 size + bytes each): created before any item, never released. NVIDIA numbers static
 // sampler states device-wide in first-creation order, and the number reaches its cache key.
 static std::vector<ID3D12RootSignature*> g_held_rs;
@@ -2604,7 +2800,7 @@ static void warm_hold() {
 }
 
 static void warm_main() {
-    size_t nrec = g_recs.size(), n12 = nrec + g_plan.size(), n = n12 + g_items11.size(), first = std::min<size_t>(g_start, n);
+    size_t nrec = g_recs.size(), n12 = items12(), n = n12 + g_items11.size(), first = std::min<size_t>(g_start, n);
     std::atomic<size_t> next{first};
     g_so.resize(nrec), g_so_keep.assign(nrec, 0), g_so_deps.resize(nrec);
     size_t nso = 0;
@@ -2620,7 +2816,7 @@ static void warm_main() {
     if (nso) logf("warm: %zu of the recorded items are ray tracing state objects%s", nso,
                   !g_warm_dev5 ? " (this device has no ID3D12Device5: they fail)" : !g_warm_dev7 ? " (no ID3D12Device7: additions fail)" : "");
     auto t0 = now_ms();
-    logf("warm: compiling %zu recorded + %zu generated PSOs + %zu D3D11 shaders from item %zu on %d threads", g_main_recs, nrec - g_main_recs + g_plan.size(),
+    logf("warm: compiling %zu recorded + %zu generated PSOs + %zu D3D11 shaders from item %zu on %d threads", g_main_recs, n12 - g_main_recs,
          g_items11.size(), first, g_threads);
     wchar_t core[MAX_PATH] = L"none";
     HMODULE cm = GetModuleHandleW(L"D3D12Core.dll");
@@ -2637,8 +2833,10 @@ static void warm_main() {
     else logf("warm: process heap: unknown (0x%08x)", heap_sig);
     // SCSKILLER_WARM_TIMES=1 (development): stage\scskiller_warm_times.csv, "item,ms,ok" per PSO (A/B tests of what a warm leaves cached)
     FILE* times = GetEnvironmentVariableW(L"SCSKILLER_WARM_TIMES", nullptr, 0) ? _wfopen((g_dir + L"scskiller_warm_times.csv").c_str(), L"w") : nullptr;
+#ifdef SCSK_TEST_HOOKS
     wchar_t rt[8] = {};
     if (env(L"SCSKILLER_WARM_ROUNDTRIP", rt)) g_roundtrip = wcscmp(rt, L"only") ? 1 : 2;
+#endif
     wchar_t park[16] = {};
     if (g_mem_mb) g_park_mb = std::max<uint32_t>(256, g_mem_mb / 4);
     if (env(L"SCSKILLER_WARM_RT_PARK_MB", park)) g_park_mb = _wtoi(park);
@@ -2673,7 +2871,7 @@ static void warm_main() {
             if (was[j] == 1) g_item_state[j] = 1, ++kept;
         if (same) logf("warm: %zu items the last process created stay created", kept);
     }
-    auto key = [&](size_t j) { return j < nrec ? key_of(g_recs[j].tag, g_recs[j].payload) : key_of('P', g_plan[j - nrec]); };
+    auto key = [&](size_t j) { const Rec* rec = rec_of(j); return rec ? key_of(rec->tag, rec->payload) : key_of('P', g_plan[j - nrec]); };
     HashSet crash_found;
     if (!g_crash_keys.empty() || !g_known_keys.empty()) {
         for (size_t j = 0; j < n12; ++j)
@@ -2686,7 +2884,8 @@ static void warm_main() {
         if (!g_crash_keys.empty()) logf("warm: %zu items skipped: they removed the device in an earlier run", g_crash.size());
         if (!g_known_keys.empty()) logf("warm: %zu items skipped: they crashed or hung this driver in an earlier compile", g_known_items.size());
     }
-    wchar_t fault[32] = {};  // SCSKILLER_WARM_FAULT (development): see g_fault_item
+#ifdef SCSK_TEST_HOOKS
+    wchar_t fault[32] = {};  // SCSKILLER_WARM_FAULT: see g_fault_item
     if (env(L"SCSKILLER_WARM_FAULT", fault)) {
         const wchar_t* hold = wcsstr(fault, L"hold");
         g_fault_item = _wtoi64(fault), g_fault_kind = wcsstr(fault, L"hang") ? 2 : wcsstr(fault, L"die") ? 3 : hold ? 4 : 1;
@@ -2694,12 +2893,10 @@ static void warm_main() {
         const wchar_t* last = wcschr(fault, L'-');
         g_fault_last = last ? _wtoi64(last + 1) : g_fault_item;
     }
-#ifdef SCSK_TEST_HOOKS
     if (wchar_t v[64]; env(L"SCSKILLER_TEST_WARM_MEM", v)) swscanf_s(v, L"%lf,%zu,%zu,%zu", &g_test_ram_mb, &g_mem_item, &g_mem_last, &g_mem_item_mb);
     if (wchar_t v[48]; env(L"SCSKILLER_TEST_WARM_OOM", v)) swscanf_s(v, L"%zu,%zu", &g_oom_item, &g_oom_last);
     if (wchar_t v[48]; env(L"SCSKILLER_WARM_FAULT_SHADER", v) && wcslen(v) == 40)
         for (int i = 0; i < 20; ++i) swscanf_s(v + 2 * i, L"%2hhx", &g_fault_shader[i]);
-#endif
     if (env(L"SCSKILLER_WARM_SO_MS", fault)) g_so_fake_ms = _wtoi(fault);
     if (env(L"SCSKILLER_WARM_SO_KB", fault)) g_so_fake_kb = _wtoi(fault);
     if (env(L"SCSKILLER_WARM_REMOVE", fault)) {
@@ -2707,6 +2904,9 @@ static void warm_main() {
         if (const wchar_t* last = wcschr(fault, L'-')) g_remove_last = _wtoi64(last + 1);
         if (const wchar_t* step = wcschr(fault, L'/')) g_remove_step = std::max<size_t>(1, _wtoi64(step + 1));
     }
+    if (wchar_t v[32]; env(L"SCSKILLER_TEST_WARM_FRONT_DIE", v))
+        g_front_die = _wtoi64(v), g_front_die_kind = wcsstr(v, L"remove") ? 1 : wcsstr(v, L"hang") ? 2 : wcsstr(v, L"av") ? 3 : 0;
+#endif
     std::vector<std::vector<Hash>> died;
     for (size_t k : g_died_alone)
         if (k >= g_main_recs && k < n12) died.push_back(item_shaders(k, nrec));
@@ -2765,7 +2965,50 @@ static void warm_main() {
                  mb, g_mem_stop_free);
         } else g_mem_stop = false;
     };
-    for (; alone_at < g_alone.size() && g_state != STOP; ++alone_at) {
+    // The front, in file order on one thread, before any item. A suspect (--isolate) stays in it, what is known to crash or
+    // hang doesn't. A process that ends in it blames nothing: the next one starts without it.
+    if (size_t j = first; !g_front.empty() && !g_roundtrip) {
+        while (j < n12 && finished(g_item_state[j])) ++j;
+        HashSet out;
+        for (const HashSet* s : {&g_crash_keys, &g_known_keys}) out.insert(s->begin(), s->end());
+        for (size_t k : g_skip) if (k < n12) out.insert(key(k));
+        for (size_t k : g_died_alone) if (k < n12) out.insert(key(k));
+        auto* f = new FrontRun;
+        for (auto& rec : g_front)
+            if (!out.count(key_of(rec.tag, rec.payload))) f->recs.push_back(&rec);
+        if (j < n12 && !f->recs.empty() && pace_losses() && g_state != STOP) {
+            g_item_state.front(true);
+            const double at_mb = private_mb(), begun = live_pass(alone_pass);
+            std::thread t([f] {
+                SetThreadPriority(GetCurrentThread(), g_prio);
+                t_replay = true;
+                front_run(f);
+            });
+            DetachOnUnwind keep_t{t};
+            const char* why = nullptr;
+            while (!f->done && !why) {
+                Sleep(20);
+                alone_hard();
+                const double now = live_pass(alone_pass), since = started(f->since, now);
+                if (hog_mb && g_state != STOP && private_mb() - at_mb >= hog_mb) why = "it outgrew the memory";
+                else if (since && now - since > (g_state == STOP ? stuck_stop_ms : stuck_ms)) why = "a create hung";
+            }
+            const double s = (live_pass(alone_pass) - begun) / 1000;
+            if (f->done) t.join(), why = nullptr;
+            else t.detach(), g_abandoned12 = true;
+            if (g_removed) why = g_fault_code ? "an exception" : "the device was removed";
+            else if (g_mem_stop) why = "stopped to free memory";
+            else if (g_state == STOP) why = nullptr;  // the user's: nothing went wrong in it
+            logf("warm: front: %zu of the recording's first %zu pipelines created before the items in %.1f s, %zu left out, %zu failed", f->made.load(), g_front.size(), s,
+                 g_front.size() - f->recs.size(), f->failed.load());
+            if (why) {
+                g_front_ended = true;
+                if (!g_removed && !g_mem_stop) g_hung = true;
+                logf("warm: the process ended in its front (%s): no item blamed, a new process goes on without it", why);
+            } else g_item_state.front(false);
+        } else if (j < n12 && f->recs.empty()) logf("warm: front: 0 of the recording's first %zu pipelines created before the items in 0.0 s, %zu left out, 0 failed", g_front.size(), g_front.size());
+    }
+    for (; alone_at < g_alone.size() && g_state != STOP && !g_front_ended; ++alone_at) {
         size_t k = g_alone[alone_at];
         if (k < first || k >= n12 || g_crash.count(k) || other_pass(k)) continue;
         while (g_state == PAUSE) Sleep(50);
@@ -2780,6 +3023,7 @@ static void warm_main() {
             a->ok = replay_guarded(a->k, nrec);
             a->done = true;
         });
+        DetachOnUnwind keep_t{t};  // a is leaked then, as when it's given up on
         const bool so = is_so(k, nrec);
         const double since = live_pass(alone_pass);
         size_t creating = SIZE_MAX;
@@ -2888,47 +3132,55 @@ static void warm_main() {
             return true;
         }
     };
-    auto spawn = [&] {
+    auto spawn = [&] {  // one that can't start is left out: fewer workers
         auto* w = new Worker12;
-        w->t = std::thread([&, w] {
-            SetThreadPriority(GetCurrentThread(), g_prio);
-            t_replay = true;
-            t_so_clock = &w->so;
-            for (size_t j; g_warm_faults < 3 && !g_hung;) {
-                while (g_state == PAUSE) Sleep(50);
-                for (int a = g_active; g_state != STOP && !g_removed && (a >= g_allowed || !g_active.compare_exchange_weak(a, a + 1)); a = g_active)
-                    if (a >= g_allowed) Sleep(20);  // over the memory budget: fewer workers run
-                if (g_state == STOP || g_removed) break;
-                if (!take(j)) {
+        try {
+            ws.push_back(w);
+        } catch (...) {
+            return delete w, threw("a warm worker's start");
+        }
+        try {
+            w->t = std::thread([&, w] {
+                SetThreadPriority(GetCurrentThread(), g_prio);
+                t_replay = true;
+                t_so_clock = &w->so;
+                for (size_t j; g_warm_faults < 3 && !g_hung;) {
+                    while (g_state == PAUSE) Sleep(50);
+                    for (int a = g_active; g_state != STOP && !g_removed && (a >= g_allowed || !g_active.compare_exchange_weak(a, a + 1)); a = g_active)
+                        if (a >= g_allowed) Sleep(20);  // over the memory budget: fewer workers run
+                    if (g_state == STOP || g_removed) break;
+                    if (!take(j)) {
+                        --g_active;
+                        if (!g_deferred) break;
+                        Sleep(20);  // deferred items wait on state objects other workers are creating
+                        continue;
+                    }
+                    if (other_pass(j)) { --g_active, g_item_state[j] = 1, ++g_warm_other; continue; }
+                    if (defer(j)) { --g_active; continue; }
+                    w->j = j;
+                    double t = live_ms();
+                    w->since = t;
+                    const uint64_t mine = ++w->items << 1;
+                    w->claim = mine;
+                    bool crash = g_crash.count(j), alone = g_item_state[j];
+                    if (!crash && !alone) g_item_state[j] = kItemInFlight;
+                    const uint8_t was = g_item_state[j];
+                    int ok = crash ? 1 : alone ? (was == 1 ? 1 : was == 5 ? 2 : was == 2 ? 0 : -1) : replay_guarded(j, nrec);  // created alone: its outcome, or left for a new process
+                    if (g_fault_code && !crash && !alone && ok >= 0) ok = -2;  // in flight at a fault: a suspect, the next process creates it alone
+                    w->since = 0;
+                    if (uint64_t c = mine; !w->claim.compare_exchange_strong(c, mine | 1)) return;  // abandoned meanwhile: counted by the supervisor, its replacement carries on
                     --g_active;
-                    if (!g_deferred) break;
-                    Sleep(20);  // deferred items wait on state objects other workers are creating
-                    continue;
+                    g_item_state[j] = state_of(ok);
+                    if (crash) g_warm_crash++;
+                    else if (ok >= 0) (ok == 1 ? g_warm_ok : ok == 2 ? g_warm_skipped : g_warm_fail)++;
+                    if (ok == 2 && known_skip(j, nrec)) g_warm_known++;
+                    if (times) { std::lock_guard l(tmx); fprintf(times, "%zu,%.3f,%d\n", j, live_ms() - t, ok); }
                 }
-                if (other_pass(j)) { --g_active, g_item_state[j] = 1, ++g_warm_other; continue; }
-                if (defer(j)) { --g_active; continue; }
-                w->j = j;
-                double t = live_ms();
-                w->since = t;
-                const uint64_t mine = ++w->items << 1;
-                w->claim = mine;
-                bool crash = g_crash.count(j), alone = g_item_state[j];
-                if (!crash && !alone) g_item_state[j] = kItemInFlight;
-                const uint8_t was = g_item_state[j];
-                int ok = crash ? 1 : alone ? (was == 1 ? 1 : was == 5 ? 2 : was == 2 ? 0 : -1) : replay_guarded(j, nrec);  // created alone: its outcome, or left for a new process
-                if (g_fault_code && !crash && !alone && ok >= 0) ok = -2;  // in flight at a fault: a suspect, the next process creates it alone
-                w->since = 0;
-                if (uint64_t c = mine; !w->claim.compare_exchange_strong(c, mine | 1)) return;  // abandoned meanwhile: counted by the supervisor, its replacement carries on
-                --g_active;
-                g_item_state[j] = state_of(ok);
-                if (crash) g_warm_crash++;
-                else if (ok >= 0) (ok == 1 ? g_warm_ok : ok == 2 ? g_warm_skipped : g_warm_fail)++;
-                if (ok == 2 && known_skip(j, nrec)) g_warm_known++;
-                if (times) { std::lock_guard l(tmx); fprintf(times, "%zu,%.3f,%d\n", j, live_ms() - t, ok); }
-            }
-            w->finished = true;
-        });
-        ws.push_back(w);
+                w->finished = true;
+            });
+        } catch (...) {
+            ws.pop_back(), delete w, threw("a warm worker's start");
+        }
     };
     pace_losses();
     for (int i = 0; i < g_threads && blamed_alone == SIZE_MAX; ++i) spawn();
@@ -2997,7 +3249,12 @@ static void warm_main() {
                 g_retry_skipped = std::count(g_item_state.begin() + first, g_item_state.begin() + from, 5);
                 for (size_t j = first; j < from; ++j) g_retry_known += g_item_state[j] == 5 && known_skip(j, nrec);
                 g_retry_from = from;
-                if (mass) g_alone_next = g_hung_items;
+                const auto still_alone = [&] {  // the front ended the process before it got to them
+                    for (size_t j : g_alone)
+                        if (j >= from && j < n12 && !finished(g_item_state[j]) && !g_crash.count(j) && !other_pass(j)) g_alone_next.push_back(j);
+                };
+                if (g_front_ended && !g_mem_stop) still_alone();
+                else if (mass) g_alone_next = g_hung_items;
                 else if (blamed_alone != SIZE_MAX) {
                     g_blamed = {blamed_alone};
                     for (size_t i = alone_at + 1; i < g_alone.size(); ++i)
@@ -3009,6 +3266,7 @@ static void warm_main() {
                 } else if (g_mem_stop) {  // in flight at the stop: the app has them created alone first when this process moved nothing
                     for (size_t j = from; j < n12; ++j)
                         if (g_item_state[j] == 3) g_alone_next.push_back(j);
+                    if (g_front_ended) still_alone();
                     if (FILE* c = _wfopen((g_dir + kCarryFile).c_str(), L"wb")) {
                         // only what was created: the rest goes through a replay, which counts it and retries what ran out of memory
                         const uint64_t head[2] = {from, n12};
@@ -3029,12 +3287,13 @@ static void warm_main() {
                 for (size_t j : g_blamed) {
                     crash_found.insert(key(j));
                     Override o;  // a plan item's template and the shaders it replaces, by D3D12 subobject type (VS 1, PS 2, CS 6, MS 25)
-                    Reader r{j < nrec ? g_recs[j].payload : g_plan[j - nrec]};
-                    const Rec* t = j < nrec ? &g_recs[j] : parse_plan(r, o);
+                    const Rec* own = rec_of(j);
+                    Reader r{own ? own->payload : g_plan[j - nrec]};
+                    const Rec* t = own ? own : parse_plan(r, o);
                     unsigned stages = 0;
                     for (unsigned s = 0; s < 32; ++s) stages |= o.sh[s] != kZero ? 1u << s : 0;
                     char tag = t ? t->tag : '?', plan[48] = "";
-                    if (j >= nrec) sprintf_s(plan, "a plan item replacing stages 0x%x on ", stages);
+                    if (!own) sprintf_s(plan, "a plan item replacing stages 0x%x on ", stages);
                     logf("warm: item %zu blamed: %s'%c' (%s), key %s", j, plan, tag,
                          tag == 'G' ? "graphics" : tag == 'C' ? "compute" : tag == 'S' ? "pipeline stream" : tag == 'R' || tag == 'A' ? "state object" : "unknown",
                          hex(key(j)).data());
@@ -3058,11 +3317,16 @@ static void warm_main() {
     double last_done = double(first), last_t = t0, moved_t = t0, moved_done = double(first), peak_mb = 0, mem_released = t0;
     WarmMemory wm{double(g_mem_mb), band ? band : g_threads, g_allowed, t0};  // the band's count caps the tick's raises too
     WarmRestart wr;
-    wchar_t restart_env[8] = {}, restart_at_env[24] = {};
+    wchar_t restart_env[8] = {};
     const bool may_restart = env(L"SCSKILLER_WARM_MEM_RESTART", restart_env) && (restart_env[0] == L'1' || restart_env[0] == L'2');
     const bool hard_only = may_restart && restart_env[0] == L'2';  // the last restart moved little: only the 60% bound restarts this one
     // SCSKILLER_TEST_WARM_MEM_RESTART_AT=N (tests): the memory stop once this process has done N items, whatever its memory
+#ifdef SCSK_TEST_HOOKS
+    wchar_t restart_at_env[24] = {};
     const uint64_t restart_at = env(L"SCSKILLER_TEST_WARM_MEM_RESTART_AT", restart_at_env) ? _wtoi64(restart_at_env) : 0;
+#else
+    constexpr uint64_t restart_at = 0;
+#endif
     bool restart_said = false;
     bool was_low = false;
     double low_said = -1e9;
@@ -3090,7 +3354,10 @@ static void warm_main() {
             static std::atomic<bool> releasing;
             double held = std::max<double>(g_held_mb, wm.kept), limit = g_mem_mb + held;
             if (g_mem_mb && mb > limit && parked && now - mem_released > 1000 && !releasing.exchange(true))
-                mem_released = now, std::thread([] { release_parked("over the memory budget"), releasing = false; }).detach();
+                if (mem_released = now; !detached("a parked state objects' release", [] {
+                        ours("a parked state objects' release", [] { release_parked("over the memory budget"); }), releasing = false;
+                    }))
+                    releasing = false;
             if (band && warm_done() >= 1000) {  // 1000: Warmer.cs MinRestartItems
                 wm.threads = g_threads;
                 if (g_allowed == band && mb <= limit) g_allowed = g_threads, logf("warm: 1000 items done: %d workers again", g_threads);
@@ -3192,20 +3459,28 @@ static void warm_main() {
                 logf("warm: %zu state objects alive at the end (%zu parked, %zu built on), private memory %.0f MB; %llu released in %llu batches before",
                      g_parked.size(), g_parked.size() - kept, kept, private_mb(), g_released.load(), g_release_batches.load());
         }
+#ifdef SCSK_TEST_HOOKS
         if (wchar_t hang[4]; env(L"SCSKILLER_WARM_RELEASE_HANG", hang)) {
             std::lock_guard l(g_parkmx);
             g_parked.push_back((ID3D12StateObject*)(IUnknown*)&g_hang_so);
         }
+#endif
         // a Release that hangs in the driver (or a batch behind one) must not keep the warm from ending: watched by its
         // progress in 100 ms turns, as a pause suspends this process; what's left goes with the process exit.
         // Stopping, all of it does: releasing 17,933 state objects on AMD outlasted the 30 s the app gives a stop
-        std::thread rel([] { if (g_state != STOP) release_parked("end of the warm"); });
+        std::thread rel;
+        DetachOnUnwind keep_rel{rel};
+        try {
+            rel = std::thread([] { ours("a parked state objects' release", [] { if (g_state != STOP) release_parked("end of the warm"); }); });
+        } catch (...) {
+            threw("a parked state objects' release");  // not started: the process exit frees them
+        }
         uint64_t seen = g_released;
-        for (int idle = 0; WaitForSingleObject(rel.native_handle(), 100) == WAIT_TIMEOUT;)
+        for (int idle = 0; rel.joinable() && WaitForSingleObject(rel.native_handle(), 100) == WAIT_TIMEOUT;)
             if (g_released != seen) seen = g_released, idle = 0;
             else if (++idle * 100.0 > (g_state == STOP ? stuck_stop_ms : stuck_ms)) break;
-        if (WaitForSingleObject(rel.native_handle(), 0) == WAIT_OBJECT_0) rel.join();
-        else logf("warm: releasing the state objects left made no progress for %.0f s: the rest go with the process exit", (g_state == STOP ? stuck_stop_ms : stuck_ms) / 1000), rel.detach();
+        if (rel.joinable() && WaitForSingleObject(rel.native_handle(), 0) == WAIT_OBJECT_0) rel.join();
+        else if (rel.joinable()) logf("warm: releasing the state objects left made no progress for %.0f s: the rest go with the process exit", (g_state == STOP ? stuck_stop_ms : stuck_ms) / 1000), rel.detach();
     }
     drain_debug("end of warm");
     if (g_roundtrip) logf("warm: round trip: %llu same, %llu differ", g_roundtrip_ok.load(), g_roundtrip_bad.load());
@@ -3262,7 +3537,9 @@ static HRESULT remember_rs(HRESULT hr, const void* blob, SIZE_T n, void** pp, st
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE hk_rs(ID3D12Device* dev, UINT mask, const void* blob, SIZE_T n, REFIID riid, void** pp) {
-    return remember_rs(o_rs(dev, mask, blob, n, riid, pp), blob, n, pp);
+    const HRESULT hr = o_rs(dev, mask, blob, n, riid, pp);
+    ours("CreateRootSignature", [&] { remember_rs(hr, blob, n, pp); });
+    return hr;
 }
 
 static thread_local Hash t_asked;  // the key of the game's create in flight on this thread (zero: none, or not recordable)
@@ -3317,6 +3594,41 @@ enum { OBJ_SETPD = 4, OBJ_SETPDI = 5 };  // ID3D12Object, vtslots.cpp checks the
 static PFN_SetPD o_setpd;
 static PFN_SetPDI o_setpdi;
 
+#ifdef SCSK_TEST_HOOKS
+static std::atomic<uint64_t> g_dd_evicted, g_dd_waits, g_dd_wait_ns;
+// `selftest ddstress`: kept, evicted past the cap, hits, held, lock waits and their total ns
+extern "C" __declspec(dllexport) void WINAPI SCSKiller_TestDedupe(uint64_t out[6]) {
+    std::lock_guard l(g_ddmx);
+    out[0] = g_dd.size(), out[1] = g_dd_evicted, out[2] = g_dd_hits, out[3] = g_dd_held, out[4] = g_dd_waits, out[5] = g_dd_wait_ns;
+}
+static std::unique_lock<std::mutex> dd_lock() {
+    std::unique_lock l(g_ddmx, std::try_to_lock);
+    if (!l) {
+        auto t0 = std::chrono::steady_clock::now();
+        l.lock();
+        ++g_dd_waits, g_dd_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return l;
+}
+#else
+static std::unique_lock<std::mutex> dd_lock() { return std::unique_lock(g_ddmx); }
+#endif
+// under g_ddmx: all three entries, or none when one can't be allocated
+static void dd_keep(const Hash& k, ID3D12PipelineState* o) {
+    auto at = g_ddlru.insert(g_ddlru.end(), k);
+    try {
+        g_dd_obj[o] = k;
+        try {
+            g_dd[k] = {o, at};
+        } catch (...) {
+            g_dd_obj.erase(o);
+            throw;
+        }
+    } catch (...) {
+        g_ddlru.erase(at);
+        throw;
+    }
+}
 static void dd_drop(std::unordered_map<Hash, Dd, HashH>::iterator it, std::vector<ID3D12PipelineState*>& out) {
     out.push_back(it->second.o), g_dd_obj.erase(it->second.o), g_ddlru.erase(it->second.at), g_dd.erase(it);
 }
@@ -3324,21 +3636,130 @@ static void dd_flush() {
     std::vector<ID3D12PipelineState*> v;
     {
         std::lock_guard l(g_ddmx);
+        v.reserve(g_dd.size());  // a throw here leaves every one kept, none dropped unreleased
         while (!g_dd.empty()) dd_drop(g_dd.begin(), v);
     }
     for (auto* o : v) o->Release();  // outside the lock: a PSO's teardown is the driver's
 }
+
+// Under memory pressure the kept pipelines go and nothing is kept: at a commit limit NVIDIA's compiler ends the process
+// ("LLVM ERROR: out of memory"), and what dedupe keeps (593 MB measured at 4096 kept) brings that sooner. The headroom is
+// the commit still free under the limit that binds: the process's or the job's when the game's job has one, else the
+// system's. Never physical memory: what fails is a commit.
+constexpr uint64_t kDdPerKept = 180ull << 10;  // measured on NVIDIA 621: 62-178 KB per kept PSO, growing with shader size
+// measured on NVIDIA 621: a large compile on 32 threads commits up to 1.2 GB of its own, 1 GB of it within 3 s
+constexpr uint64_t kDdFloor = 1536ull << 20;
+static std::atomic<bool> g_dd_pressed;  // keeping stopped: read under g_ddmx by a create about to keep
+static std::atomic<uint64_t> g_dd_released, g_dd_presses;
+static std::atomic<uint64_t> g_dd_lowest{UINT64_MAX};  // the least free commit the watch has read
+static long long dd_lowest_mb() {
+    const uint64_t v = g_dd_lowest;
+    return v == UINT64_MAX ? -1 : (long long)(v >> 20);
+}
+static uint64_t g_dd_low, g_dd_high;  // stop below, resume after g_dd_calm_ms above
+static DWORD g_dd_poll_ms = 250, g_dd_calm_ms = 10000;
+#ifdef SCSK_TEST_HOOKS
+extern "C" __declspec(dllexport) void WINAPI SCSKiller_TestDedupePressure(uint64_t out[3]) {
+    out[0] = g_dd_released, out[1] = g_dd_presses, out[2] = g_dd_pressed;
+}
+#endif
+static uint64_t dd_headroom(bool& job) {
+    uint64_t free = UINT64_MAX;
+    job = false;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+    if (QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &li, sizeof li, nullptr)) {
+        const DWORD f = li.BasicLimitInformation.LimitFlags;
+        PROCESS_MEMORY_COUNTERS_EX pm{sizeof pm};
+        if ((f & JOB_OBJECT_LIMIT_PROCESS_MEMORY) && K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm))
+            free = li.ProcessMemoryLimit > pm.PrivateUsage ? li.ProcessMemoryLimit - pm.PrivateUsage : 0, job = true;
+        // measured: JobMemory here is the job's live commit charge, also with no violation, and falls when memory is freed
+        JOBOBJECT_LIMIT_VIOLATION_INFORMATION v{};
+        if ((f & JOB_OBJECT_LIMIT_JOB_MEMORY) && QueryInformationJobObject(nullptr, JobObjectLimitViolationInformation, &v, sizeof v, nullptr))
+            free = std::min<uint64_t>(free, li.JobMemoryLimit > v.JobMemory ? li.JobMemoryLimit - v.JobMemory : 0), job = true;
+    }
+    // ullAvailPageFile: the system's commit limit less its charge
+    if (MEMORYSTATUSEX ms{sizeof ms}; GlobalMemoryStatusEx(&ms) && ms.ullAvailPageFile < free) free = ms.ullAvailPageFile, job = false;
+    return free;
+}
+// Only our own reference goes: a holder keeps its object. In batches on the stack, nothing allocated.
+static size_t dd_release_all() {
+    size_t n = 0;
+    for (;;) {
+        ID3D12PipelineState* v[256];
+        size_t k = 0;
+        {
+            std::lock_guard l(g_ddmx);
+            for (; k < 256 && !g_dd.empty(); ++k) {
+                auto it = g_dd.begin();
+                v[k] = it->second.o, g_dd_obj.erase(v[k]), g_ddlru.erase(it->second.at), g_dd.erase(it);
+            }
+        }
+        for (size_t i = 0; i < k; ++i) v[i]->Release();  // outside the lock: a PSO's teardown is the driver's
+        n += k;
+        if (k < 256) return n;
+    }
+}
+// Keeping starts stopped (dd_create) until the watch's first read, taken at once.
+static void dd_watch() {
+    int calm = 0;
+    for (bool first = true;; first = false) try {
+        if (!first) Sleep(g_dd_poll_ms);
+        bool job;
+        const uint64_t free = dd_headroom(job);
+        if (free < g_dd_lowest) g_dd_lowest = free;
+        const bool stop = free < g_dd_low && (first || !g_dd_pressed);
+        if (first && !stop) g_dd_pressed = false;
+        if (stop) {
+            g_dd_pressed = true;  // before the release: a create that keeps after it sees this under g_ddmx
+            ++g_dd_presses, calm = 0;
+            const size_t n = dd_release_all();
+            g_dd_released += n;
+            logf("dedupe: %llu MB of commit left under the %s limit: %zu kept pipelines released, none kept until %llu MB stay free for %.0f s (lowest %llu MB)",
+                 free >> 20, job ? "job's" : "system's", n, g_dd_high >> 20, g_dd_calm_ms / 1000.0, g_dd_lowest >> 20);
+        } else if (!g_dd_pressed) continue;
+        else if (free < g_dd_high) calm = 0;
+        else if (++calm >= (int)(g_dd_calm_ms / g_dd_poll_ms)) {
+            g_dd_pressed = false;
+            logf("dedupe: %llu MB of commit free for %.0f s: keeping again (lowest %llu MB)", free >> 20, g_dd_calm_ms / 1000.0, g_dd_lowest >> 20);
+        }
+    } catch (...) {}  // logf's allocation: the watch goes on
+}
+// Once, at dedupe's first pipeline. Off when the watch can't run: nothing was kept, keeping waits for its first read.
+static void dd_watch_start() {
+    const uint64_t held = g_dd_cap * kDdPerKept;
+    g_dd_low = std::max(kDdFloor, 2 * held), g_dd_high = g_dd_low + held;
+#ifdef SCSK_TEST_HOOKS
+    // tests: SCSKILLER_TEST_DD_PRESSURE=<stop MB>,<resume MB>,<calm ms>,<poll ms>
+    if (wchar_t v[64]; env(L"SCSKILLER_TEST_DD_PRESSURE", v)) {
+        unsigned lo = 0, hi = 0, calm = 0, poll = 0;
+        if (swscanf_s(v, L"%u,%u,%u,%u", &lo, &hi, &calm, &poll) == 4 && lo && hi >= lo && poll && calm >= poll)
+            g_dd_low = (uint64_t)lo << 20, g_dd_high = (uint64_t)hi << 20, g_dd_calm_ms = calm, g_dd_poll_ms = poll;
+    }
+#endif
+    if (detached("dedupe's memory watch", dd_watch))
+        return logf("dedupe: kept pipelines go below %llu MB of free commit, keeping resumes above %llu MB", g_dd_low >> 20, g_dd_high >> 20);
+    g_dd_mode = 0;
+    logf("dedupe: off, its memory watch couldn't start");
+}
+
 static void dd_private(void* o, REFGUID g) {
     if (g == WKPDID_D3DDebugObjectName || g == WKPDID_D3DDebugObjectNameW) return;   // also when off: Aftermath turns it off with objects still kept
     {
         std::lock_guard l(g_ddmx);
         if (!g_dd_obj.count(o)) return;
     }
-    if (g_dd_mode.exchange(0) != 0) logf("dedupe: off, the game or a layer gave a pipeline private data");
+    const bool was = g_dd_mode.exchange(0) != 0;
     dd_flush();
+    if (was) logf("dedupe: off, the game or a layer gave a pipeline private data");
 }
-static HRESULT STDMETHODCALLTYPE hk_setpd(ID3D12Object* o, REFGUID g, UINT n, const void* p) { return dd_private(o, g), o_setpd(o, g, n, p); }
-static HRESULT STDMETHODCALLTYPE hk_setpdi(ID3D12Object* o, REFGUID g, const IUnknown* p) { return dd_private(o, g), o_setpdi(o, g, p); }
+static HRESULT STDMETHODCALLTYPE hk_setpd(ID3D12Object* o, REFGUID g, UINT n, const void* p) {
+    ours("SetPrivateData", [&] { dd_private(o, g); });
+    return o_setpd(o, g, n, p);
+}
+static HRESULT STDMETHODCALLTYPE hk_setpdi(ID3D12Object* o, REFGUID g, const IUnknown* p) {
+    ours("SetPrivateDataInterface", [&] { dd_private(o, g); });
+    return o_setpdi(o, g, p);
+}
 
 static bool dd_on() {
     static std::once_flag once;
@@ -3383,7 +3804,7 @@ template <class F> static HRESULT dd_create(ID3D12Device* dev, const Writer& w, 
     bool free = false;
     t_dd = 0;
     {
-        std::lock_guard l(g_ddmx);
+        auto l = dd_lock();
         if (auto it = g_dd.find(k); it != g_dd.end() && g_dd_mode != 0) {
             pin = it->second.o;
             // ours + this pin: no holder left, so it's never shared with one. Claimed here: a second hit counts this pin.
@@ -3399,9 +3820,10 @@ template <class F> static HRESULT dd_create(ID3D12Device* dev, const Writer& w, 
         if (!free) t_dd = 2, ++g_dd_held;
     }
     HRESULT hr = call();
+    std::vector<ID3D12PipelineState*> drop;
+    drop.reserve(2);  // before our reference: this one, or the one evicted, goes in without an allocation
     ID3D12PipelineState* o = nullptr;
     if (FAILED(hr) || !*pp || FAILED(((IUnknown*)*pp)->QueryInterface(IID_PPV_ARGS(&o)))) return hr;
-    std::vector<ID3D12PipelineState*> drop;
     // outside g_ddmx: these take the loader lock, and a device create holding it waits for g_ddmx (dd_flush)
     void** vt = *(void***)o;
     HMODULE m = nullptr;
@@ -3415,37 +3837,56 @@ template <class F> static HRESULT dd_create(ID3D12Device* dev, const Writer& w, 
         if ((core = base && !_wcsicmp(base + 1, L"D3D12Core.dll"))) sdk = (const UINT*)GetProcAddress(m, "D3D12SDKVersion");
     }
     int off = 0;  // 1 the runtime's SDK, 2 not D3D12Core's own or not hooked
+    bool watch = false;
     {
-        std::lock_guard l(g_ddmx);
+        auto l = dd_lock();
         if (!g_pso_vt && !g_dd_decided.exchange(true)) {
             // only D3D12Core's own pipelines: one count for the whole object, which the claim's AddRef reads
             // measured: games crash at their first pipelines with dedupe on the 620 runtime (dedupe=1 still forces it)
             const bool gated = sdk && *sdk >= 620 && g_dd_mode != 1;
             if (core && !gated) patch(vt, OBJ_SETPD, (void*)hk_setpd, o_setpd), patch(vt, OBJ_SETPDI, (void*)hk_setpdi, o_setpdi);
-            if (vt[OBJ_SETPD] == (void*)hk_setpd && vt[OBJ_SETPDI] == (void*)hk_setpdi) g_pso_vt = vt;
+            if (vt[OBJ_SETPD] == (void*)hk_setpd && vt[OBJ_SETPDI] == (void*)hk_setpdi) g_pso_vt = vt, watch = true, g_dd_pressed = true;
             else g_dd_mode = 0, off = gated ? 1 : 2;
         }
         // a holder still has the kept one, or another thread made the same at once: the first stays
-        if (!g_pso_vt || *(void***)o != g_pso_vt || g_dd_mode == 0 || g_dd.count(k)) drop.push_back(o);
-        else g_dd[k] = {o, g_ddlru.insert(g_ddlru.end(), k)}, g_dd_obj[o] = k;
-        while (g_dd.size() > g_dd_cap) dd_drop(g_dd.find(g_ddlru.front()), drop);
+        if (!g_pso_vt || *(void***)o != g_pso_vt || g_dd_mode == 0 || g_dd_pressed || g_dd.count(k)) drop.push_back(o);
+        else try {
+            dd_keep(k, o);
+        } catch (...) {
+            drop.push_back(o);  // no memory: not kept
+        }
+        while (g_dd.size() > g_dd_cap) {
+            dd_drop(g_dd.find(g_ddlru.front()), drop);
+#ifdef SCSK_TEST_HOOKS
+            ++g_dd_evicted;
+#endif
+        }
     }
     for (auto* x : drop) x->Release();
+    if (watch) dd_watch_start();
     if (off == 1) logf("dedupe: off, D3D12 runtime %s (SDK %u, %s): from SDK 620 games crash with it", file_version(m).c_str(), *sdk, shown(name).c_str());
     if (off == 2) logf("dedupe: off, the pipelines aren't D3D12Core's own or their private data methods couldn't be hooked");
     return hr;
 }
 
+template <class F> static HRESULT timed_in(ID3D12Device* dev, void** pp, Writer& w, F&& call, bool lib, const IID* riid);
 template <class F> static HRESULT timed_create(ID3D12Device* dev, void** pp, Writer& w, F&& call, bool lib = false, const IID* riid = nullptr) {
     if (t_in || !pp) return call();
+    struct Out {
+        ~Out() { t_in = false, t_asked = kZero; }
+    } out;
+    return shielded<HRESULT>("a pipeline create", [&](auto& once) { return timed_in(dev, pp, w, once, lib, riid); }, call);
+}
+template <class F> static HRESULT timed_in(ID3D12Device* dev, void** pp, Writer& w, F&& call, bool lib, const IID* riid) {
     t_in = true;
     on_first_pso(dev);
     t_below_ms = 0;
     t_asked = w.ok && !w.s.empty() ? key_of(w.tag, w.s) : kZero;
     auto t0 = std::chrono::steady_clock::now();
+#ifdef SCSK_TEST_HOOKS
     // tests: a create that takes this long, as a cold compile does on a GPU (WARP compiles in about a millisecond)
-    static const bool host = GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost") != nullptr;
-    if (wchar_t v[16]; host && env(L"SCSKILLER_TEST_CREATE_MS", v)) Sleep(_wtoi(v));
+    if (wchar_t v[16]; GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost") && env(L"SCSKILLER_TEST_CREATE_MS", v)) Sleep(_wtoi(v));
+#endif
     t_dd = 0;
     HRESULT hr = riid ? dd_create(dev, w, t_asked, *riid, pp, call) : call();
     const Hash k = t_asked;
@@ -3453,25 +3894,30 @@ template <class F> static HRESULT timed_create(ID3D12Device* dev, void** pp, Wri
     // a chained mod's create reaches hk_*_below, whose recording is ours, not the driver's: proxy_ms, not ms
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - t_below_ms;
     if (ms >= 10 && t_dd) ++(t_dd == 1 ? g_dd_hits_slow : g_dd_held_slow);
-    if (SUCCEEDED(hr)) note(w, ms, lib, std::chrono::duration<double, std::milli>(t0 - w.t0).count() + t_below_ms);
-    else if (!lib) create_failed(w, k, hr);  // a failed library load is a miss: the game creates it next
+    // caught here: past the create, a throw must not make the game's call run again (a dedupe hit's reference would leak)
+    ours("a pipeline create's record", [&] {
+        if (SUCCEEDED(hr)) note(w, ms, lib, std::chrono::duration<double, std::milli>(t0 - w.t0).count() + t_below_ms);
+        else if (!lib) create_failed(w, k, hr);  // a failed library load is a miss: the game creates it next
+    });
     t_in = false;
     return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE hk_gfx(ID3D12Device* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, REFIID riid, void** pp) {
     Writer w{'G'};
-    if (!t_in && pp) io_gfx(w, const_cast<D3D12_GRAPHICS_PIPELINE_STATE_DESC&>(*d)), w.cached_pso(d->CachedPSO);
+    if (!t_in && pp && !ours("CreateGraphicsPipelineState", [&] { io_gfx(w, const_cast<D3D12_GRAPHICS_PIPELINE_STATE_DESC&>(*d)), w.cached_pso(d->CachedPSO); }))
+        return o_gfx(dev, d, riid, pp);
     return timed_create(dev, pp, w, [&] { return o_gfx(dev, d, riid, pp); }, false, &riid);
 }
 static HRESULT STDMETHODCALLTYPE hk_cs(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, REFIID riid, void** pp) {
     Writer w{'C'};
-    if (!t_in && pp) io_cs(w, const_cast<D3D12_COMPUTE_PIPELINE_STATE_DESC&>(*d)), w.cached_pso(d->CachedPSO);
+    if (!t_in && pp && !ours("CreateComputePipelineState", [&] { io_cs(w, const_cast<D3D12_COMPUTE_PIPELINE_STATE_DESC&>(*d)), w.cached_pso(d->CachedPSO); }))
+        return o_cs(dev, d, riid, pp);
     return timed_create(dev, pp, w, [&] { return o_cs(dev, d, riid, pp); }, false, &riid);
 }
 static HRESULT STDMETHODCALLTYPE hk_stream(ID3D12Device2* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* d, REFIID riid, void** pp) {
     Writer w{'S'};
-    if (!t_in && pp) write_stream(w, *d);
+    if (!t_in && pp && !ours("CreatePipelineState", [&] { write_stream(w, *d); })) return o_stream(dev, d, riid, pp);
     return timed_create(dev, pp, w, [&] { return o_stream(dev, d, riid, pp); }, false, &riid);
 }
 
@@ -3486,16 +3932,16 @@ static void remember_so(const Writer& w, HRESULT hr, void** pp) {
 }
 static HRESULT STDMETHODCALLTYPE hk_cso(ID3D12Device5* dev, const D3D12_STATE_OBJECT_DESC* d, REFIID riid, void** pp) {
     Writer w{'R'};
-    if (!t_in && pp && d) write_so(w, *d);
+    if (!t_in && pp && d && !ours("CreateStateObject", [&] { write_so(w, *d); })) return o_cso(dev, d, riid, pp);
     HRESULT hr = timed_create(dev, pp, w, [&] { return o_cso(dev, d, riid, pp); });
-    remember_so(w, hr, pp);
+    ours("CreateStateObject", [&] { remember_so(w, hr, pp); });
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE hk_addso(ID3D12Device7* dev, const D3D12_STATE_OBJECT_DESC* d, ID3D12StateObject* base, REFIID riid, void** pp) {
     Writer w{'A'};
-    if (!t_in && pp && d) w.so_ref(base), write_so(w, *d);
+    if (!t_in && pp && d && !ours("AddToStateObject", [&] { w.so_ref(base), write_so(w, *d); })) return o_addso(dev, d, base, riid, pp);
     HRESULT hr = timed_create(dev, pp, w, [&] { return o_addso(dev, d, base, riid, pp); });
-    remember_so(w, hr, pp);
+    ours("AddToStateObject", [&] { remember_so(w, hr, pp); });
     return hr;
 }
 
@@ -3510,17 +3956,17 @@ template <class F> static HRESULT timed_load(ID3D12PipelineLibrary* lib, void** 
 }
 static HRESULT STDMETHODCALLTYPE hk_loadgfx(ID3D12PipelineLibrary* lib, LPCWSTR name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, REFIID riid, void** pp) {
     Writer w{'G'};
-    if (!t_in && pp) io_gfx(w, const_cast<D3D12_GRAPHICS_PIPELINE_STATE_DESC&>(*d));
+    if (!t_in && pp && !ours("LoadGraphicsPipeline", [&] { io_gfx(w, const_cast<D3D12_GRAPHICS_PIPELINE_STATE_DESC&>(*d)); })) return o_loadgfx(lib, name, d, riid, pp);
     return timed_load(lib, pp, w, [&] { return o_loadgfx(lib, name, d, riid, pp); });
 }
 static HRESULT STDMETHODCALLTYPE hk_loadcs(ID3D12PipelineLibrary* lib, LPCWSTR name, const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, REFIID riid, void** pp) {
     Writer w{'C'};
-    if (!t_in && pp) io_cs(w, const_cast<D3D12_COMPUTE_PIPELINE_STATE_DESC&>(*d));
+    if (!t_in && pp && !ours("LoadComputePipeline", [&] { io_cs(w, const_cast<D3D12_COMPUTE_PIPELINE_STATE_DESC&>(*d)); })) return o_loadcs(lib, name, d, riid, pp);
     return timed_load(lib, pp, w, [&] { return o_loadcs(lib, name, d, riid, pp); });
 }
 static HRESULT STDMETHODCALLTYPE hk_loadstream(ID3D12PipelineLibrary1* lib, LPCWSTR name, const D3D12_PIPELINE_STATE_STREAM_DESC* d, REFIID riid, void** pp) {
     Writer w{'S'};
-    if (!t_in && pp) write_stream(w, *d);
+    if (!t_in && pp && !ours("LoadPipeline", [&] { write_stream(w, *d); })) return o_loadstream(lib, name, d, riid, pp);
     return timed_load(lib, pp, w, [&] { return o_loadstream(lib, name, d, riid, pp); });
 }
 
@@ -3536,18 +3982,20 @@ template <class T> static void patch(void** vt, int slot, void* hook, T& orig) {
 
 static HRESULT STDMETHODCALLTYPE hk_createlib(ID3D12Device1* dev, const void* blob, SIZE_T n, REFIID riid, void** pp) {
     HRESULT hr = o_createlib(dev, blob, n, riid, pp);
-    logf("hook: game opened a pipeline library (%zu bytes) hr=0x%08x", (size_t)n, (unsigned)hr);
     ID3D12PipelineLibrary* lib;
     if (SUCCEEDED(hr) && pp && *pp && SUCCEEDED(((IUnknown*)*pp)->QueryInterface(IID_PPV_ARGS(&lib)))) {
-        std::lock_guard l(g_mx);
-        g_lib_dev[lib] = (ID3D12Device*)dev;  // same object: ID3D12Device1 derives from ID3D12Device
-        void** vt = *(void***)lib;
-        patch(vt, LIB_LOADGFX, (void*)hk_loadgfx, o_loadgfx);
-        patch(vt, LIB_LOADCS, (void*)hk_loadcs, o_loadcs);
-        ID3D12PipelineLibrary1* l1;
-        if (SUCCEEDED(lib->QueryInterface(IID_PPV_ARGS(&l1)))) patch(*(void***)l1, LIB_LOADSTREAM, (void*)hk_loadstream, o_loadstream), l1->Release();
+        ours("CreatePipelineLibrary", [&] {
+            std::lock_guard l(g_mx);
+            g_lib_dev[lib] = (ID3D12Device*)dev;  // same object: ID3D12Device1 derives from ID3D12Device
+            void** vt = *(void***)lib;
+            patch(vt, LIB_LOADGFX, (void*)hk_loadgfx, o_loadgfx);
+            patch(vt, LIB_LOADCS, (void*)hk_loadcs, o_loadcs);
+            ID3D12PipelineLibrary1* l1;
+            if (SUCCEEDED(lib->QueryInterface(IID_PPV_ARGS(&l1)))) patch(*(void***)l1, LIB_LOADSTREAM, (void*)hk_loadstream, o_loadstream), l1->Release();
+        });
         lib->Release();
     }
+    ours("CreatePipelineLibrary", [&] { logf("hook: game opened a pipeline library (%zu bytes) hr=0x%08x", (size_t)n, (unsigned)hr); });
     return hr;
 }
 
@@ -3853,9 +4301,13 @@ static int (*o_am_init)(int, int, uint32_t, void*);
 static int (*o_am_dumps)(int, uint32_t, uint32_t, void*, void*, void*, void*, void*);
 static int hk_am_init(int api, int version, uint32_t flags, void* dev) {
     int r = o_am_init(api, version, flags, dev);
-    if (api == 1) logf("aftermath: DX12_Initialize(version 0x%x, feature flags 0x%x) = 0x%x%s", version, flags, r, flags & 8 ? ": shader debug info (another driver cache key while crash dumps are on)" : "");
+    if (api == 1)
+        ours("GFSDK_Aftermath_DX12_Initialize", [&] {
+            logf("aftermath: DX12_Initialize(version 0x%x, feature flags 0x%x) = 0x%x%s", version, flags, r, flags & 8 ? ": shader debug info (another driver cache key while crash dumps are on)" : "");
+        });
     // measured (Galactic Racer, 0xa): with dedupe on, a recorded launch's pipelines missed the cache an Aftermath warm filled
-    if (api == 1 && r == 1 && (flags & 8) && g_dd_mode.exchange(0) != 0) logf("dedupe: off, the game initialized NVIDIA Aftermath");   // what it kept goes at the next device or exit: this may run under the loader lock
+    if (api == 1 && r == 1 && (flags & 8) && g_dd_mode.exchange(0) != 0)   // what it kept goes at the next device or exit: this may run under the loader lock
+        ours("GFSDK_Aftermath_DX12_Initialize", [] { logf("dedupe: off, the game initialized NVIDIA Aftermath"); });
     return r;
 }
 static uint32_t image_size(HMODULE m);
@@ -3883,7 +4335,9 @@ static uint8_t* am_init_of(HMODULE m) {
 }
 static int hk_am_dumps(int version, uint32_t apis, uint32_t flags, void* dump, void* debug_info, void* desc, void* marker, void* user) {
     int r = o_am_dumps(version, apis, flags, dump, debug_info, desc, marker, user);
-    logf("aftermath: EnableGpuCrashDumps(version 0x%x, apis 0x%x, flags 0x%x, shader debug info callback %s) = 0x%x", version, apis, flags, debug_info ? "set" : "none", r);
+    ours("GFSDK_Aftermath_EnableGpuCrashDumps", [&] {
+        logf("aftermath: EnableGpuCrashDumps(version 0x%x, apis 0x%x, flags 0x%x, shader debug info callback %s) = 0x%x", version, apis, flags, debug_info ? "set" : "none", r);
+    });
     return r;
 }
 // loading: Aftermath as it loads (on_dll, under the loader lock): no wait on g_hook_mx, no logf, exports read from the image
@@ -4005,18 +4459,20 @@ static int hk_ags_create(void* ctx, const void* cp, const AgsExtParams* ep, void
     // the device was created through the proxy's D3D12CreateDevice: admission is decided and the session opened (a call
     // already in here when admission took the hook out writes nothing)
     if (g_admission <= 0 || g_ags_refused) return r;
-    int version = g_ags_version ? g_ags_version() : 0;
-    unsigned ext = r == 0 ? ags_extensions(rp) : 0;
-    const char* registered = version >> 22 == 6 ? (ext & 1u << 3 ? "1" : "0") : "?";  // AGS 6: appRegistration
-    logf("ags: DX12_CreateDevice(app \"%s\", engine \"%s\", app version 0x%x, engine version 0x%x) = %d; AGS %d.%d.%d, app registration %s%s",
-         read ? ags_escape(app).c_str() : "?", read ? ags_escape(engine).c_str() : "?", av, ev, r, version >> 22, version >> 12 & 0x3FF, version & 0xFFF,
-         registered, read ? "" : "; the names couldn't be read");
-    if (r != 0 || !read || !*app || !g_wrote_session || !g_csv) return r;
-    std::string line = std::format("#ags,{},{:x},{:x},{},{}\n", registered, av, ev, ags_escape(app), ags_escape(engine));
-    // only a consecutive repeat is dropped: a game that registers A, then B, then A again holds A last, so all three go
-    static std::string& last = *new std::string;
-    std::lock_guard l(g_mx);
-    if (line != last) csv_line("%s", line.c_str()), last = line;
+    ours("agsDriverExtensionsDX12_CreateDevice", [&] {
+        int version = g_ags_version ? g_ags_version() : 0;
+        unsigned ext = r == 0 ? ags_extensions(rp) : 0;
+        const char* registered = version >> 22 == 6 ? (ext & 1u << 3 ? "1" : "0") : "?";  // AGS 6: appRegistration
+        logf("ags: DX12_CreateDevice(app \"%s\", engine \"%s\", app version 0x%x, engine version 0x%x) = %d; AGS %d.%d.%d, app registration %s%s",
+             read ? ags_escape(app).c_str() : "?", read ? ags_escape(engine).c_str() : "?", av, ev, r, version >> 22, version >> 12 & 0x3FF, version & 0xFFF,
+             registered, read ? "" : "; the names couldn't be read");
+        if (r != 0 || !read || !*app || !g_wrote_session || !g_csv) return;
+        std::string line = std::format("#ags,{},{:x},{:x},{},{}\n", registered, av, ev, ags_escape(app), ags_escape(engine));
+        // only a consecutive repeat is dropped: a game that registers A, then B, then A again holds A last, so all three go
+        static std::string& last = *new std::string;
+        std::lock_guard l(g_mx);
+        if (line != last) csv_line("%s", line.c_str()), last = line;
+    });
     return r;
 }
 
@@ -4054,6 +4510,15 @@ static bool stamp_cheap_ok() {
     const std::wstring file = config_path(g_dir);
     if (GetPrivateProfileStringW(L"scskiller", L"sig", L"", v, 64, file.c_str()) != 40) return false;
     auto number = [&](const wchar_t* key) { return GetPrivateProfileStringW(L"scskiller", key, L"", v, 32, file.c_str()) ? _wcstoui64(v, nullptr, 10) : 0; };
+    // a risk session's cfg is for one process: left behind, or beside another process of the exe, it opens nothing. Under Wine
+    // telling that needs files of its own (wine_bound), not under the loader lock
+    auto text = [&](const wchar_t* key) { return std::wstring(v, GetPrivateProfileStringW(L"scskiller", key, L"", v, 64, file.c_str())); };
+    if (!text(L"risk").empty() || !text(L"pid").empty()) {
+        FILETIME created, x1, x2, x3;
+        if (under_wine() || !GetProcessTimes(GetCurrentProcess(), &created, &x1, &x2, &x3) || text(L"pid") != std::to_wstring(GetCurrentProcessId())
+            || text(L"pid_time") != std::to_wstring((uint64_t)created.dwHighDateTime << 32 | created.dwLowDateTime))
+            return false;
+    }
     wchar_t exe[MAX_PATH];
     WIN32_FILE_ATTRIBUTE_DATA a;
     DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -4063,13 +4528,28 @@ static bool stamp_cheap_ok() {
     return anti_cheat_loaded().empty();   // never install where an anti-cheat client is already in the process
 }
 
+// early_look's answer, asked once a process, by the first of the load-time hooks that could go in. One it keeps out is said in
+// the log once admission opened it: a launch whose device never reaches this dll has none.
+static std::mutex& g_look_mx = *new std::mutex;
+static bool looked_ok(const char* hook, const char* lost = nullptr) {
+    if (g_admission > 0) return true;   // admission's own full check passed
+    static bool asked, said;
+    static const char* why;
+    std::lock_guard l(g_look_mx);
+    if (!asked) why = early_look(), asked = true;
+    if (why) g_nd_left = early_short(why);
+    if (why && (lost || !said)) ags_note(std::string(hook) + ": not hooked at load (" + why + ")" + (lost ? lost : "")), said = true;
+    return !why;
+}
+
 // Installed only at load, under the loader lock: the proxy's own load when the exe imports AGS, or the LDR LOADED callback
 // when AGS loads later. Idle, non-hot only (no padding is ever written for AGS). Only amd_ags_x64.dll, only the first one.
 static void pin_self();
 static void hook_ags(HMODULE m, bool idle) {
+    if (!m || g_ags_module || g_admission < 0 || g_ags_refused || !ags_cheap_ok() || !looked_ok("ags")) return;   // before the lock: the look takes its time
     std::unique_lock l(g_hook_mx, std::try_to_lock);
     if (!l.owns_lock()) return ags_note("ags: not hooked (another hook was being installed)");
-    if (!m || g_ags_module || g_admission < 0 || g_ags_refused || !ags_cheap_ok()) return;
+    if (g_ags_module || g_admission < 0 || g_ags_refused) return;
     HMODULE pinned;   // pin AGS (by an address in it) before reading or patching: it must not unload under us
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)m, &pinned)) return;
     uint32_t size = image_size(m);
@@ -4106,13 +4586,17 @@ static void ffx_loaded(const LdrString* name, HMODULE m);
 static void sl_load_hook(HMODULE m);
 static void CALLBACK on_dll(ULONG reason, const LdrNotification* d, void*) {
     if (reason != 1 || !d || !d->base || !d->base->buffer) return;  // LDR_DLL_NOTIFICATION_REASON_LOADED
-    if (d->base->length == 15 * sizeof(wchar_t) && !_wcsnicmp(d->base->buffer, L"amd_ags_x64.dll", 15)) {
-        if (g_ags_late) hook_ags((HMODULE)d->dll_base, true);
-    } else if (d->base->length == 27 * sizeof(wchar_t) && !_wcsnicmp(d->base->buffer, L"GFSDK_Aftermath_Lib.x64.dll", 27)) {
-        hook_aftermath((HMODULE)d->dll_base);
-    } else {
-        if (d->base->length == 17 * sizeof(wchar_t) && !_wcsnicmp(d->base->buffer, L"sl.interposer.dll", 17)) sl_load_hook((HMODULE)d->dll_base);
-        ffx_loaded(d->base, (HMODULE)d->dll_base);
+    try {  // under the loader lock: counted, never logged
+        if (d->base->length == 15 * sizeof(wchar_t) && !_wcsnicmp(d->base->buffer, L"amd_ags_x64.dll", 15)) {
+            if (g_ags_late) hook_ags((HMODULE)d->dll_base, true);
+        } else if (d->base->length == 27 * sizeof(wchar_t) && !_wcsnicmp(d->base->buffer, L"GFSDK_Aftermath_Lib.x64.dll", 27)) {
+            hook_aftermath((HMODULE)d->dll_base);
+        } else {
+            if (d->base->length == 17 * sizeof(wchar_t) && !_wcsnicmp(d->base->buffer, L"sl.interposer.dll", 17)) sl_load_hook((HMODULE)d->dll_base);
+            ffx_loaded(d->base, (HMODULE)d->dll_base);
+        }
+    } catch (...) {
+        ++g_unrecorded;
     }
 }
 // The dll-load notification, registered once: by ags_hooks at load, else by frame_hooks at the first device.
@@ -4135,8 +4619,12 @@ static void ags_hooks(bool static_load) {
     return;  // this dll is amd_ags_x64.dll: Wrap_AgsCreateDevice already stands in front of the game's AGS
 #endif
     if (g_api11 || g_warm || g_elsewhere || !ags_cheap_ok()) return;
+#ifdef SCSK_TEST_HOOKS
     // SCSKILLER_TEST_NO_LDR (selftest only): act as if registration failed, so the "install nothing" path is exercised
     bool noLdr = GetEnvironmentVariableW(L"SCSKILLER_TEST_NO_LDR", nullptr, 0) && GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost");
+#else
+    constexpr bool noLdr = false;
+#endif
     if (noLdr || !ldr_notify()) return ags_note("ags: not installed (no dll-load notification)");
     g_ags_late = true;
     // Only a static load (the exe imports AGS, so it's already loaded and still uninitialized) hooks the present module
@@ -4157,7 +4645,7 @@ static int hk_nv_slot(IUnknown* dev, uint32_t slot, uint32_t space) {
     int st = o_nv_slot(dev, slot, space);
     if (!st) g_nv_dev = slot | (uint64_t)space << 32;
     static std::atomic<int> logged;
-    if (++logged <= 5) logf("nvapi: SetNvShaderExtnSlotSpace(u%d, space %u) = %d", (int)slot, space, st);
+    if (++logged <= 5) ours("NvAPI_D3D12_SetNvShaderExtnSlotSpace", [&] { logf("nvapi: SetNvShaderExtnSlotSpace(u%d, space %u) = %d", (int)slot, space, st); });
     return st;
 }
 static int hk_nv_slot_thread(IUnknown* dev, uint32_t slot, uint32_t space) {
@@ -4171,16 +4659,18 @@ static int hk_nv_opts(ID3D12Device5* dev, const uint32_t* p) {  // NVAPI_D3D12_S
     // flags are read only from a struct the driver accepted and whose size holds them
     bool flags = !st && p && (p[0] & 0xFFFF) >= 8;
     if (flags) g_nv_opts = p[1];
-    static std::mutex& mx = *new std::mutex;
-    static auto& seen = *new std::set<std::tuple<uint32_t, uint32_t, int>>;
-    std::tuple<uint32_t, uint32_t, int> call{p ? p[0] : 0, flags ? p[1] : 0, st};
-    bool fresh;
-    {
-        std::lock_guard l(mx);
-        fresh = seen.insert(call).second;
-    }
-    if (fresh) logf("nvapi: SetCreatePipelineStateOptions(struct version 0x%08x, flags %s) = %d", std::get<0>(call),
-                    flags ? ("0x" + std::format("{:x}", std::get<1>(call))).c_str() : "not read", st);
+    ours("NvAPI_D3D12_SetCreatePipelineStateOptions", [&] {
+        static std::mutex& mx = *new std::mutex;
+        static auto& seen = *new std::set<std::tuple<uint32_t, uint32_t, int>>;
+        std::tuple<uint32_t, uint32_t, int> call{p ? p[0] : 0, flags ? p[1] : 0, st};
+        bool fresh;
+        {
+            std::lock_guard l(mx);
+            fresh = seen.insert(call).second;
+        }
+        if (fresh) logf("nvapi: SetCreatePipelineStateOptions(struct version 0x%08x, flags %s) = %d", std::get<0>(call),
+                        flags ? ("0x" + std::format("{:x}", std::get<1>(call))).c_str() : "not read", st);
+    });
     return st;
 }
 static void nv_pso_ext(Writer& w, uint32_t n, const NvPsoExt* const* e) {
@@ -4191,28 +4681,32 @@ static void nv_pso_ext(Writer& w, uint32_t n, const NvPsoExt* const* e) {
 }
 static int hk_nv_gfx(ID3D12Device* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, uint32_t n, const NvPsoExt* const* e, ID3D12PipelineState** pp) {
     Writer w{'G'};
-    if (!t_in && pp && d) io_gfx(w, const_cast<D3D12_GRAPHICS_PIPELINE_STATE_DESC&>(*d)), nv_pso_ext(w, n, e);
+    if (!t_in && pp && d && !ours("NvAPI_D3D12_CreateGraphicsPipelineState", [&] { io_gfx(w, const_cast<D3D12_GRAPHICS_PIPELINE_STATE_DESC&>(*d)), nv_pso_ext(w, n, e); }))
+        return o_nv_gfx(dev, d, n, e, pp);
     int st = 0;
     timed_create(dev, (void**)pp, w, [&] { return (st = o_nv_gfx(dev, d, n, e, pp)) ? E_FAIL : S_OK; });
     return st;
 }
 static int hk_nv_cs(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, uint32_t n, const NvPsoExt* const* e, ID3D12PipelineState** pp) {
     Writer w{'C'};
-    if (!t_in && pp && d) io_cs(w, const_cast<D3D12_COMPUTE_PIPELINE_STATE_DESC&>(*d)), nv_pso_ext(w, n, e);
+    if (!t_in && pp && d && !ours("NvAPI_D3D12_CreateComputePipelineState", [&] { io_cs(w, const_cast<D3D12_COMPUTE_PIPELINE_STATE_DESC&>(*d)), nv_pso_ext(w, n, e); }))
+        return o_nv_cs(dev, d, n, e, pp);
     int st = 0;
     timed_create(dev, (void**)pp, w, [&] { return (st = o_nv_cs(dev, d, n, e, pp)) ? E_FAIL : S_OK; });
     return st;
 }
 static void* hk_nv_qi(uint32_t id) {  // which NVAPI functions the process uses, once each: the log says what else it may set
     void* p = o_nv_qi(id);
-    static std::mutex& mx = *new std::mutex;
-    static auto& seen = *new std::unordered_set<uint32_t>;
-    bool fresh;
-    {
-        std::lock_guard l(mx);
-        fresh = seen.insert(id).second;
-    }
-    if (fresh) logf("nvapi: function 0x%08X resolved%s", id, p ? "" : " (not in this driver)");
+    ours("nvapi_QueryInterface", [&] {
+        static std::mutex& mx = *new std::mutex;
+        static auto& seen = *new std::unordered_set<uint32_t>;
+        bool fresh;
+        {
+            std::lock_guard l(mx);
+            fresh = seen.insert(id).second;
+        }
+        if (fresh) logf("nvapi: function 0x%08X resolved%s", id, p ? "" : " (not in this driver)");
+    });
     return p;
 }
 
@@ -4253,53 +4747,60 @@ static uint64_t g_changed;
 
 template <class F> static HRESULT below(Writer& w, void** pp, F&& call) {
     if (t_below || t_replay || !pp) return call();
+    struct Out {
+        ~Out() { t_below = false; }
+    } out;
     std::deque<std::string> own;  // a mod may free its replacement shader once the create returns
-    {
-        std::lock_guard l(g_mx);
-        for (auto& [h, b] : w.blobs)
-            if (!g_blobs_on_disk.count(h)) b = own.emplace_back(b);
-    }
-    t_below = true;
-    auto a = std::chrono::steady_clock::now();
-    HRESULT hr = call();
-    auto b = std::chrono::steady_clock::now();
-    t_below = false;
-    if (SUCCEEDED(hr) && w.ok && !w.s.empty()) {
-        Hash k = key_of(w.tag, w.s);
-        std::lock_guard l(g_mx);
-        store(w, k);
-        if (k != t_asked && g_db && (g_keys.count(k) || imported(k))) {  // imported: an earlier recorder's, without its 'W'
-            std::string c(40, '\0');
-            memcpy(c.data(), k.data(), 20), memcpy(c.data() + 20, t_asked.data(), 20);
-            if (fresh(g_keys, key_of('W', c))) {
-                if (++g_changed <= 5) logf("below: the layer changed a create (%s)", t_asked == kZero ? "its own" : "the game's");
-                put('W', c.data(), c.size()), db_check();
+    return shielded<HRESULT>("a layer's pipeline create", [&](auto& once) {
+        {
+            std::lock_guard l(g_mx);
+            for (auto& [h, b] : w.blobs)
+                if (!g_blobs_on_disk.count(h)) b = own.emplace_back(b);
+        }
+        t_below = true;
+        auto a = std::chrono::steady_clock::now();
+        HRESULT hr = once();
+        auto b = std::chrono::steady_clock::now();
+        t_below = false;
+        if (SUCCEEDED(hr) && w.ok && !w.s.empty()) {
+            Hash k = key_of(w.tag, w.s);
+            std::lock_guard l(g_mx);
+            store(w, k);
+            if (k != t_asked && g_db && (g_keys.count(k) || imported(k))) {  // imported: an earlier recorder's, without its 'W'
+                std::string c(40, '\0');
+                memcpy(c.data(), k.data(), 20), memcpy(c.data() + 20, t_asked.data(), 20);
+                if (fresh(g_keys, key_of('W', c))) {
+                    if (++g_changed <= 5) logf("below: the layer changed a create (%s)", t_asked == kZero ? "its own" : "the game's");
+                    put('W', c.data(), c.size()), db_check();
+                }
             }
         }
-    }
-    t_below_ms += std::chrono::duration<double, std::milli>(a - w.t0 + (std::chrono::steady_clock::now() - b)).count();
-    return hr;
+        t_below_ms += std::chrono::duration<double, std::milli>(a - w.t0 + (std::chrono::steady_clock::now() - b)).count();
+        return hr;
+    }, call);
 }
 static HRESULT STDMETHODCALLTYPE hk_gfx_below(ID3D12Device* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d, REFIID riid, void** pp) {
     Writer w{'G'};
     w.below = true;
-    if (!t_below && !t_replay && pp && d) io_gfx(w, const_cast<D3D12_GRAPHICS_PIPELINE_STATE_DESC&>(*d));
+    if (!t_below && !t_replay && pp && d && !ours("CreateGraphicsPipelineState", [&] { io_gfx(w, const_cast<D3D12_GRAPHICS_PIPELINE_STATE_DESC&>(*d)); })) return b_gfx(dev, d, riid, pp);
     return below(w, pp, [&] { return b_gfx(dev, d, riid, pp); });
 }
 static HRESULT STDMETHODCALLTYPE hk_cs_below(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC* d, REFIID riid, void** pp) {
     Writer w{'C'};
     w.below = true;
-    if (!t_below && !t_replay && pp && d) io_cs(w, const_cast<D3D12_COMPUTE_PIPELINE_STATE_DESC&>(*d));
+    if (!t_below && !t_replay && pp && d && !ours("CreateComputePipelineState", [&] { io_cs(w, const_cast<D3D12_COMPUTE_PIPELINE_STATE_DESC&>(*d)); })) return b_cs(dev, d, riid, pp);
     return below(w, pp, [&] { return b_cs(dev, d, riid, pp); });
 }
 static HRESULT STDMETHODCALLTYPE hk_stream_below(ID3D12Device2* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* d, REFIID riid, void** pp) {
     Writer w{'S'};
     w.below = true;
-    if (!t_below && !t_replay && pp && d) write_stream(w, *d);
+    if (!t_below && !t_replay && pp && d && !ours("CreatePipelineState", [&] { write_stream(w, *d); })) return b_stream(dev, d, riid, pp);
     return below(w, pp, [&] { return b_stream(dev, d, riid, pp); });
 }
 static HRESULT STDMETHODCALLTYPE hk_rs_below(ID3D12Device* dev, UINT mask, const void* blob, SIZE_T n, REFIID riid, void** pp) {
-    return remember_rs(b_rs(dev, mask, blob, n, riid, pp), blob, n, pp, g_rs_below_of);
+    const HRESULT hr = b_rs(dev, mask, blob, n, riid, pp);
+    ours("CreateRootSignature", [&] { remember_rs(hr, blob, n, pp, g_rs_below_of); });
+    return hr;
 }
 
 static void hook_below(ID3D12Device* dev, const char* layer) {
@@ -4364,6 +4865,7 @@ static void* sc_orig(void* sc, std::atomic<void*> ScVt::*slot) {
 
 static std::mutex g_fmx;
 static std::vector<FrameAt> g_fq;  // under g_fmx: presents not yet written
+static std::atomic<bool> g_fq_off;  // no frame writer: presents queue nothing
 static std::atomic<int64_t> g_hook_ticks, g_hook_max;  // the hooks' own QPC ticks, for the log
 static std::atomic<uint64_t> g_presents;
 // Nesting depth: only the outermost present of a thread is a frame. Frame generation's swap chain has its own: FSR 3
@@ -4708,20 +5210,25 @@ static HRESULT present_in(HRESULT (*body)(void*), void* call, int& depth) {
 static bool g_entry;  // Present is hooked at dxgi's entry (entry_hooks): no slot of a dxgi vtable is ever ours
 // dxgi's entry draws the panel once frame generation took the slots back (entry_hooks with Signal): never its swap chains
 static bool g_entry_draws;
+template <class F> static HRESULT timed_present_in(void* sc, UINT flags, F&& call, bool game, int depth);
 template <class F> static HRESULT timed_present(void* sc, UINT flags, F&& call, bool game = false) {
-    LARGE_INTEGER a, b, c, t;
-    QueryPerformanceCounter(&a);
     int& depth = game ? t_fg_present : t_present;
     using Call = std::remove_reference_t<F>;
-    HRESULT (*body)(void*) = [](void* p) { return (*(Call*)p)(); };
-    if (depth || (flags & DXGI_PRESENT_TEST)) return present_in(body, (void*)&call, depth);
+    auto deep = [&] { return present_in([](void* p) { return (*(Call*)p)(); }, (void*)&call, depth); };
+    return shielded<HRESULT>("Present", [&](auto& once) { return timed_present_in(sc, flags, once, game, depth); }, deep);
+}
+// call: the original one level deeper (present_in)
+template <class F> static HRESULT timed_present_in(void* sc, UINT flags, F&& call, bool game, int depth) {
+    LARGE_INTEGER a, b, c, t;
+    QueryPerformanceCounter(&a);
+    if (depth || (flags & DXGI_PRESENT_TEST)) return call();
     bool feeds = game;
     if (game) {
         g_ov_game.store(true, std::memory_order_relaxed);
         if (!g_entry && !g_entry_draws) overlay_present(sc);  // the game's frame, before frame generation takes it
     } else feeds = overlay_present(sc) && !g_ov_game.load(std::memory_order_relaxed);
     QueryPerformanceCounter(&b);
-    HRESULT hr = present_in(body, (void*)&call, depth);
+    HRESULT hr = call();
     QueryPerformanceCounter(&c);
     trav::frame(now_ms());
     if (feeds && g_ovc.on && SUCCEEDED(hr)) g_ovfeed.push(now_ms());
@@ -4731,7 +5238,7 @@ template <class F> static HRESULT timed_present(void* sc, UINT flags, F&& call, 
         // taken under the lock so two threads' frames queue in the order they returned
         std::lock_guard l(g_fmx);
         QueryPerformanceCounter(&t);
-        if (SUCCEEDED(hr)) g_fq.push_back({t.QuadPart, sc, game});
+        if (SUCCEEDED(hr) && !g_fq_off.load(std::memory_order_relaxed)) g_fq.push_back({t.QuadPart, sc, game});
     }
     LARGE_INTEGER d;
     QueryPerformanceCounter(&d);
@@ -4743,7 +5250,7 @@ template <class F> static HRESULT timed_present(void* sc, UINT flags, F&& call, 
 // The panel only: frame generation's frames are timed elsewhere.
 template <class F> static HRESULT drawn_present(void* sc, UINT flags, F&& call, int& depth = t_present) {
     using Call = std::remove_reference_t<F>;
-    if (!depth && !(flags & DXGI_PRESENT_TEST)) overlay_present(sc);
+    if (!depth && !(flags & DXGI_PRESENT_TEST)) ours("Present", [&] { overlay_present(sc); });
     return present_in([](void* p) { return (*(Call*)p)(); }, (void*)&call, depth);
 }
 static std::atomic<bool> g_fg_off;  // set under g_mx: frame generation made its swap chain, dxgi's slots are never hooked again
@@ -4753,18 +5260,19 @@ static void fg_late_present(void* sc, void* caller, const char* api);
 // present fails instead of the stack overflowing.
 static HRESULT present_cut(const char* api) {
     static std::atomic<bool> logged;
-    if (!logged.exchange(true)) logf("frames: %s 64 deep on thread %lu: refused (DXGI_ERROR_INVALID_CALL), the hooks call each other", api, GetCurrentThreadId());
+    if (!logged.exchange(true))
+        ours("Present", [&] { logf("frames: %s 64 deep on thread %lu: refused (DXGI_ERROR_INVALID_CALL), the hooks call each other", api, GetCurrentThreadId()); });
     return DXGI_ERROR_INVALID_CALL;
 }
 static HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     if (t_present >= 63) return present_cut("Present");
-    if (g_fg_off.load(std::memory_order_relaxed)) fg_late_present(sc, _ReturnAddress(), "Present");
+    if (g_fg_off.load(std::memory_order_relaxed)) ours("Present", [&, at = _ReturnAddress()] { fg_late_present(sc, at, "Present"); });
     auto o = (PFN_Present)sc_orig(sc, &ScVt::present);
     return timed_present(sc, flags, [&] { return o(sc, sync, flags); });
 }
 static HRESULT STDMETHODCALLTYPE hk_present1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* p) {
     if (t_present >= 63) return present_cut("Present1");
-    if (g_fg_off.load(std::memory_order_relaxed)) fg_late_present(sc, _ReturnAddress(), "Present1");
+    if (g_fg_off.load(std::memory_order_relaxed)) ours("Present1", [&, at = _ReturnAddress()] { fg_late_present(sc, at, "Present1"); });
     auto o = (PFN_Present1)sc_orig(sc, &ScVt::present1);
     return timed_present(sc, flags, [&] { return o(sc, sync, flags, p); });
 }
@@ -4860,9 +5368,11 @@ static HRESULT setcs_by(IDXGISwapChain3* sc, DXGI_COLOR_SPACE_TYPE cs, PFN_SetCs
     t_setcs = false;
     if (const int v = cs; SUCCEEDED(hr)) sc->SetPrivateData(kOvCs, sizeof v, &v);
     if (u && SUCCEEDED(hr) && ((OvChain*)u)->cs.exchange(cs) != (int)cs)
-        logf("overlay: swap chain %p colour space %d%s", (void*)sc, (int)cs,
-             cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? " (SDR)" : cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? " (HDR10)"
-             : cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ? " (scRGB)" : ": not drawn");
+        ours("SetColorSpace1", [&] {
+            logf("overlay: swap chain %p colour space %d%s", (void*)sc, (int)cs,
+                 cs == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ? " (SDR)" : cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? " (HDR10)"
+                 : cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 ? " (scRGB)" : ": not drawn");
+        });
     if (u) u->Release();
     return hr;
 }
@@ -4959,7 +5469,19 @@ static void overlay_attach(IUnknown* dev, IUnknown* p, bool fg = false, uint32_t
         if (queue) queue->Release();
         return logf("overlay: swap chain %p (format %u) not drawn: %s", (void*)p, (unsigned)sd.BufferDesc.Format, why);
     }
-    auto* c = new OvChain;
+    OvChain* c;
+    try {
+        c = new OvChain;
+    } catch (...) {
+        queue->Release();
+        throw;
+    }
+    struct Drop {
+        OvChain* c;
+        ~Drop() {
+            if (c) c->Release();
+        }
+    } drop{c};
     c->queue = queue;  // its reference: the OvChain signals on it as it goes
     c->proof = proof;
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_UPLOAD};
@@ -4975,7 +5497,7 @@ static void overlay_attach(IUnknown* dev, IUnknown* p, bool fg = false, uint32_t
             for (auto& l : region)
                 if (SUCCEEDED(hr)) what = "CreateCommandList", hr = c->make(l);
     if (SUCCEEDED(hr)) what = "SetPrivateDataInterface", hr = overlay_chain(p, c);
-    c->Release();
+    drop.c = nullptr, c->Release();
     if (FAILED(hr)) return overlay_off(what, hr);
     logf("overlay: swap chain %p %ux%u format %u on queue \"%s\": drawn on", (void*)p, sd.BufferDesc.Width, sd.BufferDesc.Height,
          (unsigned)sd.BufferDesc.Format, shown(q).c_str());
@@ -5017,6 +5539,7 @@ struct ScArgs {
     void *window, *caller;
     uint32_t n;  // the process's nth create
     bool loud, outer_loud;  // this create's line is written; the create it is nested in, the same
+    mutable bool depth = false, counted = false;  // creating() took t_sc_depth, g_creating: still to give back
 };
 static ScArgs sc_args(const char* api, const DXGI_SWAP_CHAIN_DESC* d, void* caller) {
     if (!d) return {api, 0, 0, 0, 0, 0, 0, nullptr, caller};
@@ -5101,17 +5624,18 @@ static std::string code_at(const void* p) {
 // without calling the original, so a cycle of hooks fails the create instead of overflowing the stack. True: refuse it.
 static std::atomic<bool> g_sc_traced, g_sc_cut;
 static bool sc_cycle(const char* api, void** vt, int slot, const void* orig, const void* caller) {
-    if (t_sc_depth == 2 && !g_sc_traced.exchange(true)) {
-        void* frames[24];
-        USHORT n = CaptureStackBackTrace(0, 24, frames, nullptr);
-        std::string stack;
-        for (USHORT i = 0; i < n; ++i) stack += (i ? " < " : "") + code_at(frames[i]);
-        logf("frames: %s 3 deep on thread %lu: calls its original %p (%s), the slot holds %s, called from %s", api, GetCurrentThreadId(), orig,
-             code_at(orig).c_str(), vt[slot] == orig ? "that original" : code_at(vt[slot]).c_str(), code_at(caller).c_str());
-        logf("frames: %s 3 deep, stack: %s", api, stack.c_str());
-    }
+    if (t_sc_depth == 2 && !g_sc_traced.exchange(true))
+        ours(api, [&] {
+            void* frames[24];
+            USHORT n = CaptureStackBackTrace(0, 24, frames, nullptr);
+            std::string stack;
+            for (USHORT i = 0; i < n; ++i) stack += (i ? " < " : "") + code_at(frames[i]);
+            logf("frames: %s 3 deep on thread %lu: calls its original %p (%s), the slot holds %s, called from %s", api, GetCurrentThreadId(), orig,
+                 code_at(orig).c_str(), vt[slot] == orig ? "that original" : code_at(vt[slot]).c_str(), code_at(caller).c_str());
+            logf("frames: %s 3 deep, stack: %s", api, stack.c_str());
+        });
     if (t_sc_depth < 63) return false;
-    if (!g_sc_cut.exchange(true)) logf("frames: %s 64 deep on thread %lu: refused (DXGI_ERROR_INVALID_CALL), the hooks call each other", api, GetCurrentThreadId());
+    if (!g_sc_cut.exchange(true)) ours(api, [&] { logf("frames: %s 64 deep on thread %lu: refused (DXGI_ERROR_INVALID_CALL), the hooks call each other", api, GetCurrentThreadId()); });
     return true;
 }
 static void fg_off_now(bool timed);
@@ -5139,7 +5663,7 @@ static void sl_upgraded(IUnknown* p, const char* from, IUnknown* dev = nullptr);
 static std::atomic<bool> g_sl_on, g_dlssg_seen;
 static void creating(IUnknown* dev, ScArgs& a) {
     a.n = ++g_sc_creates;
-    ++t_sc_depth;
+    ++t_sc_depth, a.depth = true;
     a.outer_loud = t_sc_loud;
     t_sc_loud = a.loud = sc_logged(a.n);
     if (t_sc_loud) sc_line(dev, a, "");
@@ -5156,6 +5680,7 @@ static void creating(IUnknown* dev, ScArgs& a) {
     {
         std::lock_guard l(g_mx);
         if (!g_creating++) swap_slots(false);
+        a.counted = true;
         if (!(fg || sl_fg) || g_fg_off) return;
         if (sl_fg) g_sl_fg = true;
         if (sl_fg && (slm || (!sl_timed && o_sl_getfn && o_sl_consts))) {  // markers win over the proxy: nothing counted twice
@@ -5254,10 +5779,10 @@ static void fg_attach(IUnknown* chain, IUnknown* q) {
     IDXGIObject* o = nullptr;
     if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&o)))) ov_replace(o, nullptr), o->Release();
     IUnknown* n = sl_base(q);  // a layer's queue would take only its own command lists
+    Releases hold_n{n};
     const char* why = !n ? "no queue" : !d3d12_own(n) ? "its queue is a layer's" : !same_device(n, chain) ? "its queue is another device's" : nullptr;
     if (why) logf("overlay: frame generation swap chain %p not drawn: %s", (void*)chain, why);
     else overlay_attach(n, chain, true);
-    if (n) n->Release();
 }
 // A failure the log has shown: one line each, the rest only counted.
 using ScFail = std::tuple<const char*, HRESULT, UINT, UINT, UINT, UINT>;
@@ -5307,12 +5832,14 @@ static void hook_swapchain(HRESULT hr, void* p, IUnknown* dev = nullptr, const S
     bool fresh = false, outer_loud = t_sc_loud, under = false;
     if (!a) t_sc_loud = sc_logged(++g_sc11);
     bool forwarded = false;
-    IUnknown* n = SUCCEEDED(hr) && p ? native_of((IUnknown*)p, forwarded) : nullptr;
+    IUnknown* n = nullptr;
+    Releases hold_n{n};
+    n = SUCCEEDED(hr) && p ? native_of((IUnknown*)p, forwarded) : nullptr;
     if (n && n != p) sl_upgraded((IUnknown*)p, "a create");
     if (a && SUCCEEDED(hr) && p && sc_hwnd(*a) && sc_window_prop()) SetPropW((HWND)a->window, sc_window_prop(), (HANDLE)1);
     {
         std::lock_guard l(g_mx);
-        if (a && g_creating && !--g_creating && !g_ffx_in) swap_slots(true);
+        if (a && a->counted && (a->counted = false, g_creating) && !--g_creating && !g_ffx_in) swap_slots(true);
         if (FAILED(hr) && a) {
             ScFail k{a->api, hr, a->format, a->buffers, a->effect, a->flags};
             fresh = g_nscfail < (int)std::size(g_scfail) && std::find(g_scfail, g_scfail + g_nscfail, k) == g_scfail + g_nscfail;
@@ -5344,6 +5871,7 @@ static void hook_swapchain(HRESULT hr, void* p, IUnknown* dev = nullptr, const S
         // the panel's lists go on the native queue, not a proxy of it: Streamline's wraps it, ReShade's leads to it. D3D11:
         // none, the swap chain's own device.
         IUnknown* q = nullptr;
+        Releases hold_q{q};
         if (!forwarded) q = sl_base(dev);
         else if (!g_api11 && dev && (q = through(dev, __uuidof(ID3D12CommandQueue)))) {
             ID3D12Device *qd = nullptr, *sd = nullptr;
@@ -5355,8 +5883,6 @@ static void hook_swapchain(HRESULT hr, void* p, IUnknown* dev = nullptr, const S
         // Streamline's proxy back: the game's create, drawn through the proxy under frame generation, unless dxgi's entry draws
         // (n may then be frame generation's own swap chain on its own queue)
         overlay_attach(q, n, n != p && !forwarded && !g_entry_draws);
-        if (q) q->Release();
-        n->Release();
     }
     if (under && !loader_lock_held()) sc_under(fac, dev, (IUnknown*)p);
     if (!a) {
@@ -5369,7 +5895,7 @@ static void hook_swapchain(HRESULT hr, void* p, IUnknown* dev = nullptr, const S
         snprintf(r, sizeof r, " failed 0x%08x", (unsigned)hr);
         if (fresh) sc_line(dev, *a, r);
     }
-    --t_sc_depth;
+    if (a->depth) a->depth = false, --t_sc_depth;
     t_sc_loud = a->outer_loud;
 }
 static HRESULT STDMETHODCALLTYPE hk_fg_present(IDXGISwapChain* sc, UINT sync, UINT flags);
@@ -5477,50 +6003,63 @@ static void fg_made_in(HRESULT hr, void* p, IUnknown* dev, const void* caller) {
     bool timed = false;
     if (!g_slm && SUCCEEDED(hr) && p) {  // Streamline's markers: nothing else times
         IUnknown* n = sl_base((IUnknown*)p);
+        Releases hold_n{n};
         IUnknown* c = n != p && fg_chain(n) ? n : fg_chain((IUnknown*)p) ? (IUnknown*)p : nullptr;
         if ((timed = c)) fg_attach(c, dev);
-        n->Release();
     }
     if (!t_fg_said) return;
     t_fg_said = false;
     std::lock_guard l(g_mx);
     fg_said(timed);
 }
-static HRESULT STDMETHODCALLTYPE hk_createsc(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* d, IDXGISwapChain** pp) {
+// What creating() took and hook_swapchain() didn't give back, given back when either threw
+struct ScUndo {
+    std::optional<ScArgs>& a;
+    ~ScUndo() {
+        if (!a) return;
+        if (a->counted) try {
+                std::lock_guard l(g_mx);
+                a->counted = false;
+                if (g_creating && !--g_creating && !g_ffx_in) swap_slots(true);
+            } catch (...) {
+            }
+        if (a->depth) a->depth = false, --t_sc_depth, t_sc_loud = a->outer_loud;
+    }
+};static HRESULT STDMETHODCALLTYPE hk_createsc(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* d, IDXGISwapChain** pp) {
     if (sc_cycle("CreateSwapChain", *(void***)f, SLOT_CREATESC, (void*)o_createsc, _ReturnAddress())) return DXGI_ERROR_INVALID_CALL;
-    ScArgs a = sc_args("CreateSwapChain", d, _ReturnAddress());
-    creating(dev, a);
+    std::optional<ScArgs> a;
+    ScUndo undo{a};
+    if (!ours("CreateSwapChain", [&, at = _ReturnAddress()] { a.emplace(sc_args("CreateSwapChain", d, at)), creating(dev, *a); })) return o_createsc(f, dev, d, pp);
     HRESULT hr = o_createsc(f, dev, d, pp);
-    hook_swapchain(hr, pp ? *pp : nullptr, dev, &a, f);
-    fg_made_in(hr, pp ? *pp : nullptr, dev, a.caller);
+    ours("CreateSwapChain", [&] { hook_swapchain(hr, pp ? *pp : nullptr, dev, &*a, f), fg_made_in(hr, pp ? *pp : nullptr, dev, a->caller); });
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE hk_createsc_hwnd(IDXGIFactory2* f, IUnknown* dev, HWND w, const DXGI_SWAP_CHAIN_DESC1* d,
                                                   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* o, IDXGISwapChain1** pp) {
     if (sc_cycle("CreateSwapChainForHwnd", *(void***)f, SLOT_CREATESC_HWND, (void*)o_createsc_hwnd, _ReturnAddress())) return DXGI_ERROR_INVALID_CALL;
-    ScArgs a = sc_args("CreateSwapChainForHwnd", d, w, _ReturnAddress());
-    creating(dev, a);
+    std::optional<ScArgs> a;
+    ScUndo undo{a};
+    if (!ours("CreateSwapChainForHwnd", [&, at = _ReturnAddress()] { a.emplace(sc_args("CreateSwapChainForHwnd", d, w, at)), creating(dev, *a); })) return o_createsc_hwnd(f, dev, w, d, fs, o, pp);
     HRESULT hr = o_createsc_hwnd(f, dev, w, d, fs, o, pp);
-    hook_swapchain(hr, pp ? *pp : nullptr, dev, &a, f);
-    fg_made_in(hr, pp ? *pp : nullptr, dev, a.caller);
+    ours("CreateSwapChainForHwnd", [&] { hook_swapchain(hr, pp ? *pp : nullptr, dev, &*a, f), fg_made_in(hr, pp ? *pp : nullptr, dev, a->caller); });
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE hk_createsc_cw(IDXGIFactory2* f, IUnknown* dev, IUnknown* w, const DXGI_SWAP_CHAIN_DESC1* d, IDXGIOutput* o, IDXGISwapChain1** pp) {
     if (sc_cycle("CreateSwapChainForCoreWindow", *(void***)f, SLOT_CREATESC_CW, (void*)o_createsc_cw, _ReturnAddress())) return DXGI_ERROR_INVALID_CALL;
-    ScArgs a = sc_args("CreateSwapChainForCoreWindow", d, w, _ReturnAddress());
-    creating(dev, a);
+    std::optional<ScArgs> a;
+    ScUndo undo{a};
+    if (!ours("CreateSwapChainForCoreWindow", [&, at = _ReturnAddress()] { a.emplace(sc_args("CreateSwapChainForCoreWindow", d, w, at)), creating(dev, *a); })) return o_createsc_cw(f, dev, w, d, o, pp);
     HRESULT hr = o_createsc_cw(f, dev, w, d, o, pp);
-    hook_swapchain(hr, pp ? *pp : nullptr, dev, &a, f);
-    fg_made_in(hr, pp ? *pp : nullptr, dev, a.caller);
+    ours("CreateSwapChainForCoreWindow", [&] { hook_swapchain(hr, pp ? *pp : nullptr, dev, &*a, f), fg_made_in(hr, pp ? *pp : nullptr, dev, a->caller); });
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE hk_createsc_comp(IDXGIFactory2* f, IUnknown* dev, const DXGI_SWAP_CHAIN_DESC1* d, IDXGIOutput* o, IDXGISwapChain1** pp) {
     if (sc_cycle("CreateSwapChainForComposition", *(void***)f, SLOT_CREATESC_COMP, (void*)o_createsc_comp, _ReturnAddress())) return DXGI_ERROR_INVALID_CALL;
-    ScArgs a = sc_args("CreateSwapChainForComposition", d, nullptr, _ReturnAddress());
-    creating(dev, a);
+    std::optional<ScArgs> a;
+    ScUndo undo{a};
+    if (!ours("CreateSwapChainForComposition", [&, at = _ReturnAddress()] { a.emplace(sc_args("CreateSwapChainForComposition", d, nullptr, at)), creating(dev, *a); })) return o_createsc_comp(f, dev, d, o, pp);
     HRESULT hr = o_createsc_comp(f, dev, d, o, pp);
-    hook_swapchain(hr, pp ? *pp : nullptr, dev, &a, f);
-    fg_made_in(hr, pp ? *pp : nullptr, dev, a.caller);
+    ours("CreateSwapChainForComposition", [&] { hook_swapchain(hr, pp ? *pp : nullptr, dev, &*a, f), fg_made_in(hr, pp ? *pp : nullptr, dev, a->caller); });
     return hr;
 }
 
@@ -5554,7 +6093,8 @@ static bool fg_untimed(void* sc) {
     return s == 2 || s == 3 || (s && (uintptr_t)*(void***)sc == (g_sl_vt.load(std::memory_order_relaxed) & ~(uintptr_t)1));
 }
 template <class F> static HRESULT fg_present(void* sc, UINT flags, const void* ret, F&& call) {
-    if (fg_own_call(ret)) return call();
+    bool own = false;
+    if (!ours("Present", [&] { own = fg_own_call(ret); }) || own) return call();
     if (!fg_untimed(sc)) return timed_present(sc, flags, call, true);
     return g_entry || g_entry_draws ? call() : drawn_present(sc, flags, call, t_fg_present);
 }
@@ -5622,7 +6162,7 @@ struct SlfIn {
     bool cut() const {
         static std::atomic<bool> logged;
         if (t_slf < 64) return false;
-        if (!logged.exchange(true)) logf("frames: Streamline's factory create 64 deep on thread %lu: refused (DXGI_ERROR_INVALID_CALL), the hooks call each other", GetCurrentThreadId());
+        if (!logged.exchange(true)) ours("Streamline's CreateSwapChain", [] { logf("frames: Streamline's factory create 64 deep on thread %lu: refused (DXGI_ERROR_INVALID_CALL), the hooks call each other", GetCurrentThreadId()); });
         return true;
     }
 };
@@ -5630,7 +6170,7 @@ static HRESULT STDMETHODCALLTYPE hk_slf_createsc(IDXGIFactory* f, IUnknown* dev,
     SlfIn in;
     if (in.cut()) return DXGI_ERROR_INVALID_CALL;
     HRESULT hr = o_slf_createsc(f, dev, d, pp);
-    if (SUCCEEDED(hr) && pp && *pp) sl_upgraded(*pp, "Streamline's factory", dev);
+    if (SUCCEEDED(hr) && pp && *pp) ours("Streamline's CreateSwapChain", [&] { sl_upgraded(*pp, "Streamline's factory", dev); });
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE hk_slf_hwnd(IDXGIFactory2* f, IUnknown* dev, HWND w, const DXGI_SWAP_CHAIN_DESC1* d,
@@ -5638,21 +6178,21 @@ static HRESULT STDMETHODCALLTYPE hk_slf_hwnd(IDXGIFactory2* f, IUnknown* dev, HW
     SlfIn in;
     if (in.cut()) return DXGI_ERROR_INVALID_CALL;
     HRESULT hr = o_slf_hwnd(f, dev, w, d, fs, o, pp);
-    if (SUCCEEDED(hr) && pp && *pp) sl_upgraded(*pp, "Streamline's factory", dev);
+    if (SUCCEEDED(hr) && pp && *pp) ours("Streamline's CreateSwapChain", [&] { sl_upgraded(*pp, "Streamline's factory", dev); });
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE hk_slf_cw(IDXGIFactory2* f, IUnknown* dev, IUnknown* w, const DXGI_SWAP_CHAIN_DESC1* d, IDXGIOutput* o, IDXGISwapChain1** pp) {
     SlfIn in;
     if (in.cut()) return DXGI_ERROR_INVALID_CALL;
     HRESULT hr = o_slf_cw(f, dev, w, d, o, pp);
-    if (SUCCEEDED(hr) && pp && *pp) sl_upgraded(*pp, "Streamline's factory", dev);
+    if (SUCCEEDED(hr) && pp && *pp) ours("Streamline's CreateSwapChain", [&] { sl_upgraded(*pp, "Streamline's factory", dev); });
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE hk_slf_comp(IDXGIFactory2* f, IUnknown* dev, const DXGI_SWAP_CHAIN_DESC1* d, IDXGIOutput* o, IDXGISwapChain1** pp) {
     SlfIn in;
     if (in.cut()) return DXGI_ERROR_INVALID_CALL;
     HRESULT hr = o_slf_comp(f, dev, d, o, pp);
-    if (SUCCEEDED(hr) && pp && *pp) sl_upgraded(*pp, "Streamline's factory", dev);
+    if (SUCCEEDED(hr) && pp && *pp) ours("Streamline's CreateSwapChain", [&] { sl_upgraded(*pp, "Streamline's factory", dev); });
     return hr;
 }
 // What slUpgradeInterface or a create handed out, when it is Streamline's proxy (it answers kSlBase): a swap chain is the
@@ -5687,7 +6227,7 @@ static void sl_upgraded(IUnknown* p, const char* from, IUnknown* dev) {
 }
 static int hk_sl_upgrade(void** base) {
     const int r = o_sl_upgrade(base);
-    if (r == 0 && base && *base) sl_upgraded((IUnknown*)*base, "slUpgradeInterface");
+    if (r == 0 && base && *base) ours("slUpgradeInterface", [&] { sl_upgraded((IUnknown*)*base, "slUpgradeInterface"); });
     return r;
 }
 using PFN_FfxCreate = uint32_t (*)(void*, uint64_t*, const void*);
@@ -5717,16 +6257,23 @@ static void ffx_leave(bool fg) {
     if (fg && !g_fg_off) swap_slots(false), fg_off_now(g_ffx_hooked);
     else if (!g_ffx_in && !g_creating) swap_slots(true);
 }
+static void ffx_enter_guarded() noexcept { ours("ffxCreateContext", ffx_enter); }
+static void ffx_leave_guarded(bool fg) noexcept { ours("ffxCreateContext", [fg] { ffx_leave(fg); }); }
+static bool ffx_fg_guarded(uint64_t* desc) noexcept {
+    bool fg = false;
+    ours("ffxCreateContext", [&] { fg = ffx_fg_chains(desc); });
+    return fg;
+}
 // No objects to unwind here (__try): the window closes on a structured exception too.
 template <int I> static uint32_t hk_ffx_create(void* ctx, uint64_t* desc, const void* cb) {
     uint32_t r = 1;
     bool fg = false;
-    ffx_enter();
+    ffx_enter_guarded();
     __try {
         r = o_ffx_create[I](ctx, desc, cb);
-        if (!r) fg = ffx_fg_chains(desc);
+        if (!r) fg = ffx_fg_guarded(desc);
     } __finally {
-        ffx_leave(fg);
+        ffx_leave_guarded(fg);
     }
     return r;
 }
@@ -5791,12 +6338,12 @@ static void slm_frame() {
     LARGE_INTEGER t;
     std::lock_guard l(g_fmx);
     QueryPerformanceCounter(&t);
-    g_fq.push_back({t.QuadPart, (void*)&g_slm, true});
+    if (!g_fq_off.load(std::memory_order_relaxed)) g_fq.push_back({t.QuadPart, (void*)&g_slm, true});
 }
 using PFN_SlMarker = int (*)(uint32_t, const void*);
 static thread_local int t_slm_in, t_sl_in;  // our marker hooks', and our other Streamline hooks', originals running here
 template <int I> static int hk_sl_marker(uint32_t marker, const void* frame) {
-    if (marker == 5 && !t_slm_in) slm_frame();  // sl::PCLMarker::ePresentEnd; PCL forwards it to Reflex's: counted once
+    if (marker == 5 && !t_slm_in) ours("slPCLSetMarker", slm_frame);  // sl::PCLMarker::ePresentEnd; PCL forwards it to Reflex's: counted once
     ++t_slm_in;
     const int r = ((PFN_SlMarker)o_sl_marker[I])(marker, frame);
     return --t_slm_in, r;
@@ -5833,7 +6380,7 @@ using PFN_SlGetFn = int (*)(uint32_t, const char*, void**);
 static int hk_sl_getfn(uint32_t feature, const char* name, void** fn) {
     ++t_sl_in;
     const int r = ((PFN_SlGetFn)o_sl_getfn)(feature, name, fn);
-    if (--t_sl_in, !r && name && fn && *fn) sl_marker_hook(name, *fn);
+    if (--t_sl_in, !r && name && fn && *fn) ours("slGetFeatureFunction", [&] { sl_marker_hook(name, *fn); });
     return r;
 }
 // Frame generation came before the game fetched the marker function through us: fetched once on the game's own thread,
@@ -5844,14 +6391,16 @@ static int hk_sl_consts(const void* values, const void* frame, const void* viewp
     const int r = ((PFN_SlConsts)o_sl_consts)(values, frame, viewport);
     if (int one = 1; !--t_sl_in && g_slm == 1 && g_slm.compare_exchange_strong(one, 5)) {
         for (auto [feature, name] : {std::pair{4u, kSlMarkers[0]}, std::pair{3u, kSlMarkers[1]}})  // sl::kFeaturePCL, kFeatureReflex
-            if (void* fn = nullptr; !o_sl_marker[0] && !o_sl_marker[1] && !((PFN_SlGetFn)o_sl_getfn)(feature, name, &fn) && fn) sl_marker_hook(name, fn);
+            if (void* fn = nullptr; !o_sl_marker[0] && !o_sl_marker[1] && !((PFN_SlGetFn)o_sl_getfn)(feature, name, &fn) && fn)
+                ours("slSetConstants", [&] { sl_marker_hook(name, fn); });
         const bool ok = o_sl_marker[0] || o_sl_marker[1];
         g_slm = ok ? 2 : 4;
-        if (!ok) {
-            std::lock_guard l(g_mx);
-            if (g_csv) csv_line("#frames,stopped\n");
-            logf("frames: Streamline's marker function not found: no frame times from here on");
-        }
+        if (!ok)
+            ours("slSetConstants", [] {
+                std::lock_guard l(g_mx);
+                if (g_csv) csv_line("#frames,stopped\n");
+                logf("frames: Streamline's marker function not found: no frame times from here on");
+            });
     }
     return r;
 }
@@ -5998,12 +6547,42 @@ static HRESULT find_in(HRESULT (*body)(void*), void* call) {
 }
 // D3D11: the panel goes on before the first present, on the swap chain's own device. D3D12: on the queue the swap chain
 // answers for (DXVK's), else the one its first present signalled, of the swap chain's single-node device.
+template <class F> static HRESULT entry_present_in(IDXGISwapChain* sc, UINT flags, F&& call);
+// entry_present_in puts the original one level deeper itself: the fallback does, once, as it would have
 template <class F> static HRESULT entry_present(IDXGISwapChain* sc, UINT flags, F&& call) {
+    using Call = std::remove_reference_t<F>;
+    HRESULT r = S_OK;
+    int ran = 0;  // 1 the original started, 2 it returned
+    auto once = [&] {
+        if (!ran) ran = 1, r = call(), ran = 2;
+        return r;
+    };
+    try {
+        return entry_present_in(sc, flags, once);
+    } catch (...) {
+        if (ran == 1) throw;
+        threw("Present");
+    }
+    return ran ? r : present_in([](void* c) { return (*(Call*)c)(); }, (void*)&call, t_present);
+}
+template <class F> static HRESULT entry_present_in(IDXGISwapChain* sc, UINT flags, F&& call) {
     IUnknown* q = nullptr;
+    bool find = false;
+    struct Rel {  // a throw on the way: the queue references taken and the Signal watch end with it
+        IUnknown*& q;
+        bool& find;
+        ~Rel() {
+            if (q) q->Release();
+            if (find && t_find_queue) {
+                t_find_queue = 0;
+                if (IUnknown* f = std::exchange(t_found_queue, nullptr)) f->Release();
+            }
+        }
+    } rel{q, find};
     if (g_fs30.load(std::memory_order_acquire) == 1 && sc == g_fs30_sc) fs30_look(sc);
     if (!g_entry && !g_fg_off.load(std::memory_order_relaxed))  // the slot hooks time and draw: counted only
         return present_in([](void* c) { return (*(std::remove_reference_t<F>*)c)(); }, (void*)&call, t_present);
-    bool first = !(flags & DXGI_PRESENT_TEST) && !t_find_queue && !t_present && entry_first(sc), find = false;
+    bool first = !(flags & DXGI_PRESENT_TEST) && !t_find_queue && !t_present && entry_first(sc);
     uint32_t tag = 0;
     if (first && (g_api11 || SUCCEEDED(sc->GetDevice(__uuidof(ID3D12CommandQueue), (void**)&q)))) {
         overlay_attach(q, sc, true);  // once per swap chain: the panel's lists are made here
@@ -6031,7 +6610,7 @@ template <class F> static HRESULT entry_present(IDXGISwapChain* sc, UINT flags, 
                         why, other.c_str()), hr;
     if (!other.empty()) logf("overlay: swap chain %p: its queue from dxgi.dll's Signal%s", (void*)sc, other.c_str());
     overlay_attach(q, sc, true, tag);  // its own queue, proven: drawn after frame generation too
-    q->Release();
+    q->Release(), q = nullptr;
     return hr;
 }
 // An entry hooked in front of another hooker's jmp. A hooker that puts the entry's original bytes back for its own call
@@ -6072,16 +6651,16 @@ static void entry_kept(int i) {
 }
 static HRESULT STDMETHODCALLTYPE hk_entry_present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     if (t_present >= 63) return present_cut("Present");  // a chained overlay that later hooks over us calls us back
-    const bool ours = entry_ours(0);
+    const bool was = entry_ours(0);
     const HRESULT hr = entry_present(sc, flags, [&] { return o_entry_present(sc, sync, flags); });
-    if (ours) entry_kept(0);
+    if (was) ours("Present", [] { entry_kept(0); });
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE hk_entry_present1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* p) {
     if (t_present >= 63) return present_cut("Present1");
-    const bool ours = entry_ours(1);
+    const bool was = entry_ours(1);
     const HRESULT hr = entry_present(sc, flags, [&] { return o_entry_present1(sc, sync, flags, p); });
-    if (ours) entry_kept(1);
+    if (was) ours("Present1", [] { entry_kept(1); });
     return hr;
 }
 // A refused entry's jmp for the log: its relay's first bytes and where they lead.
@@ -6214,7 +6793,25 @@ static void frames_flush(std::vector<FrameAt>& q) {
     o.clear();
 }
 
+static void frame_writer_run();
+// A throw ends the frame times only: the presents stop queueing frames, the game and the recorder go on.
 static void frame_writer() {
+    try {
+        frame_writer_run();
+    } catch (...) {
+        g_fq_off = true;
+        threw("the frame writer");
+        ours("the frame writer", [] {
+            std::vector<FrameAt> gone;
+            {
+                std::lock_guard l(g_fmx);
+                gone.swap(g_fq);
+            }
+            logf("frames: the frame writer stopped (no memory): no frame times from here on");
+        });
+    }
+}
+static void frame_writer_run() {
     std::vector<FrameAt> q;
     uint32_t creates = 0, failed = 0;
     for (int tick = 1;; ++tick) {
@@ -6323,7 +6920,7 @@ static void frame_hooks(IUnknown* dev) {
     g_ffx_late = true;  // before the look below: a dll loading meanwhile is hooked by one of the two (g_ffx_mod)
     if (!ldr_notify()) logf("frames: no dll-load notification: a FidelityFX dll that loads later isn't hooked");
     ffx_hooks();
-    std::thread(frame_writer).detach();
+    if (!detached("the frame writer", frame_writer)) g_fq_off = true;
     g_frames_on = true;
 }
 
@@ -6426,20 +7023,52 @@ static void log_device(IUnknown* unk) {
     ags_flush_notes();   // what the AGS load-lock path couldn't log (it installs only at load, never here)
 }
 
+// The adapter's PCI vendor from the kernel, 0 when it can't say (Wine doesn't implement the query). Not DXGI's VendorId:
+// OptiScaler reports NVIDIA on another GPU through the adapter's GetDesc*.
+static UINT kmt_vendor(LUID luid) {
+    // loaded with user32, which the proxy imports. No static: its guard held across a loader call can deadlock
+    HMODULE g = GetModuleHandleW(L"gdi32.dll");
+    auto open = g ? (decltype(&D3DKMTOpenAdapterFromLuid))GetProcAddress(g, "D3DKMTOpenAdapterFromLuid") : nullptr;
+    auto query = g ? (decltype(&D3DKMTQueryAdapterInfo))GetProcAddress(g, "D3DKMTQueryAdapterInfo") : nullptr;
+    auto close = g ? (decltype(&D3DKMTCloseAdapter))GetProcAddress(g, "D3DKMTCloseAdapter") : nullptr;
+    D3DKMT_OPENADAPTERFROMLUID o = {};
+    o.AdapterLuid = luid;
+    if (!open || !query || !close || open(&o)) return 0;
+    D3DKMT_QUERY_DEVICE_IDS ids = {};
+    D3DKMT_QUERYADAPTERINFO q = {o.hAdapter, KMTQAITYPE_PHYSICALADAPTERDEVICEIDS, &ids, sizeof ids};
+    const NTSTATUS st = query(&q);
+    D3DKMT_CLOSEADAPTER c = {o.hAdapter};
+    close(&c);
+    return st ? 0 : ids.DeviceIds.VendorID;
+}
+
+// Under Wine, which leaves kmt_vendor unanswered, DXGI's NVIDIA counts only with NVIDIA's kernel driver loaded in Linux:
+// OptiScaler reports it on another GPU, and wined3d can too.
+static bool linux_nvidia() { return GetFileAttributesW(L"\\\\?\\unix\\proc\\driver\\nvidia\\version") != INVALID_FILE_ATTRIBUTES; }
+
 static bool refused_late();
+static HRESULT device_created_in(HRESULT hr, IUnknown* adapter, D3D_FEATURE_LEVEL fl, void** pp);
 static HRESULT device_created(HRESULT hr, IUnknown* adapter, D3D_FEATURE_LEVEL fl, void** pp) {
+    ours("a device create", [&] { device_created_in(hr, adapter, fl, pp); });
+    return hr;
+}
+static HRESULT device_created_in(HRESULT hr, IUnknown* adapter, D3D_FEATURE_LEVEL fl, void** pp) {
     if (FAILED(hr) || !pp || !*pp) return hr;
     const bool ok = admitted();
     if (refused_late() || !ok) return hr;  // joined even when admitted() reads the late refusal: its cleanup comes first
     pin_self();
     g_any_device = true;   // from here a late Aftermath is hooked at its load
     if (ID3D12Device* d; !g_ov_nvidia && SUCCEEDED(((IUnknown*)*pp)->QueryInterface(IID_PPV_ARGS(&d)))) {
+        const UINT kmt = kmt_vendor(d->GetAdapterLuid());
         IDXGIFactory4* f = nullptr;
         IDXGIAdapter1* a = nullptr;
         DXGI_ADAPTER_DESC1 ad = {};
-        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f))) && SUCCEEDED(f->EnumAdapterByLuid(d->GetAdapterLuid(), IID_PPV_ARGS(&a))) &&
-            SUCCEEDED(a->GetDesc1(&ad)) && ad.VendorId == 0x10DE)
-            g_ov_nvidia = true;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f))) && SUCCEEDED(f->EnumAdapterByLuid(d->GetAdapterLuid(), IID_PPV_ARGS(&a)))) a->GetDesc1(&ad);
+        const bool faked = !kmt && ad.VendorId == 0x10DE && g_wine11 && !linux_nvidia();
+        if ((kmt ? kmt : ad.VendorId) == 0x10DE && !faked) g_ov_nvidia = true;
+        logf("device: adapter vendor 0x%04X (%s), DXGI reports 0x%04X", kmt ? kmt : ad.VendorId, kmt ? "kernel" : "DXGI, the kernel didn't say",
+             ad.VendorId);
+        if (faked) logf("device: not taken as NVIDIA, Linux has no NVIDIA driver loaded");
         for (IUnknown* u : {(IUnknown*)a, (IUnknown*)f, (IUnknown*)d})
             if (u) u->Release();
     }
@@ -6454,30 +7083,36 @@ static HRESULT device_created(HRESULT hr, IUnknown* adapter, D3D_FEATURE_LEVEL f
         if (ID3D12Device* real = unwrapped((IUnknown*)*pp)) hook_below(real, "layer's"), real->Release();
     }
     static std::once_flag nv, frames;
-    std::call_once(nv, nv_hooks), std::call_once(frames, [pp] { frame_hooks((IUnknown*)*pp), overlay_config(); });
+    // NVIDIA's nvapi64.dll only: on another GPU it's a layer's stand-in (fakenvapi). selftest nvqi fakes one on WARP.
+    if (g_ov_nvidia || GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost")) std::call_once(nv, nv_hooks);
+    std::call_once(frames, [pp] { frame_hooks((IUnknown*)*pp), overlay_config(); });
     return hr;
 }
 
 extern "C" HRESULT WINAPI Proxy_D3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL fl, REFIID riid, void** pp) {
     if (!real_CreateDevice) return E_NOTIMPL;  // loaded as d3d11.dll
     ++(pp ? g_nd_creates : g_nd_probes);
-    if (pp) dd_flush();  // our refs keep a released device alive, and the runtime hands out a live device again
+    if (pp) ours("D3D12CreateDevice", dd_flush);  // our refs keep a released device alive, and the runtime hands out a live device again
     static std::once_flag once;
-    std::call_once(once, [] {
-        if (!(g_debug12 = GetEnvironmentVariableW(L"SCSKILLER_D3D12_DEBUG", nullptr, 0) > 0)) return;
-        ID3D12Debug* dbg = nullptr;
-        HRESULT dhr = ((decltype(&D3D12GetDebugInterface))real_D3D12GetDebugInterface)(IID_PPV_ARGS(&dbg));
-        if (SUCCEEDED(dhr)) dbg->EnableDebugLayer(), dbg->Release();
-        logf("d3d12 debug: %s (hr=0x%08x)", SUCCEEDED(dhr) ? "debug layer enabled" : "debug layer unavailable: install the Graphics Tools optional feature", (unsigned)dhr);
+    ours("D3D12CreateDevice", [] {
+        std::call_once(once, [] {
+            if (!(g_debug12 = GetEnvironmentVariableW(L"SCSKILLER_D3D12_DEBUG", nullptr, 0) > 0)) return;
+            ID3D12Debug* dbg = nullptr;
+            HRESULT dhr = ((decltype(&D3D12GetDebugInterface))real_D3D12GetDebugInterface)(IID_PPV_ARGS(&dbg));
+            if (SUCCEEDED(dhr)) dbg->EnableDebugLayer(), dbg->Release();
+            logf("d3d12 debug: %s (hr=0x%08x)", SUCCEEDED(dhr) ? "debug layer enabled" : "debug layer unavailable: install the Graphics Tools optional feature", (unsigned)dhr);
+        });
     });
     // only in an admitted run: a pass-through changes nothing. The raw ini only as a filter (the signed lines decide in
     // dred_settings): without both keys admission isn't asked here, before the device, so the off path is as before.
     static std::once_flag dred;
-    std::call_once(dred, [] {
-        const std::wstring ini = config_path(g_dir);
-        if (!g_warm && !g_staged && GetPrivateProfileIntW(L"scskiller", L"traversal_suballocate", 0, ini.c_str()) == 1 &&
-            GetPrivateProfileIntW(L"scskiller", L"traversal_dred", 0, ini.c_str()) == 1 && admitted())
-            trav::dred_settings(real_D3D12GetDebugInterface);
+    ours("D3D12CreateDevice", [] {
+        std::call_once(dred, [] {
+            const std::wstring ini = config_path(g_dir);
+            if (!g_warm && !g_staged && GetPrivateProfileIntW(L"scskiller", L"traversal_suballocate", 0, ini.c_str()) == 1 &&
+                GetPrivateProfileIntW(L"scskiller", L"traversal_dred", 0, ini.c_str()) == 1 && admitted())
+                trav::dred_settings(real_D3D12GetDebugInterface);
+        });
     });
     return device_created(real_CreateDevice(adapter, fl, riid, pp), adapter, fl, pp);
 }
@@ -6528,7 +7163,7 @@ static HRESULT STDMETHODCALLTYPE hk_factory_createdevice(ID3D12DeviceFactory* f,
     for (int i = 0, n = g_nfacvt.load(std::memory_order_acquire); i < n && !o; ++i)
         if (g_facvt[i].vt == vt) o = g_facvt[i].orig;
     if (!o) return E_FAIL;  // unreachable: only a vtable in the table points here
-    if (pp) dd_flush();
+    if (pp) ours("ID3D12DeviceFactory::CreateDevice", dd_flush);
     return device_created(o(f, adapter, fl, riid, pp), adapter, fl, pp);
 }
 static void hook_factory(IUnknown* unk) {
@@ -6560,7 +7195,7 @@ static void hook_factory(IUnknown* unk) {
 }
 static HRESULT STDMETHODCALLTYPE hk_createdevicefactory(ID3D12SDKConfiguration1* c, UINT sdk, LPCSTR path, REFIID riid, void** pp) {
     HRESULT hr = o_createdevicefactory(c, sdk, path, riid, pp);
-    if (SUCCEEDED(hr) && pp) hook_factory((IUnknown*)*pp);
+    if (SUCCEEDED(hr) && pp) ours("CreateDeviceFactory", [&] { hook_factory((IUnknown*)*pp); });
     return hr;
 }
 // PEB->LoaderLock (x64 offset 0x110) owned by this thread: a DllMain chain. Unknown counts as held.
@@ -6574,18 +7209,28 @@ extern "C" HRESULT WINAPI Proxy_D3D12GetInterface(REFCLSID clsid, REFIID riid, v
     if (FAILED(hr) || !pp || !*pp || (clsid != CLSID_D3D12DeviceFactory && clsid != CLSID_D3D12SDKConfiguration)) return hr;
     // decided before the first patch: a refused process never has its SDK configuration or factory hooked
     if (loader_lock_held()) return ++g_nd_locked, hr;  // admission may wait on a thread that needs the loader lock
-    t_early = true;
-    const bool ok = admitted();
-    t_early = false;
-    if (!ok) return hr;
-    if (clsid == CLSID_D3D12DeviceFactory) hook_factory((IUnknown*)*pp);
-    ID3D12SDKConfiguration1* c = nullptr;
-    void** vt = nullptr;
-    if (clsid == CLSID_D3D12SDKConfiguration && SUCCEEDED(((IUnknown*)*pp)->QueryInterface(IID_PPV_ARGS(&c))) && !in_module(vt = *(void***)c))
-        logf("hook: SDK configuration vtable %p isn't in a module, not hooked", (void*)vt), c->Release(), c = nullptr;
-    if (c) {
-        pin_self();
+    ours("D3D12GetInterface", [&] {
+        struct Early {
+            Early() { t_early = true; }
+            ~Early() { t_early = false; }
+        };
+        bool ok;
         {
+            Early e;
+            ok = admitted();
+        }
+        if (!ok) return;
+        if (clsid == CLSID_D3D12DeviceFactory) hook_factory((IUnknown*)*pp);
+        ID3D12SDKConfiguration1* c = nullptr;
+        void** vt = nullptr;
+        if (clsid == CLSID_D3D12SDKConfiguration && SUCCEEDED(((IUnknown*)*pp)->QueryInterface(IID_PPV_ARGS(&c))) && !in_module(vt = *(void***)c))
+            c->Release(), c = nullptr, logf("hook: SDK configuration vtable %p isn't in a module, not hooked", (void*)vt);
+        if (c) {
+            struct Rel {
+                IUnknown* u;
+                ~Rel() { u->Release(); }
+            } rel{c};
+            pin_self();
             std::lock_guard l(g_mx);
             if (g_admission > 0 && g_cfg_vt && g_cfg_vt != vt) logf("hook: a second SDK configuration vtable %p, not hooked", (void*)vt);
             else if (g_admission > 0) {
@@ -6593,8 +7238,7 @@ extern "C" HRESULT WINAPI Proxy_D3D12GetInterface(REFCLSID clsid, REFIID riid, v
                 if (vt[SLOT_CREATEDEVICEFACTORY] == (void*)hk_createdevicefactory) g_cfg_vt = vt;
             }
         }
-        c->Release();
-    }
+    });
     return hr;
 }
 
@@ -6672,7 +7316,7 @@ extern "C" void WINAPI SCSKiller_WarmLoad() { open_session(); }
 // through SCSKiller_StartWarm11 and no D3D12 device is made: on AMD that alone leaves a DxcCache file under the exe's key.
 extern "C" uint64_t WINAPI SCSKiller_D3D12Items() {
     open_session();
-    return g_recs.size() + g_plan.size();
+    return items12();
 }
 
 // For scskiller_warm: SCSKiller_StartWarm without a D3D12 device, the D3D11 items on this adapter.
@@ -6732,6 +7376,11 @@ extern "C" BOOL WINAPI SCSKiller_MemoryStop(uint64_t out[2]) {
 
 // For scskiller_warm, before SCSKiller_StartWarm: the process's private memory budget in MB (0 = none), see g_mem_mb.
 extern "C" void WINAPI SCSKiller_WarmMemory(uint32_t mb) { g_mem_mb = mb; }
+
+// For scskiller_warm, before SCSKiller_WarmLoad: this process creates scskiller_front.db's pipelines before its items.
+extern "C" void WINAPI SCSKiller_WarmFront() { g_front_on = true; }
+// For scskiller_warm, after the warm finished: whether the process ended in them, its retry going on without them.
+extern "C" BOOL WINAPI SCSKiller_FrontEnded() { return g_front_ended; }
 
 // For scskiller_warm, before SCSKiller_StartWarm: each item's pass (n = the item count) and the one this process creates.
 extern "C" void WINAPI SCSKiller_WarmPass(const uint8_t* pass_of, uint64_t n, uint32_t pass) {
@@ -6886,18 +7535,20 @@ static size_t dxbc_len(const void* p, SIZE_T n) {  // a DXBC container's own siz
 static HRESULT STDMETHODCALLTYPE hk11_il(ID3D11Device* d, const D3D11_INPUT_ELEMENT_DESC* e, UINT n, const void* code, SIZE_T cn, ID3D11InputLayout** pp) {
     HRESULT hr = o11_il(d, e, n, code, cn, pp);
     if (FAILED(hr) || !pp || !*pp || (!e && n) || !code || !cn) return hr;
-    Writer w{'D'};
-    const size_t len = dxbc_len(code, cn);
-    Hash vs = sha1(code, len);
-    w.blobs.push_back({vs, {(const char*)code, len}});
-    w.hash(vs), w.hash(kZero), w.hash(kZero), w.hash(kZero);
-    w.u32(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST), w.u32(1);
-    D3D12_INPUT_LAYOUT_DESC ld{(const D3D12_INPUT_ELEMENT_DESC*)e, n};  // the same fields in the same order (vtslots.cpp)
-    w.il(ld);
-    std::lock_guard l(g_mx);
-    size_t before = g_keys.size();
-    store(w, key_of('D', w.s));
-    if (g_keys.size() > before && ++g11_layouts % 200 == 1) logf("d3d11: %llu input layouts recorded", g11_layouts);
+    ours("CreateInputLayout", [&] {
+        Writer w{'D'};
+        const size_t len = dxbc_len(code, cn);
+        Hash vs = sha1(code, len);
+        w.blobs.push_back({vs, {(const char*)code, len}});
+        w.hash(vs), w.hash(kZero), w.hash(kZero), w.hash(kZero);
+        w.u32(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST), w.u32(1);
+        D3D12_INPUT_LAYOUT_DESC ld{(const D3D12_INPUT_ELEMENT_DESC*)e, n};  // the same fields in the same order (vtslots.cpp)
+        w.il(ld);
+        std::lock_guard l(g_mx);
+        size_t before = g_keys.size();
+        store(w, key_of('D', w.s));
+        if (g_keys.size() > before && ++g11_layouts % 200 == 1) logf("d3d11: %llu input layouts recorded", g11_layouts);
+    });
     return hr;
 }
 
@@ -6955,7 +7606,7 @@ extern "C" HRESULT WINAPI Proxy_D3D11CreateDevice(IDXGIAdapter* a, D3D_DRIVER_TY
                                                  UINT nfl, UINT sdk, ID3D11Device** dev, D3D_FEATURE_LEVEL* got, ID3D11DeviceContext** ctx) {
     if (!real11_CreateDevice) return E_NOTIMPL;  // loaded as d3d12.dll
     HRESULT hr = real11_CreateDevice(a, t, sw, flags, fl, nfl, sdk, dev, got, ctx);
-    device11_from(hr, dev, ctx, nullptr);
+    ours("D3D11CreateDevice", [&] { device11_from(hr, dev, ctx, nullptr); });
     return hr;
 }
 
@@ -6964,8 +7615,10 @@ extern "C" HRESULT WINAPI Proxy_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* a, D
                                                              ID3D11Device** dev, D3D_FEATURE_LEVEL* got, ID3D11DeviceContext** ctx) {
     if (!real11_CreateDeviceAndSwapChain) return E_NOTIMPL;
     HRESULT hr = real11_CreateDeviceAndSwapChain(a, t, sw, flags, fl, nfl, sdk, scd, sc, dev, got, ctx);
-    device11_from(hr, dev, ctx, sc);
-    if (g_frames_on && !g_entry) hook_swapchain(hr, sc ? *sc : nullptr);  // made inside the call, before the factory's hooks were in
+    ours("D3D11CreateDeviceAndSwapChain", [&] {
+        device11_from(hr, dev, ctx, sc);
+        if (g_frames_on && !g_entry) hook_swapchain(hr, sc ? *sc : nullptr);  // made inside the call, before the factory's hooks were in
+    });
     return hr;
 }
 
@@ -7027,7 +7680,14 @@ static std::mutex& g_sl_load_mx = *new std::mutex;
 static const char* const kSlLoads[3] = {"LoadLibraryW", "LoadLibraryA", "LoadLibraryExW"};
 static void* o_sl_load[3];
 static void** g_sl_slot[3];
+// Nothing that can throw after the FreeLibrary: a throw before it hands back the system dll's handle as loaded.
+static HMODULE sl_handed_in(HMODULE m);
 static HMODULE sl_handed(HMODULE m) {
+    HMODULE r = m;
+    ours("LoadLibrary", [&] { r = sl_handed_in(m); });
+    return r;
+}
+static HMODULE sl_handed_in(HMODULE m) {
     HMODULE self;
     if (!m || m != g_real || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)&sl_handed, &self)) return m;
     bool in;
@@ -7038,7 +7698,7 @@ static HMODULE sl_handed(HMODULE m) {
     FreeLibrary(in ? m : self);  // in: the reference that load took, this dll's own keeps System32's loaded
     if (!in) return m;
     static std::atomic<bool> told;
-    if (!told.exchange(true)) ags_note("sl: sl.interposer.dll loaded System32's d3d12.dll: given the recorder instead");
+    if (!told.exchange(true)) ours("LoadLibrary", [] { ags_note("sl: sl.interposer.dll loaded System32's d3d12.dll: given the recorder instead"); });
     return self;
 }
 static HMODULE WINAPI hk_sl_llw(LPCWSTR p) { return sl_handed(((decltype(&LoadLibraryW))o_sl_load[0])(p)); }
@@ -7080,6 +7740,7 @@ static void sl_load_hook(HMODULE m) {
     static bool tried;
     if (!g_sl_loads || tried || g_admission < 0 || !stamp_cheap_ok()) return;
     tried = true;
+    if (!looked_ok("sl", ": with Streamline 1.x this launch isn't recorded")) return;
     HMODULE pinned;  // its import table holds our hooks until the process ends
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)m, &pinned)) return;
     pin_self();
@@ -7126,9 +7787,10 @@ static void unhook_opti(const char* why) {
     ags_note(std::string("opti: ") + (unhook(g_opti_patch) ? "unhooked (" : "NOT unhooked, left our code in (") + why + ")");
 }
 static void hook_opti() {
+    if (!stamp_cheap_ok()) return logf("opti: not hooked (scskiller.cfg isn't signed for this exe, or an anti-cheat client is loaded)");
+    if (!looked_ok("opti")) return;
     std::unique_lock l(g_hook_mx, std::try_to_lock);
     if (!l.owns_lock()) return logf("opti: not hooked (another hook was being installed)");
-    if (!stamp_cheap_ok()) return logf("opti: not hooked (scskiller.cfg isn't signed for this exe, or an anti-cheat client is loaded)");
     auto entry = (void*)GetProcAddress(g_real, "D3D12CreateDevice");
     pin_self();  // the patched entry jumps into this dll
     const bool hooked = entry && hook_fn(entry, (void*)Proxy_D3D12CreateDevice, (void**)&real_CreateDevice, false, &g_opti_patch, 64, 0, true);

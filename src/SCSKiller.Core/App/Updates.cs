@@ -399,8 +399,12 @@ public static class UpdateFeeds
         }
     }
 
+#if SCSK_TEST_HOOKS
     // SCSKILLER_API (a local backend) serves the packages too
     static Uri PackageHost => Environment.GetEnvironmentVariable("SCSKILLER_API") is { Length: > 0 } ? RouteFailover.Default.Primary : Packages;
+#else
+    static Uri PackageHost => Packages;
+#endif
 
     /// <summary>The About page's "Download source code" (§4.5 item 7): the public repo's tag for stable; for alpha and beta
     /// the source zip next to the package on the edge (with the access token); none for internal and dev builds.</summary>
@@ -712,7 +716,11 @@ public static class HookSteps
 public static class Busy
 {
     // SCSKILLER_TEST_SCOPE: a test run's suffix, set only by the tests and inherited by the processes they start
+#if SCSK_TEST_HOOKS
     internal static string Scope = ScopeFrom(Environment.GetEnvironmentVariable("SCSKILLER_TEST_SCOPE"));
+#else
+    internal static string Scope = "";
+#endif
 
     // anything but .test-<guid> keeps the production names: a stray value (a backslash, say) must not make them invalid
     internal static string ScopeFrom(string? value) =>

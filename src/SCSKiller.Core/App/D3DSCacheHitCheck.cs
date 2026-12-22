@@ -64,6 +64,6 @@ public static partial class D3DSCache
 
         /// <summary>The hit check of <paramref name="run"/> once its queries ran; null when one didn't.</summary>
         public HitCheck? Of(PlayWindow run, PlanStats stats) => added < 0 || kept < 0 ? null
-            : new(k.Count, added, (int)kept, k.Sample.Length, (long)(run.To - run.From).TotalSeconds, stats.Recorded, stats.BuiltOk, stats.BuiltN);
+            : new(k.Count, added, (int)kept, k.Sample.Length, (long)(run.To - run.From).TotalSeconds, stats.Recorded, stats.BuiltInForm, stats.BuiltN);
     }
 }

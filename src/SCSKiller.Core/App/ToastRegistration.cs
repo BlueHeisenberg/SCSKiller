@@ -7,7 +7,11 @@ namespace SCSKiller.Core.App;
 public static class ToastRegistration
 {
     /// <summary>HKCU's Software\Classes\, a test run's key in SCSKILLER_TEST_TOAST_KEYS.</summary>
+#if SCSK_TEST_HOOKS
     static string Classes => Environment.GetEnvironmentVariable("SCSKILLER_TEST_TOAST_KEYS") is { Length: > 0 } test ? test.TrimEnd('\\') + @"\" : @"Software\Classes\";
+#else
+    const string Classes = @"Software\Classes\";
+#endif
 
     public static string AumidKeys => Classes + @"AppUserModelId\";
     public static string ClsidKeys => Classes + @"CLSID\";
@@ -34,8 +38,12 @@ public static class ToastRegistration
             else log($"Kept toast COM server {server}: it starts another exe");
         }
         // the SDK copies the icon to %LOCALAPPDATA%\Microsoft\WindowsAppSDK\<aumid>.png
+#if SCSK_TEST_HOOKS
         var local = Environment.GetEnvironmentVariable("SCSKILLER_TEST_APPDATA") is { Length: > 0 } test ? Path.Combine(test, "Local")
             : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+#else
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+#endif
         if (icon != null && string.Equals(icon, Path.Combine(local, "Microsoft", "WindowsAppSDK", aumid + ".png"), StringComparison.OrdinalIgnoreCase))
             Try(() => deleteFile(icon), null);
 

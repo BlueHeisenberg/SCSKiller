@@ -32,6 +32,11 @@ public static partial class Elevated
     {
         if (AppStore.Moved != null) return new(false, AppStore.MovedRefusal);   // an elevated process doesn't get this one's environment
         var cli = CliExe() ?? throw new FileNotFoundException(@"the command-line tool (cli\scskiller.exe) is not next to the app");
+#if !SCSK_TEST_HOOKS
+        // it runs elevated: only the app's own cli\scskiller.exe
+        if (!Path.GetFullPath(cli).Equals(Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "cli", "scskiller.exe")), StringComparison.OrdinalIgnoreCase))
+            throw new FileNotFoundException(@"the command-line tool (cli\scskiller.exe) is not next to the app");
+#endif
         var file = Path.Combine(Path.GetTempPath(), $"scskiller-elevated-{Guid.NewGuid():N}.json");
         var psi = new ProcessStartInfo(cli, CommandLine([.. args, YesArg, ResultArg, file]))
             { Verb = "runas", UseShellExecute = true, WindowStyle = ProcessWindowStyle.Hidden };
@@ -67,12 +72,13 @@ public static partial class Elevated
     public static string CommandLine(IEnumerable<string> args) =>
         string.Join(' ', args.Select(a => a.Length == 0 || a.Any(char.IsWhiteSpace) ? $"\"{a}\"" : a));
 
-    /// <summary>The published app's cli\scskiller.exe, else (dev tree) the newest build under src\SCSKiller.Cli\bin.</summary>
+    /// <summary>The published app's cli\scskiller.exe, else in a test-hook build (dev tree) the newest build under src\SCSKiller.Cli\bin.</summary>
     public static string? CliExe(string? baseDir = null)
     {
         baseDir ??= AppContext.BaseDirectory;
         var published = Path.Combine(baseDir, "cli", "scskiller.exe");
         if (File.Exists(published)) return published;
+#if SCSK_TEST_HOOKS
         for (var d = new DirectoryInfo(baseDir); d != null; d = d.Parent)
         {
             var bin = Path.Combine(d.FullName, "src", "SCSKiller.Cli", "bin");
@@ -80,6 +86,7 @@ public static partial class Elevated
                 return new DirectoryInfo(bin).EnumerateFiles("scskiller.exe", SearchOption.AllDirectories)
                     .OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault()?.FullName;
         }
+#endif
         return null;
     }
 }

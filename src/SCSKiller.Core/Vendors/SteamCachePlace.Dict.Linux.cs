@@ -335,6 +335,8 @@ sealed partial class SteamCachePlace
         var name = o.Target.Name;
         var steamHeaders = o.Target.SteamFirst && o.Existing is { Exists: true, Broken: null };
         var (tocHeader, binHeader) = steamHeaders ? (o.Existing.TocHeader, o.Existing.BinHeader) : (header, header);
+        // the warm's own files are version 3: in its default folder the driver discards those and starts the file again (measured)
+        if (Outside && !steamHeaders) (tocHeader, binHeader) = (GlCacheFile.AsVersion4(tocHeader), GlCacheFile.AsVersion4(binHeader));
         var mode = o.Existing.Exists ? o.Existing.Mode : UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
         var s = new Sink(o, () => Create(dir[TempPrefix + name + ".bin"], mode, known), tocHeader, binHeader, mode);
         try

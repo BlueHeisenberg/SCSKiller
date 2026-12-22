@@ -36,20 +36,20 @@ public sealed partial class ScsKiller
         var (gameDir, appName) = (Store.GameDir(s.Game.Id), Wine.WarmAppName(Path.GetFileName(s.Game.ExePath)));
         if (MesaLinux.SteamFolder(s.Game, PlaceSteamRoot) is var (apps, app))
             return (gameDir, appName, Path.Combine(apps, "shadercache", app.ToString(CultureInfo.InvariantCulture)), app);
-        return LauncherPlaced(s) ? (gameDir, appName, "", 0) : null;
+        return LauncherPlaced(s.Game, s.Engine) ? (gameDir, appName, "", 0) : null;
     }
 
     /// <summary>A Windows game of Heroic, Lutris or Faugus on NVIDIA's driver, outside a Flatpak: its compile goes only into the
     /// game's own file in the driver's default folder, once the game was seen reading it (<see cref="LearnWhere"/>), never
     /// into a Steam folder, and vkd3d-proton's cache isn't placed.</summary>
-    bool LauncherPlaced(GameState s) =>
-        Vendor.Caps.Profile == NvidiaLinux.Profile && !VulkanRoute(s.Game, s.Engine) && s.Game.ExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-        && LauncherPrefix.Is(s.Game) && LauncherPrefix.Of(s.Game, out _) is { CacheHome: null };
+    bool LauncherPlaced(Game g, EngineInfo? engine) =>
+        Vendor.Caps.Profile == NvidiaLinux.Profile && !VulkanRoute(g, engine) && g.ExePath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+        && LauncherPrefix.Is(g) && LauncherPrefix.Of(g, out _) is { CacheHome: null };
 
     /// <summary>A launcher's game on NVIDIA's driver in a Flatpak: the sandbox's paths aren't the host's, so its compile stays
     /// in the game's own folder.</summary>
-    bool LauncherFlatpak(GameState s) =>
-        Vendor.Caps.Profile == NvidiaLinux.Profile && LauncherPrefix.Is(s.Game) && LauncherPrefix.Of(s.Game, out _) is { CacheHome: not null };
+    bool LauncherFlatpak(Game g) =>
+        Vendor.Caps.Profile == NvidiaLinux.Profile && LauncherPrefix.Is(g) && LauncherPrefix.Of(g, out _) is { CacheHome: not null };
 
     /// <summary>A native Linux game on the Vulkan route gets its cache in Steam's folder too, taking Steam's environment for
     /// it to be the one Steam gives a game under Proton.</summary>
@@ -88,7 +88,7 @@ public sealed partial class ScsKiller
         var sandbox = launcher ? null : SteamSource.SandboxHome(root);
         var where = sandbox != null ? null : WhereOf(s.Game.Id);   // what a sandbox's processes show isn't taken (LearnWhere)
         // a launcher's set the game was seen reading stays the target with no room left: the all-or-none placement then
-        // takes an earlier one's entries out (NotGiven), as a removal does
+        // leaves what an earlier one put there and says there's no room (NotGiven)
         var outside = OutsideOf(where, anyRoom: launcher);
         return new SteamCachePlace(gameDir, appName, steamDir)
         {
@@ -97,6 +97,7 @@ public sealed partial class ScsKiller
             NvidiaRoot = outside?.Root ?? Path.Combine(steamDir, "nvidiav1"),
             Outside = outside != null,
             ReadLeaf = outside?.Leaf,
+            CompileStarts = Store.LoadGame(s.Game.Id).CompileStarts ?? [],
             Coding = outside != null ? SteamEntryCoding.Stored : NvidiaLinux.SteamCoding,
             Leaf = leaf,
             Priority = background ? WarmPriority.Idle : Settings.Priority,
@@ -152,6 +153,7 @@ public sealed partial class ScsKiller
                 seen = launcher ? Shared(where, env) : where with { OwnProcess = shortcut };
                 if (seen.Off == null) break;
             }
+        if (seen is { Shared: true, Size: > GameCacheWhere.NvidiaDefaultSize } && Store.LoadGame(s.Game.Id).PlacedTaken >= PlacedTakenMost) seen = seen with { Size = GameCacheWhere.NvidiaDefaultSize };
         // a foreign record stays until what was placed by it is out (ForgetForeignWhere)
         if (seen == null || seen == WhereOf(s.Game.Id) || ForeignWhere(s.Game.Id)) return;
         try { seen.Save(gameDir); }
@@ -163,9 +165,10 @@ public sealed partial class ScsKiller
     }
 
     /// <summary>A launcher game's set as the placer may take it: only in the driver's default folder of the game's environment
-    /// ($XDG_CACHE_HOME/nvidia, else ~/.cache/nvidia), never one its variables move elsewhere, and under the default cap with
-    /// the folder's other files counted whatever the game sets: a program run without a size deletes the oldest sets of a
-    /// folder past it.</summary>
+    /// ($XDG_CACHE_HOME/nvidia, else ~/.cache/nvidia), never one its variables move elsewhere, under the size the game sets
+    /// as far as this session's programs share it, else the default cap: one run without a size deletes the oldest sets of a folder
+    /// past the default cap, the game's file too (measured). The folder's other files count even with skip-cleanup, which stops only
+    /// the game's own driver.</summary>
     internal static GameCacheWhere Shared(GameCacheWhere where, IReadOnlyDictionary<string, string> env)
     {
         if (where.Set is not { } set) return where;
@@ -174,7 +177,7 @@ public sealed partial class ScsKiller
         return env.ContainsKey("__GL_SHADER_DISK_CACHE_PATH") || cache == null || Libc.RealPath(Path.Combine(cache, "nvidia", "GLCache")) is not { } root
             || !set.StartsWith(root + "/", StringComparison.Ordinal)
             ? new(Off: GameCacheWhere.NvidiaElsewhere)
-            : where with { Size = Math.Min(where.Size, GameCacheWhere.NvidiaDefaultSize), SkipCleanup = false, Shared = true };
+            : where with { Size = Math.Min(where.Size, long.TryParse(Environment.GetEnvironmentVariable("__GL_SHADER_DISK_CACHE_SIZE"), out var session) ? session : GameCacheWhere.NvidiaDefaultSize), SkipCleanup = false, Shared = true };
     }
 
     /// <summary>The launcher's prefix folder and its Wine prefix, links resolved: Proton's script and umu take the first as
@@ -233,8 +236,9 @@ public sealed partial class ScsKiller
     /// <summary>What the game's own file may hold: under what its .toc indexes and its cache size, the folder's other files
     /// counted unless the driver skips its cleanup, less what one session of the game adds: in a launcher game's shared default
     /// folder <see cref="GameCacheWhere.Headroom"/>, else <see cref="NvidiaLinux.SlotHeadroom"/>, which keeps a Steam game's
-    /// file, often under a larger cap, within what its .toc indexes.</summary>
-    static long OutsideLimit(GameCacheWhere where)
+    /// file, often under a larger cap, within what its .toc indexes. <paramref name="ours"/>: the last placement's bytes in
+    /// the file, counted as if they were out.</summary>
+    static long OutsideLimit(GameCacheWhere where, long ours = 0)
     {
         long others = 0, target = 0;
         if (!where.SkipCleanup && Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(where.Set))) is { } glCache)
@@ -247,7 +251,8 @@ public sealed partial class ScsKiller
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return 0; }   // the driver's cleanup may take what can't be counted
         // a shared folder holds the target's old files beside the new .bin and .toc until they take its name; the .toc's
         // 32 bytes an entry are at most a 32nd of the .bin with entries of 1 KiB or more (8.7 KB measured on average)
-        return where.Shared ? Math.Min(NvidiaLinux.CacheFileIndexed, (where.Size - others - Math.Max(GameCacheWhere.Headroom, target)) / 33 * 32)
+        // under a large size a session's growth has to stay within what the .toc indexes, as a Steam game's does
+        return where.Shared ? Math.Min(NvidiaLinux.CacheFileIndexed - NvidiaLinux.SlotHeadroom, (where.Size - others - Math.Max(GameCacheWhere.Headroom, target - ours)) / 33 * 32)
             : Math.Min(NvidiaLinux.CacheFileIndexed, where.Size - others) - NvidiaLinux.SlotHeadroom;
     }
 
@@ -375,11 +380,80 @@ public sealed partial class ScsKiller
     {
         if (Vendor.Caps.Profile == NvidiaLinux.Profile && !VulkanRoute(s.Game, s.Engine) && SteamPlaceScope(s) is var (gameDir, appName, steamDir, app)
             && (steamDir.Length == 0 || !OldLaunchLine(s.Game, app)))
+        {
+            var launcher = steamDir.Length == 0;
             // outside Steam's folder the warm's stored entries go into the game's own file after its entries: the plan's budget is the room left
-            cap = WhereOf(s.Game.Id) is { Set: { } set } where && OutsideOf(where) is var (_, _, t)
-                ? t.Limit + (1L << 30) - Math.Max(0, (File.Exists(set + ".bin") ? new FileInfo(set + ".bin").Length : 0) - (new SteamCachePlace(gameDir, appName, steamDir).Last()?.Bytes ?? 0))
-                : steamDir.Length == 0 ? cap : NvidiaLinux.PlacedCacheSize;
+            var where = WhereOf(s.Game.Id);
+            // never under what the earlier compile of this build has in the file: a smaller plan would leave the game less
+            if (launcher && OursAndRoom(where, new SteamCachePlace(gameDir, appName, "")) is var (ours, most)) cap = Math.Max(Store.LoadGame(s.Game.Id).PlacedBuild is { } placed && (BuildSeen(s.Game) ?? placed) == placed ? ours : 0, most) + (1L << 30);
+            else if (where is { Set: { } set } && OutsideOf(where) is var (_, _, t))
+            {
+                var room = t.Limit - Math.Max(0, (File.Exists(set + ".bin") ? new FileInfo(set + ".bin").Length : 0) - (new SteamCachePlace(gameDir, appName, steamDir).Last()?.Bytes ?? 0));
+                cap = (launcher ? Math.Max(room, 0) : room) + (1L << 30);
+            }
+            // a launcher's compile reaches the game only through the shared folder: all of it before the game was seen there, none once it's full
+            else cap = launcher ? (where is { Set: not null } ? 0 : GameCacheWhere.SharedMost) + (1L << 30) : NvidiaLinux.PlacedCacheSize;
+        }
     }
+
+    partial void PlanWithoutRoom(string id, GameRecord r, ref string? line)
+    {
+        if (r.Plan?.Stats is { CacheBudgetLeftOut: > 0, Recorded: 0, Generated: 0 } && WhereOf(id) is { Shared: true, Set: not null }) line = LauncherNoRoomNote;
+    }
+
+    // a launcher's compile that isn't in the file the game reads, which an earlier placement may still be
+    partial void CompileNotPlaced(Game g, EngineInfo? engine, ref string? line)
+    {
+        if (LauncherFlatpak(g) && !VulkanRoute(g, engine))
+        {
+            line = LauncherFlatpakNote;
+            return;
+        }
+        if (!LauncherPlaced(g, engine)) return;
+        var (gameDir, appName) = (Store.GameDir(g.Id), Wine.WarmAppName(Path.GetFileName(g.ExePath)));
+        var place = new SteamCachePlace(gameDir, appName, "");
+        var placed = place.Last();
+        SteamPlaceResult? last;
+        lock (_placeLock) last = _placeLast.GetValueOrDefault(g.Id);
+        var state = (last ?? placed)?.State;
+        if (OfThisBuild(g.Id) && PartIn(WhereOf(g.Id), place, placed, state) is { } part)
+        {
+            line = Format.Bytes(part) + LauncherPartEnd;
+            return;
+        }
+        // a newer compile's look that failed leaves an earlier placement standing, not this compile's
+        if (state is SteamPlaceState.Placed or SteamPlaceState.UpToDate && Standing(WhereOf(g.Id), place, placed)) return;
+        line = LauncherNote(g.Id, gameDir, appName) switch
+        {
+            LauncherUnseenNote => LauncherUnseenNote,
+            LauncherCacheOffNote => LauncherCacheOffNote,
+            LauncherSeveralNote => LauncherSeveralNote,
+            LauncherElsewhereNote => LauncherElsewhereNote,
+            LauncherNoRoomNote => LauncherNoRoomNote,
+            "Putting this cache in the game's cache file" => "Putting this cache in the game's cache file",
+            "Waiting for the game to close to update its cache file" => "Waiting for the game to close to update its cache file",
+            "Not enough free disk space to update the game's cache file" => "Not enough free disk space to update the game's cache file",
+            "Couldn't update the game's cache file yet" => "Couldn't update the game's cache file yet",
+            "The game's cache file is updated after the next compile" => "The game's cache file is updated after the next compile",
+            null when last?.State == SteamPlaceState.Nothing => "The game's cache file is updated after the next compile",
+            // a placement that doesn't stand: the game moved to another set, or the driver's cleanup took the file
+            SharedFileNote when (last ?? placed)?.Pipelines > 0 => IsPlaying(g.Id) ? "Waiting for the game to close to update its cache file"
+                : "Couldn't update the game's cache file yet",
+            _ => null,
+        };
+    }
+
+    /// <summary>The last placement left entries in the set the game reads now, not in one it read before, and the driver's
+    /// cleanup hasn't taken them: a cold launch writes a new file of that name.</summary>
+    static bool Standing(GameCacheWhere? where, SteamCachePlace place, SteamPlaceResult? last) =>
+        where?.Set is { } set && last is { State: SteamPlaceState.Placed or SteamPlaceState.UpToDate, Leaf: { } leaf, Files: { } files }
+        && files.Any(f => f.Pipelines > 0 && set.EndsWith($"/{leaf}/{f.Name}", StringComparison.Ordinal)
+            && new FileInfo(set + ".bin") is { Exists: true } bin && bin.Length >= f.Bytes) && place.Lists(set);
+
+    /// <summary>The bytes of the compile in the file the game reads while the rest isn't: what didn't fit a placement, or a
+    /// newer compile refused beside an earlier one. Null when it's all in or none is.</summary>
+    static long? PartIn(GameCacheWhere? where, SteamCachePlace place, SteamPlaceResult? placed, SteamPlaceState? state) =>
+        (placed?.Left > 0 || state == SteamPlaceState.NotGiven) && Standing(where, place, placed) ? placed!.Files!.Sum(f => f.Bytes) : null;
 
     partial void PlacedInSteam(GameState s, ref bool placed) =>
         placed = Vendor.Caps.Profile == NvidiaLinux.Profile && SteamPlaceScope(s, removal: true) is var (gameDir, _, _, _) && File.Exists(SteamCachePlace.ManifestOf(gameDir));
@@ -428,7 +502,7 @@ public sealed partial class ScsKiller
         if (Games.FirstOrDefault(x => x.Game.Id == gameId) is not { WarmedAt: not null } s) return;
         if (SteamPlaceScope(s) is not var (gameDir, appName, steamDir, app))
         {
-            if (LauncherFlatpak(s)) note = LauncherFlatpakNote;
+            if (LauncherFlatpak(s.Game)) note = LauncherFlatpakNote;
             return;
         }
         if (steamDir.Length == 0)
@@ -474,8 +548,12 @@ public sealed partial class ScsKiller
         if (where is { Off: { } off })
             return off == GameCacheWhere.NvidiaOff ? LauncherCacheOffNote : off == GameCacheWhere.NvidiaElsewhere ? LauncherElsewhereNote : LauncherSeveralNote;
         if (where is not { Set: not null }) return LauncherUnseenNote;
-        if (Unplaceable(where) != null) return LauncherNoRoomNote;
-        return (last ?? new SteamCachePlace(gameDir, appName, "").Last())?.State switch
+        var place = new SteamCachePlace(gameDir, appName, "");
+        var placed = place.Last();
+        var state = (last ?? placed)?.State;
+        if (OfThisBuild(gameId) && PartIn(where, place, placed, state) is { } part) return Format.Bytes(part) + LauncherPartEnd;
+        if (Unplaceable(where) != null && state is not (SteamPlaceState.Placed or SteamPlaceState.UpToDate)) return LauncherNoRoomNote;
+        return state switch
         {
             SteamPlaceState.Placed or SteamPlaceState.UpToDate => SharedFileNote,
             SteamPlaceState.NotGiven => LauncherNoRoomNote,
@@ -599,9 +677,16 @@ public sealed partial class ScsKiller
             PlaceDue(id, PlaceSettle);
             return;
         }
+        if (!BeginCacheWrite())
+        {
+            PlaceDue(id, PlaceSettle);
+            return;
+        }
+        using var writing = new Released(EndCacheWrite);
         using (var own = CompileLock(id))
         {
             var remove = Store.LoadGame(id).WarmedAt == null;
+            if (own != null && !remove) NoteTaken(s.Game);
             if (own != null && !PlaceAside(id) && ForgetForeignWhere(s, ct) == false)
             {
                 PlaceDue(id, TimeSpan.FromMinutes(2));
@@ -613,9 +698,15 @@ public sealed partial class ScsKiller
                 return;
             }
             SteamPlaceResult? placed = null;
-            try { placed = NotGiven(LowIo(() => remove ? placer.Remove(ct) : placer.Place(ct)), remove ? null : WhereOf(id)); }
+            try { placed = NotGiven(LowIo(() => remove ? placer.Remove(ct) : PlaceWithRoom(s, placer, ct)), placer, remove ? null : WhereOf(id)); }
             finally { Remember(id, placed); }
             var r = placed;
+            if (placer.Launcher && r.State is SteamPlaceState.Placed or SteamPlaceState.UpToDate && Store.LoadGame(id) is var kept
+                && (kept.PlacedTakenSeen && r.State == SteamPlaceState.Placed || kept.PlacedBuild != CompiledBuild(kept)))
+            {
+                (kept.PlacedTakenSeen, kept.PlacedBuild) = (kept.PlacedTakenSeen && r.State != SteamPlaceState.Placed, CompiledBuild(kept));
+                Store.SaveGame(id, kept);
+            }
             var retry = r.State switch
             {
                 SteamPlaceState.GameRunning => TimeSpan.FromMinutes(2),   // also a launch the watcher doesn't see as playing yet
@@ -628,11 +719,82 @@ public sealed partial class ScsKiller
             if (remove || r.State is SteamPlaceState.Nothing) Unwatch(id);
             else Watch(id, r.Leaf is { } leaf && !placer.Outside && placer.SteamDir.Length > 0 ? Path.Combine(placer.NvidiaRoot, "GLCache", leaf) : null, placer.Vkd3dDir);
         }
+        // after the compile's lock: the status of a launcher's compile follows its placement
+        if (Games.FirstOrDefault(x => x.Game.Id == id) is { WarmedAt: not null } now)
+        {
+            string? line = null;
+            CompileNotPlaced(now.Game, now.Engine, ref line);
+            if (line != (now.CompileNotPlaced ? now.StatusReason : null)) Refresh(now.Game, ct);
+        }
     }
 
-    /// <summary>A placement where the compile can't go where the game reads: vkd3d-proton's alone went in.</summary>
-    static SteamPlaceResult NotGiven(SteamPlaceResult r, GameCacheWhere? where) =>
-        Unplaceable(where) is { } why && r.State is SteamPlaceState.Placed or SteamPlaceState.UpToDate or SteamPlaceState.Nothing ? r with { State = SteamPlaceState.NotGiven, Why = why } : r;
+    /// <summary>Placements past the default cap that another program's driver may delete before the size falls back to it.</summary>
+    const int PlacedTakenMost = 2;
+
+    /// <summary>A launcher game's file placed past the default cap is gone or shorter: a program started without its size took it,
+    /// and each new placement writes it all again.</summary>
+    void NoteTaken(Game g)
+    {
+        if (WhereOf(g.Id) is not { Shared: true, Set: { } set, Size: > GameCacheWhere.NvidiaDefaultSize } where) return;
+        var gameDir = Store.GameDir(g.Id);
+        if (new SteamCachePlace(gameDir, Wine.WarmAppName(Path.GetFileName(g.ExePath)), "").Last() is not { State: SteamPlaceState.Placed or SteamPlaceState.UpToDate, Leaf: { } leaf, Files: { } files }
+            || !files.Any(f => f.Pipelines > 0 && set.EndsWith($"/{leaf}/{f.Name}", StringComparison.Ordinal) && new FileInfo(set + ".bin") is var bin && (!bin.Exists || bin.Length < f.Bytes))) return;
+        var rec = Store.LoadGame(g.Id);
+        if (rec.PlacedTakenSeen) return;   // the placement since didn't go in
+        bool otherDriver;
+        lock (_lock) otherDriver = _driverStale.GetValueOrDefault(g.Id);
+        // a driver update deletes its old folder: no other program took it
+        otherDriver |= rec.WarmedKeys is { Count: > 0 } keys && !keys.Any(k => k.Contains($"/{leaf}/", StringComparison.Ordinal));
+        (rec.PlacedTaken, rec.PlacedTakenSeen) = (rec.PlacedTaken + (otherDriver ? 0 : 1), true);
+        Store.SaveGame(g.Id, rec);
+        if (otherDriver) return;
+        Log?.Report($"{g.Name}: another program deleted the game's cache file ({rec.PlacedTaken} of {PlacedTakenMost})");
+        if (rec.PlacedTaken < PlacedTakenMost) return;
+        var capped = where with { Size = GameCacheWhere.NvidiaDefaultSize };
+        capped.Save(gameDir);
+        lock (_placeLock) _where[g.Id] = capped;
+        Log?.Report($"{g.Name}: its cache file stays at {Format.Bytes(capped.Size)}: a size only the game has doesn't last while other programs run without it");
+    }
+
+    /// <summary>The last placement's bytes in the file a launcher's game reads and what that file could hold of a compile with
+    /// them out; null: none of it stands there.</summary>
+    static (long Ours, long Room)? OursAndRoom(GameCacheWhere? where, SteamCachePlace place)
+    {
+        if (where is not { Shared: true, Set: { } set } || place.Last() is not { Bytes: > 0 } last || !Standing(where, place, last)) return null;
+        return (last.Bytes, OutsideLimit(where, last.Bytes) - Math.Max(0, new FileInfo(set + ".bin").Length - last.Bytes));
+    }
+
+    /// <summary>Places the compile. A launcher's that doesn't fit beside the earlier one, which counts against the room while both
+    /// lie there, goes in once that one is out, unless that one is of the same build of the game and the file would then hold less than now
+    /// (<see cref="LessThanNow"/>).</summary>
+    SteamPlaceResult PlaceWithRoom(GameState s, SteamCachePlace placer, CancellationToken ct)
+    {
+        var earlier = placer.Launcher ? placer.Last() : null;
+        var r = placer.Place(ct);
+        if (earlier == null || r.State != SteamPlaceState.NotGiven && r is not { State: SteamPlaceState.Placed, Left: > 0 }
+            || OursAndRoom(WhereOf(s.Game.Id), placer) is not var (ours, room) || room <= 0 || LessThanNow(ours, room) && Store.LoadGame(s.Game.Id) is var rec && rec.PlacedBuild == CompiledBuild(rec)
+            || r.State == SteamPlaceState.Placed && room - ours < Math.Min(GameCacheWhere.Headroom, r.LeftBytes)) return r;
+        // asked before anything goes: a full disk would leave the game without either
+        if (WhereOf(s.Game.Id)?.Set is not { } set || !placer.RoomOnDisk(new FileInfo(set + ".bin").Length - ours + room, ours))
+            return r.State == SteamPlaceState.Placed ? r : r with { State = SteamPlaceState.NoSpace, Why = "not enough free disk space to replace the earlier compile" };
+        Log?.Report($"{s.Game.Name}: taking its earlier compile out of the game's cache file first, the new one doesn't fit beside it");
+        if (SteamPlacer(s, remove: true)?.Remove(ct) is not { } gone) return r;
+        return gone.State is SteamPlaceState.Removed or SteamPlaceState.Nothing && SteamPlacer(s) is { } again ? again.Place(ct) : gone;
+    }
+
+    /// <summary>What the game's file holds is of the build the last compile was made for: an earlier one's isn't part of it.</summary>
+    bool OfThisBuild(string id) => Store.LoadGame(id) is var r && (r.PlacedBuild == null || r.PlacedBuild == CompiledBuild(r));
+
+    static string? CompiledBuild(GameRecord r) => r.WarmedGameVersion ?? r.WarmedExeStamp;
+
+    // the game's own entries grow each session: a tenth less still lets a new compile in, and the page then says a part is
+    static bool LessThanNow(long ours, long room) => room < ours - ours / 10;
+
+    /// <summary>A placement where the compile can't go where the game reads: vkd3d-proton's alone went in. Outside Steam's folder
+    /// a compile already in the game's file stays up to date, the file itself leaving no room.</summary>
+    static SteamPlaceResult NotGiven(SteamPlaceResult r, SteamCachePlace placer, GameCacheWhere? where) =>
+        Unplaceable(where) is { } why && (r.State is SteamPlaceState.Placed or SteamPlaceState.Nothing || r.State == SteamPlaceState.UpToDate && !placer.Launcher)
+            ? r with { State = SteamPlaceState.NotGiven, Why = why } : r;
 
     /// <summary>The game's Steam cache and vkd3d-proton's are set aside for its before run (<see cref="SetAsideSteam"/>, under
     /// the game's compile lock as a placement): the placer leaves them and what the run makes alone until they're back.</summary>
@@ -714,7 +876,7 @@ public sealed partial class ScsKiller
                 placer = SteamPlacer(s, remove: remove)!;
                 break;
         }
-        var r = NotGiven(remove ? placer.Remove(ct) : placer.Place(ct), remove ? null : WhereOf(s.Game.Id));
+        var r = NotGiven(remove ? placer.Remove(ct) : PlaceWithRoom(s, placer, ct), placer, remove ? null : WhereOf(s.Game.Id));
         Remember(s.Game.Id, r);
         List<string> details = [$"state: {r.State}"];
         if (!remove && r.State == SteamPlaceState.GameRunning && LearnSlot(s) is { } slot) details.Add($"own slot: {slot}");

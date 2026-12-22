@@ -109,7 +109,7 @@ static partial class WarmHost
         if (mesa && p.CacheHome != null
             && (why = !p.Proton ? FlatpakMesaError : LinuxStartup.InFlatpak ? InFlatpakLauncherError : NoSystemd.Value ? FlatpakLauncherNoSystemdError : null) != null)
             return null;
-        if (p.Proton) return ProtonContext.For(p, game.InstallDir, steamRoot, out why, sandboxed: mesa && p.CacheHome != null) is { } ctx ? (ctx, p) : null;
+        if (p.Proton) return ProtonContext.For(p, game.InstallDir, steamRoot, out why, sandboxed: mesa && p.CacheHome != null, exe: game.ExePath) is { } ctx ? (ctx, p) : null;
         why = WineProblem(p);
         return why == null ? (null, p) : null;
     }

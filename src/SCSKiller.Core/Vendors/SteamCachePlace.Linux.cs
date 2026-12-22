@@ -14,7 +14,7 @@ namespace SCSKiller.Core.Vendors;
 
 /// <summary><see cref="Unmerged"/>: a steamapp_shader_cache&lt;n&gt; that isn't SCSKiller's own slot as it wrote it waits for
 /// Steam's merge at the game's exit.
-/// <see cref="NotGiven"/>: the game doesn't read Steam's folder, and the compile can't go whole where it reads.</summary>
+/// <see cref="NotGiven"/>: the game doesn't read Steam's folder, and the compile can't go where it reads, whole, or for a launcher's game more of it than is there.</summary>
 enum SteamPlaceState { Nothing, Placed, UpToDate, Removed, GameRunning, SteamBusy, OtherBucket, NextCompile, NoSpace, Failed, Unmerged, NotGiven }
 
 /// <summary>One of the <see cref="SteamTarget"/> files as a placement left it: the warm's entries in it, and Steam's before
@@ -97,6 +97,9 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
     /// <summary>The bytes free on the file system of a folder. Tests: a stand-in.</summary>
     public Func<string, long> FreeSpace { get; init; } = path => new DriveInfo(path).AvailableFreeSpace;
 
+    /// <summary>When the game's compiles started: a file that takes what fits gets the newest one's sets first.</summary>
+    public IReadOnlyList<DateTimeOffset> CompileStarts { get; init; } = [];
+
     public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.Now;
 
     /// <summary>What must stay free beyond the files a placement writes.</summary>
@@ -124,8 +127,14 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
 
     /// <summary>The targets are files the game writes in a driver folder outside Steam's (its default one), which other apps'
     /// files share: only the targets' holders block, nothing merges there, and the warm's entries all go in or none of
-    /// SCSKiller's stay (<see cref="SteamPlaceState.NotGiven"/>).</summary>
+    /// SCSKiller's stay (<see cref="SteamPlaceState.NotGiven"/>), except in a <see cref="Launcher"/>'s file, which takes what fits.</summary>
     public bool Outside { get; init; }
+
+    /// <summary>A game Steam doesn't run. Its file's limit is what the driver's shared folder leaves beside that file, so it falls
+    /// as the file grows and the look after a placement has a lower one. There a compile stays until a new one puts more in, and the
+    /// driver's cap on the folder decides the rest: a limit on what stays would take out what was just placed. A Steam game's
+    /// limit doesn't move with its own file and holds back what one session adds, so its compile makes room past it.</summary>
+    public bool Launcher => steamDir.Length == 0;
 
     /// <summary>The "&lt;driver&gt;/&lt;gpu&gt;" folder the game was seen reading; null: not known.</summary>
     public string? ReadLeaf { get; init; }
@@ -158,6 +167,12 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
 
     string Config => string.Join(';', Targets.Select(t => $"{t.Name}:{t.Limit}:{(t.Slot ? $"slot:{t.Headroom}" : t.SteamFirst ? "steam" : "ours")}"
         + (t.WithSlot > 0 ? $":{t.WithSlot}" : ""))) + $";{Coding}";
+
+    /// <summary>Whether <paramref name="placed"/>, the <see cref="Config"/> of the last placement, is this one. A
+    /// <see cref="Launcher"/>'s limits don't count.</summary>
+    bool SameConfig(string placed) => Launcher ? WithoutLimits(placed) == WithoutLimits(Config) : placed == Config;
+
+    static string WithoutLimits(string config) => string.Join(';', config.Split(';').Select(t => t.Split(':') is { Length: >= 3 } f ? $"{f[0]}:{f[2]}" : t));
 
     /// <summary>Places what isn't up to date: the warm's NVIDIA sets, then vkd3d-proton's cache. Never throws for I/O: the
     /// result says why it failed.</summary>
@@ -215,6 +230,10 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
         var target = Path.Combine(NvidiaRoot, "GLCache", leaf);
         var coded = Coding == SteamEntryCoding.LeafDictionary;
         if (!coded) names = Rewritten(leaf);
+        // a file that takes what fits keeps the compile's front: the order the warm wrote its sets, which a rewrite's free number doesn't keep but its write time does
+        // the newest compile's sets first: what it found compiled already is in the older ones
+        if (Launcher) names = [.. names.Select(n => (Name: n, At: File.GetLastWriteTimeUtc(Path.Combine(NvidiaLinuxAppCache.CacheDir(gameDir), leaf, n + ".bin"))))
+            .OrderByDescending(n => CompileStarts.Count(c => c.UtcDateTime <= n.At)).ThenBy(n => n.At).Select(n => n.Name)];
         using var sets = WarmSets.Read(Path.Combine(NvidiaLinuxAppCache.CacheDir(gameDir), leaf), names, dictionaries: coded);
         if (sets.All.Count == 0) return new(SteamPlaceState.Nothing, leaf, Why: NoSets);
         var sources = sets.Fingerprint;
@@ -223,7 +242,7 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
         else
         {
             try { nv = PlaceCoded(m, target, leaf, sets, ct); }
-            catch (Refused e) when (e.State == SteamPlaceState.NotGiven && m != null)
+            catch (Refused e) when (e.State == SteamPlaceState.NotGiven && m != null && !Launcher)
             {
                 RemoveLocked(ct);
                 throw;
@@ -744,6 +763,12 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
                 if (setMoved) throw e as Refused ?? new Refused(SteamPlaceState.Failed, $"SCSKiller's entries in the game's earlier cache file can't be taken out yet: {e.Message}", leaf);
                 if (e is not Refused { Once: true } || Tell(e.Message)) Log?.Invoke($"what was placed in {m.Target} stays there: {e.Message}");
             }
+        // its entries are out of the earlier set, and a refusal below would leave the record saying they're in
+        if (setMoved && Launcher)
+        {
+            m!.Last = null;
+            SaveManifest(m);
+        }
         using var dir = OpenLeaf(target, make: true)!;
         Lock(dir, leaf);
         var same = m != null && !moved;
@@ -833,7 +858,8 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
                 o.Write |= o.Warm.Count > 0 || o.Ours;
             }
             var left = warm.Skip(at).ToList();
-            if (Outside && coding == SteamEntryCoding.Stored) AllIn(left, leaf);
+            // a launcher's file never takes less than it holds: its limit falls as the file grows (Launcher)
+            if (Outside && coding == SteamEntryCoding.Stored && (!Launcher || outs.Sum(o => o.WarmBytes) <= outs.Sum(o => o.Mine.Sum(r => r.Length)))) AllIn(left, leaf);
             if (coding == SteamEntryCoding.Stored) KeepRecorded(files, outs, removal: false, recorded);
             var need = outs.Where(o => o.Write && o.Count > 0).Sum(o => o.End + GlCacheFile.HeaderSize + (long)GlCacheFile.RecordSize4 * o.Count);
             if (FreeSpace(target) is var free && free < need + Margin)
@@ -843,7 +869,7 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
             DictPlaced? coded = null;
             if (coding == SteamEntryCoding.LeafDictionary) (left, coded) = PlaceEncoded(m, note, dir, leaf, outs, files, recorded, framed, sets, warm, known, ct);
             else foreach (var o in outs.Where(o => o.Write && o.Count > 0)) WriteTemp(dir.At, o, sets, known, ct);
-            if (Outside) AllIn(left, leaf);
+            if (Outside && !Launcher) AllIn(left, leaf);
             Check(dir.At, leaf);
             if (outs.FirstOrDefault(o => !o.Existing.Unchanged(dir.At, o.Target.Name)) is { } changed)
                 throw new Refused(SteamPlaceState.SteamBusy, $"{changed.Target.Name} changed meanwhile", leaf);
@@ -865,6 +891,13 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
             foreach (var o in outs) o.Existing.Dispose();
             CleanUp(dir, known);
         }
+    }
+
+    /// <summary>The disk has room to write <paramref name="bytes"/> of entries into the target once <paramref name="freed"/> are out.</summary>
+    public bool RoomOnDisk(long bytes, long freed)
+    {
+        try { return FreeSpace(Path.Combine(NvidiaRoot, "GLCache")) + freed >= bytes + bytes / 32 + Margin; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 
     void AllIn(List<(int Set, Record Record)> left, string leaf)
@@ -891,6 +924,8 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
         if (o.End > NvidiaLinux.CacheFileIndexed) throw new InvalidDataException($"{o.Target.Name} would come out {o.End} bytes, past what its .toc indexes");
         var steamHeaders = o.Target.SteamFirst && o.Existing is { Exists: true, Broken: null };
         var (tocHeader, binHeader) = steamHeaders ? (o.Existing.TocHeader, o.Existing.BinHeader) : o.Headers ?? (sets!.All[0].Header, sets.All[0].Header);
+        // the warm's own files are version 3: in its default folder the driver discards those and starts the file again (measured)
+        if (Outside && !steamHeaders) (tocHeader, binHeader) = (GlCacheFile.AsVersion4(tocHeader), GlCacheFile.AsVersion4(binHeader));
         var mode = o.Existing.Exists ? o.Existing.Mode : UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
         var buffer = new byte[1 << 16];
         using var s = new Sink(o, () => Create(Path.Combine(dir, TempPrefix + o.Target.Name + ".bin"), mode, known), tocHeader, binHeader, mode);
@@ -1510,7 +1545,7 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
     /// it refuses isn't up to date.</summary>
     bool UpToDate(Manifest m, string target, string sources)
     {
-        if (m.Pending || m.Target != target || m.Config != Config || m.Sources != sources) return false;
+        if (m.Pending || m.Target != target || !SameConfig(m.Config) || m.Sources != sources) return false;
         Folder? leaf;
         try { leaf = OpenLeaf(target, make: false); }
         catch (Refused) { return false; }
@@ -1527,6 +1562,8 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
             }
             // Steam's merge drops entries, or the cache was cleared: what didn't fit may now
             if (m.Last is { Left: > 0 } && Math.Max(e.BinLength, 0) < f.Bin) return false;
+            // a launcher's limit rose, with a larger size or other files gone: a rewrite only for all of it or a session's worth of room
+            if (Launcher && m.Last is { Left: > 0 } l && t.Limit - Math.Max(e.BinLength, 0) >= Math.Min(GameCacheWhere.Headroom, l.LeftBytes)) return false;
             // a session since the slot was left empty: what it wrote decides whether the slot is filled again
             if (m.PastHeadroom && e.BinLength != f.Bin) return false;
             if (f.Keys == 0) continue;
@@ -1536,7 +1573,7 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
                 continue;
             }
             // Steam's merge grows the file: SCSKiller's entries then make room
-            if (e.BinLength < 0 || e.BinLength > t.Limit || !e.TocRead || e.Sums(out _) is not { } sums) return false;
+            if (e.BinLength < 0 || e.BinLength > (Launcher ? NvidiaLinux.CacheFileIndexed : t.Limit) || !e.TocRead || e.Sums(out _) is not { } sums) return false;
             // the game's copy of a key folds in front and replaces SCSKiller's
             var held = e.Records.Select((r, i) => new Placed(Key.Of(r.Key), sums[i])).ToHashSet();
             if (!ReadOurs(t.Name).All(held.Contains)) return false;
@@ -2118,6 +2155,18 @@ sealed partial class SteamCachePlace(string gameDir, string appName, string stea
     {
         try { return LoadManifest() is { Pending: false } m ? m.Last : null; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
+    }
+
+    /// <summary>The .toc of <paramref name="set"/> lists the keys placed in it. False when it or their list can't be read.</summary>
+    public bool Lists(string set)
+    {
+        try
+        {
+            if (GlCacheFile.ReadToc(File.ReadAllBytes(set + ".toc"), out _, v4: true) is not var (_, records)) return false;
+            var keys = records.Select(r => Key.Of(r.Key)).ToHashSet();
+            return ReadOurs(Path.GetFileName(set)) is { Count: > 0 } ours && ours.All(p => keys.Contains(p.Key));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 
     HashSet<Placed> ReadOurs(string name)

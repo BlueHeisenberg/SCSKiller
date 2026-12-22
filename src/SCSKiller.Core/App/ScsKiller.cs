@@ -130,6 +130,7 @@ public sealed partial class ScsKiller : IScsKiller
     QueueStage _stage;
     IWarmRun? _run;
     CancellationTokenSource? _itemCts;
+    int _foldsEnded;                                 // 1 once EndFolds kept any more merge from starting
     volatile bool _foldHalt;                         // a stop or a quit since the compile's fold began: it rolls back
     string? _yielding;                               // the plan check cancelled for a user's compile: queued again
     Task? _abandoned;                                // that check's read or plan, left to end on its own: it is queued again after it
@@ -146,7 +147,8 @@ public sealed partial class ScsKiller : IScsKiller
     {
         Only = only;
         _sources = sources.ToList();
-        VacCheck = g => Vac.Is(g, leftOut: LeftOutFolder);
+        VacCheck = g => VacNow(g) != false;
+        VacUnknownCheck = g => VacNow(g) == null;
         FullAntiCheatCheck = FullWalk;
         Vendor = vendor;
         _reader = reader;
@@ -155,6 +157,7 @@ public sealed partial class ScsKiller : IScsKiller
         if (planner is Planner p) p.UsesShared = id => SharedHashesOn(id, free: true);
         _warmer = warmer;
         Store = new AppStore(dataDir);
+        _earlier = new(Store);
         if (!_ledgerSet && SameDir(dataDir, AppStore.DefaultDir))
         {
             SettleRecorderFolder(dataDir, m => RecordersLog(Store.DataDir, m));
@@ -166,6 +169,9 @@ public sealed partial class ScsKiller : IScsKiller
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { RecordersLog(Store.DataDir, $"the records' scskiller.cfg entries weren't moved yet: {e.Message}"); }
         D3DSCache.Warn = m => Log?.Report(m);
         GameFiles.Warn = m => Log?.Report(m);
+        GameFiles.MayWait = () => !Monitor.IsEntered(_recorderLock);
+        GameFiles.LeftOutFolders = () => Settings.LeftOutFolders is var folders && !Store.LeftOutKnown ? null : folders ?? [];
+        PurpleSource.LauncherLeftOut = LeftOutFolder;
         CarvedReader.Warn = m => Log?.Report(m);
         D3DSCache.SweepWarmRegistrations();
         GenRam.Sweep();
@@ -269,11 +275,12 @@ public sealed partial class ScsKiller : IScsKiller
     public bool RedetectGpu()
     {
         GpuInfo before;
+        string? dxgiBefore, dxgiNow;
         lock (_gpuLock)
             try
             {
                 if (Adapters?.Invoke() is not { } all) return false;
-                (before, var note, var id) = (Vendor.Gpu, GpuRestartNote, DriverId);
+                (before, var note, var id, dxgiBefore) = (Vendor.Gpu, GpuRestartNote, DriverId, _known?.Gpu.DriverVersion);
                 if (Followed(all) is { } now)
                 {
                     _goneSince = null;
@@ -288,13 +295,15 @@ public sealed partial class ScsKiller : IScsKiller
                 else if (Clock() - (_goneSince ??= Clock()) >= GpuGoneAfter && GpuBackends.Pick(all, Settings.Gpu, Settings.ExperimentalIntel) is { } other)
                     GpuRestartNote = $"Restart SCSKiller to use {other.Gpu.Name}";
                 if (GpuRestartNote == note && Vendor.Gpu == before && DriverId == id) return false;
+                dxgiNow = _known?.Gpu.DriverVersion;
             }
             catch (Exception e)
             {
                 Log?.Report($"re-detecting the GPU failed: {e.Message}");
                 return false;
             }
-        Log?.Report(GpuRestartNote ?? $"GPU: {before.Name}, driver {before.DriverVersion} -> {Vendor.Gpu.Name}, driver {Vendor.Gpu.DriverVersion}");
+        // the label can be a registry value, the adapter's version is what DXGI or Vulkan lists: a mismatch shows a stale one
+        Log?.Report(GpuRestartNote ?? $"GPU: {before.Name}, driver {before.DriverVersion} (the adapter reports {dxgiBefore ?? "nothing"}) -> {Vendor.Gpu.Name}, driver {Vendor.Gpu.DriverVersion} (the adapter reports {dxgiNow ?? "nothing"})");
         DropStaleKept();
         GpuChanged?.Invoke();
         return true;
@@ -349,7 +358,7 @@ public sealed partial class ScsKiller : IScsKiller
             && r.WarmedDriverId == s.Id && r.Plan?.Platform != VulkanPlan.Platform
             && r.Plan?.Stats is not { D3D11Shaders: > 0, Recorded: 0, Generated: 0, MiddlewareItems: 0 } && KeepsD3DSCache(r.WarmedDriverVersion);
         // the driver made that launch miss, not the game: no Aftermath retry, no unreached verdict
-        if (lost) (r.WarmedDriverId, r.AftermathRetry, r.AftermathPlainHits, r.UnreachedWarm) = (LostD3DSCache, null, null, null);
+        if (lost) (r.WarmedDriverId, r.AftermathRetry, r.AftermathPlainHits, r.UnreachedWarm, r.WarmedFront) = (LostD3DSCache, null, null, null, null);
         return warmed | crashed | lost;
     }
 
@@ -416,6 +425,11 @@ public sealed partial class ScsKiller : IScsKiller
         {
             field = value;
             Download.Log = value;
+            if (value != null && Store.RestrictedNote is { } note)
+            {
+                Store.RestrictedNote = null;
+                value.Report(note);
+            }
             if ((_reader as UnrealReader ?? (_reader as EngineReaders)?.Get<UnrealReader>()) is { } unreal) unreal.Log = value;
         }
     }
@@ -427,7 +441,7 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>A command-line call for one game: the games this rejects list unchecked, and nothing of theirs is read or
     /// written (an engine detection stores the AES key it finds in the exe). Null: every game.</summary>
     public Func<Game, bool>? Only { get; }
-    bool InScope(Game g) => Only?.Invoke(g) != false;
+    bool InScope(Game g) => Only?.Invoke(g) != false && !SteamManifests.Silent(g);
 
     /// <summary><see cref="Only"/> by game id, for upkeep that has only ids or game folder names: by the listed game, else the last
     /// discovery's, else the id alone (a folder's name stands in for it, so Only takes the id's folder form too).</summary>
@@ -449,7 +463,7 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>The app's and the CLI's start: a welcome never closed and no default recorder on record is a new install, whose
     /// game folders wait for the welcome (<see cref="Reconcile"/>). A recorder on record is an install from before the box: as ever.
     /// So is a settings.json that can't be read: its defaults are nobody's choice.</summary>
-    public void AwaitWelcome() => AwaitsWelcome = !Settings.WelcomeSeen && (Store.SettingsWereUnreadable || !DefaultRecorderOnRecord());
+    public void AwaitWelcome() => AwaitsWelcome = !Settings.WelcomeSeen && (Store.SettingsFellBack || Store.SettingsWereUnreadable || !DefaultRecorderOnRecord());
     public bool AwaitsWelcome { get; private set; }
     /// <summary>The welcome's recorder box as it opens.</summary>
     public static readonly bool RecorderTicked = true;
@@ -479,8 +493,12 @@ public sealed partial class ScsKiller : IScsKiller
     internal bool D3D11OnRecord { get; set; } = OperatingSystem.IsLinux();
     /// <summary>Roots of D3DSCache and of the folders games write their own shader caches in. Replaceable for tests.</summary>
     /// <summary>SCSKILLER_TEST_APPDATA: a test run's stand-in for %USERPROFILE%\AppData.</summary>
+#if SCSK_TEST_HOOKS
     public string LocalAppData { get; set; } = Environment.GetEnvironmentVariable("SCSKILLER_TEST_APPDATA") is { Length: > 0 } test
         ? Path.Combine(test, "Local") : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+#else
+    public string LocalAppData { get; set; } = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+#endif
     public string MyGames { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "My Games");
     public string Documents { get; set; } = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
     public string RoamingAppData { get; set; } = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
@@ -554,8 +572,11 @@ public sealed partial class ScsKiller : IScsKiller
             maximumChanged |= value.RecordAntiCheatGames != Settings.RecordAntiCheatGames;   // GameState.RiskEligible
             maximumChanged |= value.CompileRayTracing != Settings.CompileRayTracing;
             maximumChanged |= value.HddMode != Settings.HddMode || !(value.HddDrives ?? []).SequenceEqual(Settings.HddDrives ?? []);   // off: the games never checked are read now
-            Store.SaveSettings(value);
-            _settings = value;
+            lock (_settingsWrite)
+            {
+                Store.SaveSettings(value);
+                _settings = value;
+            }
             if (welcomed) AwaitsWelcome = false;
             // Stale reasons (and RecordingPaused) depend on it. Re-evaluated off the caller's thread (the GUI's: Evaluate does
             // disk IO per game), one pass at a time so a quick toggle back ends on the current setting; the new states come as GameChanged.
@@ -588,6 +609,7 @@ public sealed partial class ScsKiller : IScsKiller
         }
     }
     readonly object _refreshLock = new();
+    readonly object _settingsWrite = new();   // Reopen writes from a scan's thread: a change of the user's is never saved over
     readonly object _scanLoop = new();
 
     /// <summary>The last settings change's re-evaluation of every game (<see cref="Settings"/>).</summary>
@@ -707,6 +729,7 @@ public sealed partial class ScsKiller : IScsKiller
                 Interlocked.Decrement(ref _scanning);
                 if (update) Interlocked.Decrement(ref _updateScans);
                 Progress(null);
+                WatchLibraries();
             }
         }, ct);
 
@@ -762,6 +785,8 @@ public sealed partial class ScsKiller : IScsKiller
         if (Only != null)
             try { MigrateInis(Store, scope: IdScope()); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { RecordersLog(Store.DataDir, $"the records' scskiller.cfg entries weren't moved yet: {e.Message}"); }
+        SteamManifests.AskAgain();
+        var asked = Only == null ? AskPlaces() : ([], []);   // before the last list is up: the watcher looks into its games' folders
         CleanOfflineSessions();   // before any game is read or written
         RedetectGpu();   // a driver updated while the app runs: the states below compare against it
         AdoptDismissals(Snapshot());
@@ -771,10 +796,7 @@ public sealed partial class ScsKiller : IScsKiller
             ReShade.ForgetProbes();
             WeGameSource.ForgetWalks();
         }
-        if (!force && !userRequested && !Settings.ScanAtStart && Store.LoadList() is { } kept && kept.Build == CoreBuild && kept.Driver == DriverId
-            && Store.LoadDiscovered(CoreBuild) is { Count: > 0 } listed)
-            return Listed(started, discovering, kept.Games, listed);
-        // the first scan: the last list shows until this one's replaces it, as a start with ScanAtStart off would show it
+        // the first scan: the last list shows until this one's replaces it
         bool Empty() { lock (_lock) return _listed == 0 && _games.Count == 0; }
         if (Empty() && Store.LoadList() is { } last && last.Build == CoreBuild && last.Driver == DriverId)
         {
@@ -784,6 +806,10 @@ public sealed partial class ScsKiller : IScsKiller
                     _games = last.Games.Where(x => !Unlisted(x.Game.Id)).Select(x => x with { Playing = IsPlaying(x.Game.Id) }).ToList();
             if (shown) Progress(ScanProgress);
         }
+        AwaitPlaces(asked, ct);
+        if (!force && !userRequested && !Settings.ScanAtStart && Store.LoadList() is { } kept && kept.Build == CoreBuild && kept.Driver == DriverId
+            && Store.LoadDiscovered(CoreBuild) is { Count: > 0 } listed)
+            return Listed(started, discovering, kept.Games, listed);
         var (found, unresolved, failed) = Discover(Store.LoadDiscovered(CoreBuild), s => s.Discover(), fresh: userRequested);
         if (failed) lock (_lock) _discoveryFailed = Math.Max(_discoveryFailed, started);
         var states = new List<GameState>();
@@ -954,7 +980,7 @@ public sealed partial class ScsKiller : IScsKiller
         var picked = new Dictionary<string, ShippingPick>();
         Game Shipping(Game g)
         {
-            if (GameFiles.IsShipping(g.ExePath)) return g;
+            if (GameFiles.IsShipping(g.ExePath) || SteamManifests.Silent(g)) return g;
             if (!InScope(g)) return picks.GetValueOrDefault(g.Id) is { } saved && saved.Named == g.ExePath && File.Exists(saved.Exe) ? g with { ExePath = saved.Exe } : g;
             var stamp = RootStamp(g);
             if (stamp == null || picks.GetValueOrDefault(g.Id) is not { } pick || pick.Named != g.ExePath || pick.Stamp != stamp
@@ -981,7 +1007,9 @@ public sealed partial class ScsKiller : IScsKiller
             {
                 Progress($"Scanning {SourceName(source)}… {found.Count} games found");
                 // also the last list's games a start with ScanAtStart off reuses unread
-                var named = list(source).Where(g => g.Store == Core.Store.Manual || !leftOut(g.InstallDir)).ToList();
+                var read = list(source);
+                if (source is SteamSource) read = [.. read, .. ManifestUnread(before, read)];
+                var named = read.Where(g => g.Store == Core.Store.Manual || !leftOut(g.InstallDir)).ToList();
                 foreach (var g in named)   // the folders of both the exe the user picked and the one it runs; a folder's game is only left out
                     if (g.Store == Core.Store.Manual && !(source is ManualSource m && m.InFolder(g.Id)) && found.FirstOrDefault(f => GameFiles.Inside(f.InstallDir, g.ExePath)) is { } owner
                         && new[] { g, Shipping(g) }.Distinct().Where(at => InScope(at) && InScope(owner)).Select(at => AdoptManual(at, owner)).ToList() is [_, ..] left && left.All(l => l))   // else pending for the next whole scan
@@ -1027,11 +1055,49 @@ public sealed partial class ScsKiller : IScsKiller
             }
         }).ToList();
         Game Saved(Game g) =>   // the saved resolution, unchecked
-            Store.LoadGame(g.Id) is var r && r.ChosenExe is { } rel && g.Store != Core.Store.Manual ? g with { ExePath = Path.GetFullPath(Path.Combine(g.InstallDir, rel)) }
+            SteamManifests.Silent(g) ? known.GetValueOrDefault(g.Id) ?? g : Store.LoadGame(g.Id) is var r && r.ChosenExe is { } rel && g.Store != Core.Store.Manual ? g with { ExePath = Path.GetFullPath(Path.Combine(g.InstallDir, rel)) }
             : g.Store != Core.Store.Manual && GameExes.Current.Exe(g, () => null) is { } listed && Path.GetFullPath(Path.Combine(g.InstallDir, listed)) is var at
                 && GameFiles.InsideNoLinks(g.InstallDir, at) ? g with { ExePath = at }
             : r is { RunsExe: { } exe } && !LeavesUnreal(g.ExePath, exe, r.RunsExeProven) ? g with { ExePath = exe } : g;
+        // the list's exe, the one it plays under and discovery's: a game may run under any
+        var ran = Games.Select(s => s.Game).Where(g => _playing.Contains(g.Id) && _ranAs.ContainsKey(g.Id)).Select(g => g with { ExePath = Path.Combine(g.InstallDir, _ranAs[g.Id]) });
+        _silentGames = [.. Games.Select(s => s.Game).Concat(ran).Concat(_silentGames).Concat(before).Where(g => SteamManifests.Silent(g) && !found.Any(f => f.Id == g.Id)).DistinctBy(g => (g.Id, g.ExePath))];
         return (found, unresolved, failed);
+    }
+
+    /// <summary>The Steam games listed before whose manifest is there but the VAC check can't read, their exe too: they stay listed,
+    /// or no pass could put back a recorder taken out for it (<see cref="WalkRecorderGames"/>). Only on a fixed drive and through no
+    /// link, so no look here waits for a server or reaches a left out folder.</summary>
+    List<Game> ManifestUnread(List<Game> before, IReadOnlyList<Game> read)
+    {
+        if (!OperatingSystem.IsWindows()) return [];   // OnFixedDrive follows links there
+        var listed = read.Select(g => SteamSource.AppId(g.Id)).ToHashSet();
+        return before.DistinctBy(g => g.Id).Where(g => SteamSource.AppId(g.Id) is { } app && !listed.Contains(app) && !LeftOutFolder(g.ExePath) && !SteamManifests.Silent(g) && Kept(g, app)).ToList();
+
+        static bool Kept(Game g, uint app)
+        {
+            try
+            {
+                var exe = Path.GetFullPath(g.ExePath);
+                var at = exe.IndexOf(SteamSource.CommonPart, StringComparison.OrdinalIgnoreCase);
+                if (at < 0 || !GameFiles.Inside(g.InstallDir, exe)) return false;
+                var apps = exe[..(at + SteamSource.AppsPart.Length)];
+                if (!OnFixedDrive(g.InstallDir, apps, Path.GetDirectoryName(exe)!)) return false;
+                var acf = Path.Combine(apps, $"appmanifest_{app}.acf");
+                return Direct(acf) && SteamManifests.Parse(acf, out _) == null && Present(acf) && Direct(exe);   // null also for one gone since
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
+        }
+
+        // there, and no link on the way: from the drive down, so nothing behind one is asked for
+        static bool Direct(string path)
+        {
+            for (var end = path.IndexOf(Path.DirectorySeparatorChar, 3); ; end = path.IndexOf(Path.DirectorySeparatorChar, end + 1))
+            {
+                if (Reparse(end < 0 ? path : path[..end])) return false;
+                if (end < 0) return Present(path);
+            }
+        }
     }
 
     /// <summary>The game with its Unreal Shipping exe whatever exe its store or the user named (<see cref="GameFiles.GameExe"/>):
@@ -1435,7 +1501,7 @@ public sealed partial class ScsKiller : IScsKiller
     {
         var codec = Codecs.Reason(e);
         Log?.Report($"{g.Name}: couldn't be read: {(codec == null ? e.Message : e.ToString())}");
-        return Unread(g, codec ?? $"couldn't read its files: {e.Message}", out driverStale);
+        return Unread(g, codec ?? $"couldn't read its files: {UriUserInfo.Strip(e.Message)}", out driverStale);
     }
 
     GameState Unread(Game g, string reason, out bool driverStale)
@@ -1458,7 +1524,7 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>The recording is held back only by an anti-cheat check that didn't finish: the Library says it is checking,
     /// never that anti-cheat was found. VAC, read from Steam's data, is still named.</summary>
-    public static bool CheckingAntiCheat(GameState s) => s is { AntiCheatUnfinished: true, Vac: false }
+    public static bool CheckingAntiCheat(GameState s) => s.AntiCheatOpen
         && (s.Status == GameStatus.NeedsRecording || s.Status == GameStatus.Unsupported && s.StatusReason.StartsWith("needs a recording", StringComparison.Ordinal));
 
     public const string CheckingAntiCheatTitle = "Checking for anti-cheat";
@@ -1480,7 +1546,7 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>Its anti-cheat is Other only because its check didn't finish: text says so instead of naming anti-cheat. VAC,
     /// read from Steam's data, is still named.</summary>
-    public static bool AntiCheatOpen(GameState s) => s is { AntiCheatUnfinished: true, Vac: false };
+    public static bool AntiCheatOpen(GameState s) => s.AntiCheatOpen;
 
     /// <summary>A "needs a recording" reason's end for a game with anti-cheat, after "needs a recording" (<see cref="NeedsRecording"/>):
     /// the way to record it, where there is one.</summary>
@@ -1710,9 +1776,10 @@ public sealed partial class ScsKiller : IScsKiller
             try { Store.SaveGame(g.Id, rec); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log?.Report($"{g.Name}: couldn't save its record: {e.Message}"); }
         var vac = VacCheck(g);
+        var vacUnknown = vac && VacUnknownCheck(g);
         if (vac && (rec.RecorderFiles.Count > 0 || rec.RecorderChained != null || rec.VulkanLayer != null || ProxyOnDisk(g)))
         {
-            TakeOutNow(g, "VAC found");   // the command line doesn't reconcile
+            TakeOutVac(g);   // the command line doesn't reconcile
             rec = Store.LoadGame(g.Id);   // what the removal left
         }
         // anti-cheat seen: off the AGS app-name path for good (a risk session is let through separately, AgsEligible). VAC isn't
@@ -1729,9 +1796,10 @@ public sealed partial class ScsKiller : IScsKiller
             try { Store.SaveGame(g.Id, rec); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log?.Report($"{g.Name}: couldn't save its record: {e.Message}"); }
         }
+        var suggest = antiCheat == AntiCheat.None && !vac && !Unconfirmed(g);   // GameState.MaySuggestRecording
         if (engine != null && check.Reason.Contains(Planner.Untested) && RootSig.Verified(engine))
             check = check with { Reason = check.Reason.Replace(Planner.Untested, Planner.NoRecording) };
-        else if (antiCheat != AntiCheat.None || vac) check = check with { Reason = check.Reason.Replace(Planner.Untested, Planner.UntestedNote) };
+        else if (!suggest) check = check with { Reason = check.Reason.Replace(Planner.Untested, Planner.UntestedNote) };
         // no session records every shader, so anti-cheat keeps such a game as it was
         if ((antiCheat != AntiCheat.None || vac) && (Planner.Recorded11(engine, Vendor.Caps) || CarvedReader.Recorded11(engine) && !GameFiles.Is32Bit(g.ExePath))) check = new(Readiness.Unsupported, engine!.Unsupported ?? "encrypted game files");
         var manifest = SharedHashesOn(g.Id, free: true) ? LocalManifest() : null;
@@ -1743,7 +1811,7 @@ public sealed partial class ScsKiller : IScsKiller
         var rtSkipped = !RayTracing(rec);   // nothing asked for it until the plan check or the next compile leaves it out
         var rtUnseen = NeedsRtRecording(rec.Plan?.Stats) && !rtToPlan && rec.RtUnseen && !rtSkipped;
         var rt = NeedsRtRecording(rec.Plan?.Stats) && !rtToPlan && !rec.RtUnseen && !rtSkipped;
-        var unseen = rtUnseen ? RtUnseenNote : RtInlineCovers(rec.Plan?.Stats) && !rtSkipped ? RtInlineNote : null;
+        var unseen = !suggest ? null : rtUnseen ? RtUnseenNote : RtInlineCovers(rec.Plan?.Stats) && !rtSkipped ? RtInlineNote : null;
         var keyNote = engine is { KeyMissing: true } ? KeyForFullCoverage : AgsUntaught(g, rec, engine) ? AgsUntaughtNote : null;
         var reshade = ReShade.Detect(g, engine);
         var shaderMod = reshade?.ShaderMod;
@@ -1816,18 +1884,15 @@ public sealed partial class ScsKiller : IScsKiller
         var wegame = GameFiles.WeGameId(g) != null;
         var allowable = (antiCheat != AntiCheat.None || vac) && RiskUnavailable == null && !Settings.RecordAntiCheatGames && RiskFits(g, engine) && StoreLaunches(g);   // the setting would offer the recorder
         var noRecording = riskOffered ? RiskNoRecording
-            : unfinished && !vac ? wegame ? HeldNoRecording : AntiCheatCheckNoRecording
+            : (vac ? vacUnknown && (unfinished || antiCheat == AntiCheat.None) && !Vac.PrefixLeftOut(g, LeftOutFolder) : unfinished) ? wegame ? HeldNoRecording : AntiCheatCheckNoRecording
             : antiCheat != AntiCheat.None && !unfinished ? AntiCheatNoRecording(OfflineEntry(g, antiCheat, engine) != null, allowable)
             : vac ? Vac.PrefixLeftOut(g, LeftOutFolder) ? VacLeftOutNoRecording : AntiCheatNoRecording(allow: allowable) : RecorderCrashes(g) ? CrashesNoRecording : unconfirmed ? ManualNoRecording : slBlocks ? preloadHeld is { } held ? PreloadHeldNoRecording(held, heldByOptions) : StreamlineNoRecording : null;
         // only the recorder is out of reach: the game files' plan stands as for any game, never Unsupported for it
         var noRecordingStatus = riskOffered || noRecording != null && slBlocks && antiCheat == AntiCheat.None && !vac && !unconfirmed && !RecorderCrashes(g) ? GameStatus.NeedsRecording : GameStatus.Unsupported;
-        // a session that records DirectX 11 (RiskDll) can record them, else nothing can
-        var sessionRecords11 = (antiCheat != AntiCheat.None || vac) && RiskDll(engine, Vendor.Caps) == Dll11
-            && (OfflineEntry(g, antiCheat, engine) != null || RiskOffered(g, engine, anyAntiCheat: true));
-        if (noRecording != null && !sessionRecords11 && check.Reason.EndsWith(". " + Format.Sentence(Planner.D3D11VsRecord)))
+        if (noRecording != null && check.Reason.EndsWith(". " + Format.Sentence(Planner.D3D11VsRecord)))
             check = check with { Reason = check.Reason[..^(Planner.D3D11VsRecord.Length + 2)] };
         if (noRecording != null)   // a game that may run on either: DirectX 12's part can't come from a recording either
-            check = check with { Reason = check.Reason.Replace("For DirectX 12, " + Planner.Record, NeedsRecording("For DirectX 12, needs a recording", noRecording)) };
+            check = check with { Reason = check.Reason.Replace("For DirectX 12, the recording has no draws: play into the game world", "For DirectX 12, " + Planner.Record).Replace("For DirectX 12, " + Planner.Record, NeedsRecording("For DirectX 12, needs a recording", noRecording)) };
         var rejected = Rejected(rec.LastWarmFailed, rec.LastWarmCrashed);
         var partlyCompiled = IsPartlyCompiled(rejected, psos);
         // its rejects explain a first launch that still compiles: not a cache that ignores the warm
@@ -1855,6 +1920,10 @@ public sealed partial class ScsKiller : IScsKiller
                 Log?.Report($"{g.Name}: {(trimmed == TrimmedAllReason ? "its" : "part of its")} compiled shader cache is gone" + (KeptReason(rec) is { } full ? $", {full}" : ""));
         }
         var startFirst = false;
+        string? notPlaced = null;
+        if (rec.WarmedAt != null) CompileNotPlaced(g, engine, ref notPlaced);
+        string? noRoom = null;
+        PlanWithoutRoom(g.Id, rec, ref noRoom);
         var (status, reason) = check.Readiness switch
         {
             _ when GameVerdicts.Current.Unsupported(g, engine) is { } why => (GameStatus.Unsupported, why.Text),
@@ -1880,9 +1949,11 @@ public sealed partial class ScsKiller : IScsKiller
             Readiness.NeedsRecording when by != null && Collections.Member(by)!.Value.Game.Name is var byName => (GameStatus.NeedsRecording,
                 Format.Then(check.Reason.Replace(Planner.Record, shared ? SharedOn(byName) : RecordOnFirst(byName)), DbNote(inDb, entitled))),
             Readiness.NeedsRecording => (GameStatus.NeedsRecording, Format.Then(check.Reason, DbNote(inDb, entitled))),
+            // nothing in the plan for want of room in the game's cache: a recording can't help
+            _ when notPlaced == null && noRoom is { } full && EmptyPlan(g, rec, engine) => (GameStatus.Ready, full),
             // a current plan with nothing in it: a compile has nothing to compile, only a recording can add to it
             // middleware pipelines alone keep a game compilable (MiddlewareOnly), never Unsupported
-            _ when pending.Recorded == 0 && EmptyPlan(g, rec, engine) => engine == null || !RecordsApi(g, engine) && !Planner.Recorded11(engine, Vendor.Caps)
+            _ when notPlaced == null && pending.Recorded == 0 && EmptyPlan(g, rec, engine) => engine == null || !RecordsApi(g, engine) && !Planner.Recorded11(engine, Vendor.Caps)
                     ? (rec.Plan!.Stats.MiddlewareItems > 0 ? GameStatus.NeedsRecording : GameStatus.Unsupported, NoShadersReason)
                 : noRecording != null ? (noRecordingStatus, Format.Then(NeedsRecording("needs a recording", noRecording), NoShadersReason))
                 : (GameStatus.NeedsRecording, Format.Then(NoShadersReason, Planner.Record)),
@@ -1891,16 +1962,18 @@ public sealed partial class ScsKiller : IScsKiller
             _ when aftermathRetry && rec.WarmedAt == null => (GameStatus.Ready, AftermathRetryReason),
             // the plan compiles the rest, but not the game's ray tracing: that needs a recording (compiling stays possible, partial)
             _ when rt && noRecording == null && rec.WarmedAt == null => (GameStatus.NeedsRecording, RtNote(inDb, entitled)),
-            _ when rec.WarmedAt == null => (GameStatus.Ready, Format.Then(Format.Then(RtBlocked(rt, noRecording, PartialNote(rec.Plan?.Stats) ?? check.Reason), unseen), keyNote)),
+            _ when rec.WarmedAt == null => (GameStatus.Ready, Format.Then(Format.Then(RtBlocked(rt, noRecording, PartialNote(rec.Plan?.Stats, suggest) ?? check.Reason), unseen), keyNote)),
             _ when rec.D3DSCacheDamaged => (GameStatus.Stale, D3DSCacheDamagedReason),
             _ when StaleReason(g, rec, engine, pending, gpuNow, status: true) is { } why => (GameStatus.Stale, why),
+            // not Ready or Stale, which Add all ready would compile again into a file with no room: NewShaders skips it by its flag
+            _ when notPlaced is { } line => (GameStatus.Warmed, line),
             _ when D3DSCachePending(g.Id, rec) && rec.D3DSCacheLinked is { } linked => (GameStatus.Warmed, D3DSCacheLinkedReason + linked),
             _ when D3DSCachePending(g.Id, rec) || MovedD3DSCache(g, rec) != null => (GameStatus.Warmed, D3DSCachePendingReason),
             _ when trimmed != null && KeptReason(rec) is { } kept => (GameStatus.Warmed, kept),
             _ => (GameStatus.Warmed, Format.Then(RtBlocked(rt, noRecording, Format.Then(Format.Then(partlyCompiled ? $"partly compiled for driver {rec.WarmedDriverVersion}: {RefusedNote(rec.LastWarmFailed ?? 0, rec.LastWarmCrashed ?? 0, Tried(rec.LastWarmTried ?? rec.WarmedPlanCount, rec.Plan?.Stats))}"
-                    : cap is { } t && PartlyWarmedNote(rec, t, careful) is { } partly
+                    : cap is { } t && PartlyWarmedNote(rec, t, careful, suggest) is { } partly
                     ? $"partly warmed for driver {rec.WarmedDriverVersion}: {partly}" : $"warmed for driver {rec.WarmedDriverVersion}",
-                PartialNote(rec.Plan?.Stats)), RoomNote(rec))), unseen is null ? keyNote : Format.Then(unseen, keyNote))),
+                PartialNote(rec.Plan?.Stats, suggest)), RoomNote(rec))), unseen is null ? keyNote : Format.Then(unseen, keyNote))),
         };
         if (status is GameStatus.Ready or GameStatus.Stale && PlanGrew(rec)) reason = Format.Then(reason, PlanGrewReason);
         if (engine is { Encrypted: true, Note: Download.FailedNote }) reason = Format.Then(reason, Download.FailedNote);
@@ -1936,7 +2009,7 @@ public sealed partial class ScsKiller : IScsKiller
                 RecordedSinceWarm = pending.Recorded, NewOnly = status == GameStatus.Stale && !pending.Unknown && WarmChanged(g, rec, engine, gpuNow) == null, CommunityDbPsos = entry?.Psos ?? 0, PsoPerSecond = RateOn(rec, gpuNow.Id),
                 Official = OfficialInUse(g.Id) is { } o ? new CommunityInfo(o.Psos, o.DownloadedAt, File.Exists(RecordingPath(g.Id))) : null,
                 LastFrames = playing ? listed?.LastFrames : frames, ReShade = reshade != null, Luma = reshade?.Luma == true, ShaderMod = shaderMod?.Mod, ShaderModBlocks = reshade?.Blocks == true, StartFirst = startFirst, ShaderModLayer = reshade?.Layered == true,
-                ShaderModAsD3D12 = reshade is { Layered: true, AsD3D12: true }, RtUnseen = rtUnseen, RtToPlan = rtToPlan, RecordedEnough = rec.RecordedLong, RootUnconfirmed = unconfirmed, Vac = vac, AntiCheatUnfinished = unfinished, WeGame = wegame, Records11 = As11(engine, rec, Vendor.Caps),
+                ShaderModAsD3D12 = reshade is { Layered: true, AsD3D12: true }, RtUnseen = rtUnseen, RtToPlan = rtToPlan, RecordedEnough = rec.RecordedLong, RootUnconfirmed = unconfirmed, Vac = vac, VacUnknown = vacUnknown, AntiCheatUnfinished = unfinished, WeGame = wegame, Records11 = As11(engine, rec, Vendor.Caps),
                 StreamlineFirst = slBlocks && engine != null && check.Readiness != Readiness.Unsupported, Preload = preload, PreloadHeld = preloadHeld, PreloadHeldByOptions = heldByOptions, AgsHost = agsHost,
                 Dxvk = antiCheat == AntiCheat.None && OperatingSystem.IsWindows() && !(engine != null && VulkanPlan.IsVulkan(engine)) && ReShade.Dxvk(exeDir),   // under Proton every DirectX 11 game is DXVK's
                 DxvkCompiled = antiCheat == AntiCheat.None && Warmer.DxvkDll(OwnDriver, g.ExePath, DxvkSteamDir(g) != null) != null,
@@ -1947,12 +2020,13 @@ public sealed partial class ScsKiller : IScsKiller
                     : antiCheat == AntiCheat.None ? Warmer.RuntimeWarning(rec.Plan?.Stats.MaxShaderModel, g.ExePath, Environment.OSVersion.Version.Build) : null,
                 NoStutter = NoStutterOf(g, engine, StutterList.Current.Find(g)),
                 CompileUnreached = unreached && status != GameStatus.Unsupported,
+                CompileNotPlaced = status == GameStatus.Warmed && notPlaced != null && reason == notPlaced,
                 MaximumSuggestion = MaximumSuggestion(g, rec) is { } suggested ? suggested.Note ?? "" : null, MaximumForGame = rec.Maximum,
                 MaximumAddsBytes = Maximum(rec) ? null : MaximumAdds(rec.Plan?.Stats),
                 // a run of an earlier build doesn't speak for this one
                 PlayedAt = rec.WarmedGameVersion != null && rec.WarmedGameVersion != g.Version ? null : new[] { rec.LastPlay?.From, rec.FirstLaunch?.At }.Max(),
                 Similar = SimilarOf(g), CompileFailed = rec.CompileFailedBuild != null && rec.CompileFailedBuild == (g.Version ?? ""),
-                CompileFailedWhy = rec.CompileFailedBuild != null && rec.CompileFailedBuild == (g.Version ?? "") ? rec.CompileFailedWhy : null,
+                CompileFailedWhy = rec.CompileFailedBuild != null && rec.CompileFailedBuild == (g.Version ?? "") && rec.CompileFailedWhy is { } failedWhy ? UriUserInfo.Strip(failedWhy) : null,   // records from older builds hold it unstripped
                 NotPlanned = GameVerdicts.Current.Unsupported(g, engine) is { } verdict ? verdict.Kind == GameVerdicts.UnsupportedVerdict
                     : status == GameStatus.Unsupported && reshade is not { Blocks: true } && antiCheat != AntiCheat.None   // a recording its anti-cheat blocks
                       && check.Readiness == Readiness.NeedsRecording },
@@ -2013,12 +2087,12 @@ public sealed partial class ScsKiller : IScsKiller
             ? SharedRecorder(Collections.Member(by)!.Value.Game.Name)
             : RecorderSkip(s, by != null || vulkan ? null : ModSkip(s.Game, exeDir, rec, proxy, dllName)) ?? _recorderSkips.GetValueOrDefault(s.Game.Id);
         var o = rec.Recorder ?? (ours && !RecorderOffByDefault(s.Game) ? RecorderOverride.On : RecorderOverride.Default);
-        var elsewhere = by == null && (foreign || Foreign(RecordedAt(s.Game, rec)));
+        var elsewhere = by == null && (foreign || RecordedAt(s.Game, rec) is var at && !SteamManifests.Silent(at.ExePath) && Foreign(at));
         var db = Length(Path.Combine(InboxOf(s.Game.ExePath), "scskiller.db"));
         var offline = OfflineEntry(s.Game, s.AntiCheat, s.Engine) != null && GameVerdicts.Current.Unsupported(s.Game, s.Engine) == null;
         var effective = by != null ? shared : RecorderWanted(o, RecordsByDefault(Settings, s), skip, PairFrames11(s.Engine, rec, Vendor.Caps) && !RecorderOffByDefault(s.Game));
         return s with { RecorderOverride = o, RecorderSkip = skip, RecorderEffective = effective,
-            RecorderForeign = elsewhere, RecorderUnarmed = unarmed, RecorderFailure = effective && by == null ? rec.RecorderFailure : null,
+            RecorderForeign = elsewhere, RecorderUnarmed = unarmed, RecorderFailure = effective && by == null && rec.RecorderFailure is { } failure ? UriUserInfo.Strip(failure) : null,   // records from older builds hold it unstripped
             RecorderNote = unarmed ? IniPending(Store, exeDir) ? IniPendingNote : UnarmedNote : _recorderNotes.GetValueOrDefault(s.Game.Id)
                 ?? (o == RecorderOverride.Off && rec.RecorderOrphans.Any(File.Exists) ? ModRemovedNote : null), RecorderMod = by != null || vulkan ? null : ModName(exeDir, rec, proxy, dllName),
             AgsMod = skip == SkipAgsMod ? AgsModName(Path.Combine(exeDir, Dll12)) : null,
@@ -2574,10 +2648,10 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>A partly warmed game's (<see cref="IsPartlyWarmed"/>) note: what its first launch found and what a careful
     /// compile would do; null otherwise.</summary>
-    static string? PartlyWarmedNote(GameRecord r, int threads, TimeSpan? careful) => r.FirstLaunch is not { } l || !IsPartlyWarmed(l) ? null
+    static string? PartlyWarmedNote(GameRecord r, int threads, TimeSpan? careful, bool suggest) => r.FirstLaunch is not { } l || !IsPartlyWarmed(l) ? null
         : $"{l.Compiled * 100:0}% of the {l.Hits + l.Compiles:N0} pipelines its first launch created still compiled"
           + (r.WarmedCareful ? ", even after a careful compile"
-              : r.Plan?.Stats.Recorded == 0 ? ". A careful compile only changes how the recorded pipelines compile, and there is no recording yet (turn recording on and play)"
+              : r.Plan?.Stats.Recorded == 0 ? ". A careful compile only changes how the recorded pipelines compile, and there is no recording yet" + (suggest ? " (turn recording on and play)" : "")
               : $". A careful compile ({threads} threads, in passes) reaches more of them" + (careful is { } t ? $", in about {Duration(t)}" : "")
                 + (r.Careful ? ": the next compile is careful" : ""));
 
@@ -2683,7 +2757,7 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>The game page's coverage headline after its verb ("Covers", "Will cover").</summary>
     public static string CoverageWhat(GameState s, int pct, bool recordOn) => pct < 100 ? $" about {pct}% of the shader combinations found in this game"
-        : RuleUnconfirmed(s) ? " the shader combinations found in the game" + (recordOn ? ". A recording confirms them." : "") : " all the shader combinations found in this game";
+        : RuleUnconfirmed(s) ? " the shader combinations found in the game" + (recordOn && s.MaySuggestRecording ? ". A recording confirms them." : "") : " all the shader combinations found in this game";
 
     /// <summary>The coverage headline's sentence while some of the game's shader libraries don't read (<see cref="PlanStats.UnreadLibraries"/>); null otherwise.</summary>
     public static string? CoverageUnread(GameState s) => s.Plan is { UnreadLibraries: > 0 } ? "Some of its shader files can't be read yet." : null;
@@ -2705,8 +2779,8 @@ public sealed partial class ScsKiller : IScsKiller
         : "the game's compiled cache is full, so new pipelines compile while you play";
 
     /// <summary>The status note of a partial plan (<see cref="IsPartial"/>): what it compiles and what would add the rest.</summary>
-    public static string? PartialNote(PlanStats? p) => !IsPartial(p) ? null
-        : p!.Recorded == 0 ? $"compiles {p.Generated:N0} pipelines. A 5-minute recording lets SCSKiller rebuild the rest"
+    public static string? PartialNote(PlanStats? p, bool suggest = true) => !IsPartial(p) ? null
+        : p!.Recorded == 0 && suggest ? $"compiles {p.Generated:N0} pipelines. A 5-minute recording lets SCSKiller rebuild the rest"
         : $"compiles {p.Recorded + p.Generated:N0} pipelines. {p.Uncovered:N0} more shader combinations use shader slots SCSKiller can't rebuild yet";
 
     /// <summary>A queue line's progress (CLI): " done/total (N failed[, M skipped: not in this install]) rate/s" (reading shaders: " done/total packages",
@@ -2861,9 +2935,13 @@ public sealed partial class ScsKiller : IScsKiller
     }
 
     // SCSKILLER_TEST_EVAL_DELAY=<game id>=<seconds>,...: a read that hangs that long, before the engine detection (E2E)
+#if SCSK_TEST_HOOKS
     static readonly Dictionary<string, int> TestDelay = (Environment.GetEnvironmentVariable("SCSKILLER_TEST_EVAL_DELAY") ?? "")
         .Split(',', StringSplitOptions.RemoveEmptyEntries).Select(p => p.Split('=')).Where(p => p.Length == 2 && int.TryParse(p[1], out _))
         .DistinctBy(p => p[0]).ToDictionary(p => p[0], p => int.Parse(p[1]));
+#else
+    static readonly Dictionary<string, int> TestDelay = [];
+#endif
 
     /// <summary>The expensive part of a game's state, cached in scan.json per game. A cached "no anti-cheat" is checked
     /// again each time where an update puts one (the install root's and exe folder's own entries, names only), and for a
@@ -2891,7 +2969,7 @@ public sealed partial class ScsKiller : IScsKiller
         SteamStamp(g, hit?.Engine, ref key);
         var stamped = key + RulesStamp(hit?.Engine);
         fresh = force || hit == null || hit.Key != stamped;
-        if (fresh && !force && hit != null && !OlderKeyReason(hit.Engine?.Unsupported) && (OnlyBuildDiffers(hit.Key, stamped) || OnlyBuildDiffers(hit.Key, key)))   // key: a cache without the rules' stamp (1.2's)
+        if (fresh && !force && hit != null && !OlderKeyReason(hit.Engine?.Unsupported) && !Core.Unreal.UnrealReader.PastNewestRefusal(hit.Engine) && (OnlyBuildDiffers(hit.Key, stamped) || OnlyBuildDiffers(hit.Key, key)))   // key: a cache without the rules' stamp (1.2's)
         {
             abandoned.ThrowIfCancellationRequested();
             _redetect[g.Id] = g;
@@ -2948,7 +3026,7 @@ public sealed partial class ScsKiller : IScsKiller
         catch (Exception e) when (!abandoned.IsCancellationRequested)
         {
             Log?.Report($"{g.Name}: checking it failed: {e}");
-            check = new(Readiness.Unsupported, Codecs.Reason(e) ?? (engine == null ? ReadFailed : e.Message));
+            check = new(Readiness.Unsupported, Codecs.Reason(e) ?? (engine == null ? ReadFailed : UriUserInfo.Strip(e.Message)));
             if (IoErrors.Busy(e))
             {
                 key = "";   // kept only until the next evaluation reads the files again
@@ -2958,15 +3036,20 @@ public sealed partial class ScsKiller : IScsKiller
         }
         string? foundAt = null;
         var late = false;
-        var antiCheat = GameFiles.DetectAntiCheat(g, at: p => foundAt = p, late: () => late = true);   // last: anti-cheat that appeared during Detect counts
+        t_passed = false;
+        var since = _earlier.Now;
+        var antiCheat = GameFiles.DetectAntiCheat(g, at: p => foundAt = p, late: () => late = true, passed: PassedOver);   // last: anti-cheat that appeared during Detect counts
+        antiCheat = _earlier.Settle(g.Id, antiCheat, ref late, t_passed, since, LeftOutLibraries(g, antiCheat != AntiCheat.None), out var kept);
+        if (antiCheat == AntiCheat.None && NotKnown(g, t_passed)) (antiCheat, late) = (AntiCheat.Other, true);
         var ev = Streamline(g, new Evaluation(key + RulesStamp(engine), engine, antiCheat, check, ApiDetected: detected) { Vac = VacCheck(g) });
         if (ev.AntiCheat != AntiCheat.None)
         {
-            AntiCheatFound(g, ev.AntiCheat, ev with { Found = late ? null : folders, FoundAt = foundAt }, unfinished: late);   // late: checked in full again at the next evaluation
+            AntiCheatFound(g, ev.AntiCheat, ev with { Found = late || kept ? null : folders, FoundAt = foundAt }, unfinished: late);   // late: checked in full again at the next evaluation
             if (late) ev = ev with { Unfinished = true };
         }
         else
         {
+            if (!t_passed && !ev.Vac) _earlier.Clean(g.Id);
             EvaluateStep?.Invoke("checked");
             abandoned.ThrowIfCancellationRequested();
             lock (_scanLock)
@@ -3086,7 +3169,8 @@ public sealed partial class ScsKiller : IScsKiller
         t_linked = false;
         try { found = FullAntiCheatCheck(g, budget); }
         catch (UnreadWalk) when (!unreadThrows) { return null; }
-        if (found == AntiCheat.None && watch != null && !t_linked && GameFiles.Inside(g.InstallDir, g.ExePath)) _watchedClean[g.Id] = (watch, at!.Value, lists);
+        // an earlier finding noted for a left-out library that's gone: only a full check sees it back
+        if (found == AntiCheat.None && _earlier.Files(g.Id) == AntiCheat.None && watch != null && !t_linked && GameFiles.Inside(g.InstallDir, g.ExePath)) _watchedClean[g.Id] = (watch, at!.Value, lists);
         return found;
     }
 
@@ -3158,6 +3242,7 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>Our proxy or its preloader in <paramref name="dir"/> under any of their names; a dll that can't be read counts as ours.</summary>
     static bool ProxyOnDisk(string dir)
     {
+        if (SteamManifests.Silent(dir)) return true;
         try { return OurProxyIn(dir) || OurPreloadIn(dir); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
     }
@@ -3737,7 +3822,7 @@ public sealed partial class ScsKiller : IScsKiller
             || rec.WarmedAt is not { } at || AppCache?.FilesOf(rec.WarmedKeys ?? rec.CacheKeys).Any(f => !(FileTimes.CreatedUtc(f) <= at.UtcDateTime)) == true) return null;
         try
         {
-            if (KeyFiles.Set(Path.Combine(Store.GameDir(g.Id), wf)) is not { } baseline) return null;
+            if (WarmInputs.WithEarlier(KeyFiles.Set(Path.Combine(Store.GameDir(g.Id), wf)), Planner.PlanBody(rec.Plan?.FilePath)) is not { } baseline) return null;
             var (inputs, crash) = (InputsNow(g, rec), CrashInputs(CrashKeysNow(rec), rec.Plan?.FilePath));
             var warmed = WarmedRecords(inputs, baseline, crash, rayQuery);
             var cleared = rec.CacheClearedAt?.ToUnixTimeMilliseconds() ?? 0;
@@ -4199,7 +4284,11 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>The AGS registration the next warm of this game uses (<see cref="AgsFor"/>); null = a plain device.</summary>
     public AgsRegistration? WarmAgs(string gameId) => AgsFor(Find(gameId).Game, Store.LoadGame(gameId), recover: true);
 
-    static string ExeStamp(Game g) => new FileInfo(g.ExePath) is { Exists: true } f ? $"{f.Length}:{f.LastWriteTimeUtc.Ticks}" : "";
+    static string ExeStamp(Game g) => _exeStamps[g.ExePath] = new FileInfo(g.ExePath) is { Exists: true } f ? $"{f.Length}:{f.LastWriteTimeUtc.Ticks}" : "";
+    static readonly ConcurrentDictionary<string, string> _exeStamps = new();
+
+    /// <summary>The game's build as last read, without a look at its drive: the game page asks on the window's thread. Null: not read since the start.</summary>
+    static string? BuildSeen(Game g) => g.Version ?? _exeStamps.GetValueOrDefault(g.ExePath);
 
     public IReadOnlyList<GameState> StaleGames() => Games.Where(s => s.Status == GameStatus.Stale).ToList();
     public IReadOnlyList<GameState> DriverStaleGames()
@@ -4394,6 +4483,7 @@ public sealed partial class ScsKiller : IScsKiller
         var unread = new List<string>();
         if (Games.FirstOrDefault(s => s.Game.Id == gameId) is not { } listed || PendingStaged(listed.Game, rec, unread).Count == 0 && unread.Count == 0)
             rec.D3DSCacheSince = null;
+        (rec.PlacedTaken, rec.PlacedTakenSeen) = (0, false);
         Store.SaveGame(gameId, rec);
         DropKept(gameId);
         SteamPlaceSoon(gameId, exited: false);
@@ -4415,6 +4505,7 @@ public sealed partial class ScsKiller : IScsKiller
         (rec.WarmedRoomLeft, rec.CompiledUntold) = (null, false);
         (rec.WarmedCareful, rec.FirstLaunch, rec.WarmedFiles, rec.WarmedFileIds, rec.WarmedD3DSCacheBytes, rec.WarmedD3DSCacheAt, rec.D3DSCacheFoldKeys) = (false, null, null, null, null, null, null);
         (rec.WarmedSteamParcId, rec.WarmedSteamParcBytes, rec.WarmedVulkanDevices) = (null, null, null);
+        rec.WarmedFront = null;
         rec.OldPlansKept = null;
     }
 
@@ -4666,7 +4757,7 @@ public sealed partial class ScsKiller : IScsKiller
             if (i >= 0) _games[i] = s; else _games.Add(s);
         }
         GameChanged?.Invoke(s);
-        if (before?.Status != s.Status || before.WarmedAt != s.WarmedAt || before.StatusReason != s.StatusReason) KeepList();   // a start with ScanAtStart off lists these
+        if (before?.Status != s.Status || before.WarmedAt != s.WarmedAt || before.StatusReason != s.StatusReason || (before.Vac, before.VacUnknown) != (s.Vac, s.VacUnknown)) KeepList();   // a start with ScanAtStart off lists these
         // a collection's other games show whether its first game's recorder is in
         if (before?.RecorderInstalled != s.RecorderInstalled && Collections.Member(g.Id) is { } m && m.All[0].Id == g.Id)
             foreach (var other in m.All.Skip(1).Select(e => Games.FirstOrDefault(x => x.Game.Id == e.Id)?.Game).OfType<Game>())
@@ -5044,6 +5135,7 @@ public sealed partial class ScsKiller : IScsKiller
         var rec = Store.LoadGame(owner.Id);
         if (rec.RecorderFiles.Count == 0 || rec.RecorderExe == null) return false;
         var at = Path.GetDirectoryName(RecordedAt(owner, rec).ExePath)!;
+        if (SteamManifests.Silent(at)) return false;
         return SameFinalDir(at, dir) && rec.RecorderFiles.Any(f => !f.Key.Equals(OldIniName, StringComparison.OrdinalIgnoreCase) && Path.Combine(at, f.Key) is var file && File.Exists(file) && Sha256(file) == f.Value);
     }
 
@@ -5094,6 +5186,7 @@ public sealed partial class ScsKiller : IScsKiller
                 {
                     Directory.CreateDirectory(Store.GameDir(owner.Id));
                     Recordings.Merge(to, from, null, out _, out var pipelines);
+                    Recordings.MoveOrigins(from, to);
                     Imported(owner, pipelines);
                     File.Delete(from);
                     RecorderLog($"{owner.Name}: the recording made when you added it by hand ({added.ExePath}) now belongs to {owner.Id}");
@@ -5232,6 +5325,12 @@ public sealed partial class ScsKiller : IScsKiller
     /// never trims it (NVIDIA on Linux, <see cref="Vendors.NvidiaLinux.PlacedCacheSize"/>); unset: the vendor's.</summary>
     partial void CompileCacheCap(GameState s, ref long? cap);
 
+    /// <summary>The game page's line when a launcher's compile isn't in the file the game reads (NVIDIA on Linux); unset: it is, or the game isn't a launcher's.</summary>
+    partial void CompileNotPlaced(Game g, EngineInfo? engine, ref string? line);
+
+    /// <summary>The plan is empty since the file the game reads has no room, not for want of shaders (Linux, a launcher's game).</summary>
+    partial void PlanWithoutRoom(string id, GameRecord r, ref string? line);
+
     partial void SteamPlaceOnce(GameState s, bool remove, CancellationToken ct, ref (bool, string, IReadOnlyList<string>)? report, FileStream? held);
 
     /// <summary>Starts what keeps the games' caches in Steam's folders, ending with <paramref name="ct"/>.</summary>
@@ -5324,58 +5423,66 @@ public sealed partial class ScsKiller : IScsKiller
         if (VulkanPlan.IsVulkan(engine)) return VulkanRecording(game);   // read as is: imports only append
         var local = RecordingPath(game.Id);
         var downloads = CarvedReader.RecordedOnly(engine) ? [] : Downloads(game.Id);   // hash-only: no install to read their shaders from
-        var steam = SteamDx(game, engine);
+        var theirs = downloads.ToArray();
+        var steam = Planner.FromFiles(() => SteamDx(game, engine));
         var community = downloads.Count > 0;
-        if (!File.Exists(local) && PsoDiskCacheRecording(game, engine, index, work, ct) is { } own) downloads.Add(own);
+        if (!File.Exists(local) && Planner.FromFiles(() => PsoDiskCacheRecording(game, engine, index, work, ct)) is { } own) downloads.Add(own);
         // a game's own pipeline cache isn't in its create order and doesn't hold the runtime's two: Front puts them first. A community
         // entry without them says the game doesn't create them
-        if (!File.Exists(local) && !community && downloads.Count > 0 && RuntimeFirstDb(game, engine, work) is { } first) downloads.Add(first);
+        if (!File.Exists(local) && !community && downloads.Count > 0 && Planner.FromFiles(() => RuntimeFirstDb(game, engine, work)) is { } first) downloads.Add(first);
         if (!File.Exists(local) && downloads.Count == 0) return steam == null ? null : new Recording(local) { VulkanSources = steam };
         Directory.CreateDirectory(work);
         var src = local;
         var foreign = ForeignVariants(game, every, engine);
         // a recording is in the game's create order. Without one the D3D12 runtime's PSOs go first, then the overlays', each
         // graphics before compute, as games create them (REANIMAL: the runtime's 'G' and 'C', then the EOS overlay's)
-        var (runtime, overlay) = downloads.Count > 0 && !File.Exists(local) ? Middleware.FrontShaders(game) : ([], []);
+        var (runtime, overlay) = downloads.Count > 0 && !File.Exists(local) ? Planner.FromFiles(() => Middleware.FrontShaders(game)) : ([], []);
         int? Front(PsoDb.Rec r)
         {
             if (runtime.Count + overlay.Count == 0 || r.Tag is not ('G' or 'C') || Shaders(r) is not { } s || !s.Any()) return null;
             var at = s.All(runtime.Contains) ? 0 : s.All(h => runtime.Contains(h) || overlay.Contains(h)) ? 2 : (int?)null;
             return at + (r.Tag == 'G' ? 0 : 1);
         }
+        var slots = Planner.FromFiles(() => ThreadSlots.Of(local, downloads, KeysNvState));
+        IEnumerable<PsoDb.Rec> Local() => slots?.Own(PsoDb.Read(local)) ?? PsoDb.Read(local);
         // another build's community recording: only a full preparation finds it has none of this install's shaders
         if (lazy && !(CommunityInUse(game.Id) is { } other && !string.Equals(other.ContentHash, index.ContentHash, StringComparison.OrdinalIgnoreCase)))
         {
-            IEnumerable<PsoDb.Rec> All() => downloads.Count > 0 ? Community.UnionRecords(local, downloads, foreign, Front) : PsoDb.Read(local);
+            IEnumerable<PsoDb.Rec> All() => downloads.Count > 0 ? Community.UnionRecords(local, downloads, foreign, Front, slots: slots) : Local();
             var d3d11 = Planner.D3D11Decided(engine);
-            var vendors = Planner.OtherVendors(engine, index, Vendor.Caps, All());
+            var form = VendorFormOf(game, engine, index, All());
             var addons = Planner.AddonMade(game, engine, index, All());
             return new Recording(local)
             {
                 VulkanSources = steam,
-                Lazy = () => All().Where(x => !(d3d11 && Planner.LeftOutOnD3D11(x) || !rayTracing && Planner.LeftOutWithoutRt(x) || vendors?.Invoke(x) == true || addons?.Invoke(x) == true)),
+                Slots = slots,
+                NvidiaForm = form?.Nvidia,
+                Lazy = () => All().Where(x => !(d3d11 && Planner.LeftOutOnD3D11(x) || !rayTracing && Planner.LeftOutWithoutRt(x) || form?.LeftOut(x) == true || addons?.Invoke(x) == true)),
                 CommunityStateObjects = rayTracing && !d3d11 && Planner.RtCollectionCache(Vendor.Caps) ? CommunityOnlyStateObjects(game.Id, local) : null,
             };
         }
-        if (downloads.Count > 0 && Community.Union(local, downloads, src = Path.Combine(work, "merged.db"), foreign, Front) is > 0 and var bad)
+        var masked = 0;
+        if (downloads.Count > 0 && Community.Union(local, downloads, src = Path.Combine(work, "merged.db"), foreign, Front, () => masked++, slots) is > 0 and var bad)
             Log?.Report($"{game.Name}: {bad:N0} downloaded shader or root signature blobs don't match their hash: left out, this PC's own copies kept");
+        if (masked > 0) Log?.Report(FormattableString.Invariant($"{game.Name}: {masked:N0} downloaded NVIDIA state records with unknown pipeline options: those options taken off"));
+        if (slots != null) Log?.Report($"{game.Name}: the recorded NVIDIA shader-extension slots don't agree on one: compiled without them");
         // each kept setting copies every generated PSO: two of a recording's settings outside Maximum mode, three in it
         var filtering = SamplerVariants.Ordered(File.Exists(local) ? local : src) is { } sets ? (sets, every ? 3 : 2) : ((IReadOnlyList<string>, int)?)null;
         if (foreign.Count > 0) Log?.Report($"{game.Name}: {foreign.Count:N0} community recording pipelines made at another texture filtering setting than the one compiled left out"
             + (every || File.Exists(local) ? "" : " (Maximum mode compiles them)"));
         var dx11 = Planner.D3D11Decided(engine);
-        var otherVendors = Planner.OtherVendors(engine, index, Vendor.Caps, PsoDb.Read(src));
+        var vendorForm = VendorFormOf(game, engine, index, PsoDb.Read(src));
         var addonMade = Planner.AddonMade(game, engine, index, PsoDb.Read(src));
         var leftVendor = 0;
-        if (!rayTracing || dx11 || otherVendors != null || addonMade != null)
+        if (!rayTracing || dx11 || vendorForm != null || addonMade != null || slots != null && src == local)
         {
             var kept = Path.Combine(work, "kept.db");
             long left = 0, left11 = 0, leftAddon = 0;
             using (var f = new BufferedStream(File.Create(kept), 1 << 20))
-                foreach (var x in PsoDb.Read(src))
+                foreach (var x in src == local ? Local() : PsoDb.Read(src))
                     if (dx11 && Planner.LeftOutOnD3D11(x)) left11 += x.Tag is 'G' or 'C' or 'S' || PsoDb.IsStateObject(x.Tag) ? 1 : 0;
                     else if (!rayTracing && Planner.LeftOutWithoutRt(x)) left++;
-                    else if (otherVendors?.Invoke(x) == true) leftVendor++;
+                    else if (vendorForm?.LeftOut(x) == true) leftVendor++;
                     else if (addonMade?.Invoke(x) == true) leftAddon++;
                     else PsoDb.Write(f, x.Tag, x.Payload);
             if (src != local) File.Delete(src);
@@ -5404,8 +5511,19 @@ public sealed partial class ScsKiller : IScsKiller
             Log?.Report($"{game.Name}: recording rehydrated from the install ({r.Found} shaders"
                 + (r.FoundInMiddleware > 0 ? $", {r.FoundInMiddleware} of them from middleware, D3D12 runtime or overlay DLLs" : "")
                 + (r.Complete ? ")" : $", {r.Missing.Count} not in this install: those PSOs are skipped)"));
-        return new Recording(db) { VulkanSources = steam, Filtering = filtering, OtherVendors = leftVendor, CommunityStateObjects = rayTracing && !dx11 && Planner.RtCollectionCache(Vendor.Caps) ? CommunityOnlyStateObjects(game.Id, local) : null };
+        return new Recording(db) { VulkanSources = steam, Slots = slots, Filtering = filtering, OtherVendors = leftVendor, NvidiaForm = vendorForm?.Nvidia, OnlyDownloaded = theirs.Length > 0 ? OnlyIn(theirs, [local, .. downloads.Except(theirs)]) : null, CommunityStateObjects = rayTracing && !dx11 && Planner.RtCollectionCache(Vendor.Caps) ? CommunityOnlyStateObjects(game.Id, local) : null };
     }
+
+    VendorForm? VendorFormOf(Game game, EngineInfo engine, ShaderIndex index, IEnumerable<PsoDb.Rec> db)
+    {
+        var form = Planner.VendorFormOf(engine, index, Vendor.Caps, db, RecordingPath(game.Id), OriginGpu);
+        if (form != null && form.Nvidia != Vendor.Caps.Profile.StartsWith("nvidia"))
+            Log?.Report($"{game.Name}: this PC's own recording has the root signatures of {(form.Nvidia ? "an NVIDIA GPU" : "a GPU other than NVIDIA's")}: planned in that form");
+        return form;
+    }
+
+    /// <summary>The GPU in use, as <see cref="Recordings.Origins"/> names it (<see cref="Recordings.LogGpu"/>).</summary>
+    internal string OriginGpu => Vendor.Vendor.ToString();
 
     /// <summary>The game's PSO disk caches (<see cref="PsoDiskCaches"/>) written as a recording in <paramref name="work"/>, for a
     /// game this PC never recorded; null when there are none or none of their PSOs is this install's. Never shared: sharing
@@ -5429,6 +5547,19 @@ public sealed partial class ScsKiller : IScsKiller
         if (w.Graphics + w.Compute > 0) return db;
         File.Delete(db);
         return null;
+    }
+
+    /// <summary>Whether only <paramref name="these"/> recordings have a record key, not <paramref name="others"/>; read at the first call.</summary>
+    static Func<string, bool> OnlyIn(IReadOnlyList<string> these, IReadOnlyList<string> others)
+    {
+        static IEnumerable<string> Keys(IEnumerable<string> dbs) => dbs.Where(File.Exists).SelectMany(PsoDb.Read).Where(r => r.Tag != 'B').Select(r => r.Key);
+        var only = new Lazy<HashSet<string>>(() =>
+        {
+            var keys = Keys(these).ToHashSet();
+            keys.ExceptWith(Keys(others));
+            return keys;
+        });
+        return k => only.Value.Contains(k);
     }
 
     /// <summary>The community recording's state objects that neither this PC's recording nor the official one has.</summary>
@@ -5460,7 +5591,31 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary><see cref="CommunityKept"/> unless it was made for another build and has none of the installed build's shaders,
     /// or was made for an index without shaders (<see cref="OtherVersion"/>):
     /// every plan, warm, pending count and texture filtering choice reads the downloads through it.</summary>
-    CommunityDownload? CommunityInUse(string gameId) => CommunityKept(gameId) is { } d && !OtherVersion(d, gameId) ? d : null;
+    CommunityDownload? CommunityInUse(string gameId) => CommunityKept(gameId) is { } d && !OtherVersion(d, gameId) && !PlanFailed(d, gameId) ? d : null;
+
+    readonly ConcurrentDictionary<string, string[]> _plannedWithout = new(StringComparer.OrdinalIgnoreCase);   // game id -> the download objects a compile plans without
+
+    /// <summary>This planner builds the game's plan only without the download (<see cref="CommunityDownload.PlanFailedIn"/>), or a compile is trying that.</summary>
+    bool PlanFailed(CommunityDownload d, string gameId) => d.PlanFailedIn == Planner.Version
+        || _plannedWithout.TryGetValue(gameId, out var without) && without.Contains(d.Object);
+
+    /// <summary>The community downloads in the game's plans, by object; the official recording isn't one.</summary>
+    string[] PlannedDownloads(string gameId, EngineInfo engine) => VulkanPlan.IsVulkan(engine) || CarvedReader.RecordedOnly(engine) ? []
+        : [.. new[] { CommunityInUse(gameId)?.Object, DrawsInUse(gameId)?.Object }.OfType<string>()];
+
+    /// <summary>Keeps <paramref name="objects"/> out of this planner's plans until a download replaces them.</summary>
+    void MarkPlanFailed(string gameId, string[] objects)
+    {
+        var dir = Store.GameDir(gameId);
+        try
+        {
+            using (Recordings.Lock(RecordingPath(gameId)))   // a download may replace one meanwhile
+                foreach (var (file, d) in new[] { ("community.json", Community.Downloaded(dir)), ("draws.json", Community.DownloadedDraws(dir)) })
+                    if (d != null && objects.Contains(d.Object)) Community.Write(Path.Combine(dir, file), d with { PlanFailedIn = Planner.Version });
+            _plannedWithout.TryRemove(gameId, out _);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or TimeoutException) { Log?.Report($"{gameId}: the downloads its plan leaves out aren't recorded, only this run leaves them out: {e.Message}"); }
+    }
 
     bool OtherVersion(CommunityDownload d, string gameId, GameRecord? rec = null) => ShaderIndex.IsEmpty(d.ContentHash)
         || d.MatchesNothingIn is { } hash && hash == (rec ?? Store.LoadGame(gameId)).IndexContentHash;
@@ -5472,7 +5627,7 @@ public sealed partial class ScsKiller : IScsKiller
     CommunityDownload? DrawsInUse(string gameId)
     {
         var dir = Store.GameDir(gameId);
-        if (!SharedHashesOn(gameId) || Community.DownloadedDraws(dir) is not { } d) return null;
+        if (!SharedHashesOn(gameId) || Community.DownloadedDraws(dir) is not { } d || PlanFailed(d, gameId)) return null;
         var db = new FileInfo(Path.Combine(dir, "draws.db"));
         try
         {
@@ -5688,7 +5843,7 @@ public sealed partial class ScsKiller : IScsKiller
     /// <param name="every">the compile's Maximum mode; null = <see cref="Maximum"/> now</param>
     /// <param name="e">the compile's engine; null = the kept scan's</param>
     WarmInputs.Recorded RecordedNow(Game g, GameRecord r, bool? rayTracing = null, bool? every = null, EngineInfo? e = null) =>
-        WarmInputs.Recorded.Read([RecordingPath(g.Id), .. Downloads(g.Id)], Elsewhere(g, r), OwnDriver == GpuVendor.Nvidia, ForeignVariants(g, every ?? Maximum(r), e),
+        WarmInputs.Recorded.Read([RecordingPath(g.Id), .. Downloads(g.Id)], Planner.FromFiles(() => Elsewhere(g, r)), OwnDriver == GpuVendor.Nvidia, ForeignVariants(g, every ?? Maximum(r), e),
             rayTracing ?? RayTracing(r), D3D11Decided(g.Id, e));
 
     /// <summary><see cref="Planner.D3D11Decided"/> for the game. <paramref name="e"/>: null = the kept scan's engine.</summary>
@@ -5801,8 +5956,9 @@ public sealed partial class ScsKiller : IScsKiller
         var dir = Store.GameDir(g.Id);
         var key = PendingStamp(g, r, e);   // before anything is read: what changes meanwhile is counted again next time
         if (key != null && r.Pending is { } known && known.Key == key) return new(known.Recorded, known.Planned, known.Unknown, known.Upscaler);
-        var warmed = r.WarmKeysFile is { } wf ? KeyFiles.Set(Path.Combine(dir, wf)) : null;
-        var made = r.PlanKeysFile is { } pf ? KeyFiles.Set(Path.Combine(dir, pf)) : null;
+        var body = Planner.PlanBody(r.Plan?.FilePath);
+        var warmed = WarmInputs.WithEarlier(r.WarmKeysFile is { } wf ? KeyFiles.Set(Path.Combine(dir, wf)) : null, body);
+        var made = WarmInputs.WithEarlier(r.PlanKeysFile is { } pf ? KeyFiles.Set(Path.Combine(dir, pf)) : null, body);
         var crash = CrashInputs(CrashKeysNow(r), r.Plan?.FilePath);
         var inputs = InputsNow(g, r, e);
         var fresh = WarmInputs.Fresh(inputs, warmed, crash.Contains);
@@ -5810,7 +5966,7 @@ public sealed partial class ScsKiller : IScsKiller
         if (warmed != null && fresh.Count > 0 && OwnDriver == GpuVendor.Nvidia)
             fresh = [.. fresh.Except(WarmInputs.StagesTaken(r.Plan?.FilePath, seeds, fresh.ToHashSet(), warmed))];
         var packs = seeds.Select(e => e.Key)
-            .Concat(Planner.PlanBody(r.Plan?.FilePath).Where(x => x.Tag == 'M').Select(x => MiddlewarePacks.Unwrap(x).Entry.Key)).ToHashSet();
+            .Concat(body.Where(x => x.Tag == 'M').Select(x => MiddlewarePacks.Unwrap(x).Entry.Key)).ToHashSet();
         var one = fresh.Count > 0 ? PipelineKeys(g, r, e) : [];
         string P(string k) => one.GetValueOrDefault(k, k);   // a pipeline at two texture filtering settings is one
         var news = fresh.Where(k => made?.Contains(k) != true && !(r.Plan?.Platform == VulkanPlan.Platform && packs.Contains(k))).ToList();
@@ -5835,14 +5991,14 @@ public sealed partial class ScsKiller : IScsKiller
             foreach (var x in Downloads(g.Id).Prepend(RecordingPath(g.Id))
                          .Where(File.Exists).SelectMany(f => PsoDb.Read(f)).Concat(Planner.PlanBody(r.Plan?.FilePath)))
                 if (x.Tag == 'B') { if (x.Payload.Length > 20 && Carved.Dxbc.IsRootSignatureOnly(x.Payload.AsSpan(20))) blobs[PsoDb.Hex(x.Payload.AsSpan(0, 20))] = x.Payload[20..]; }
-                else if (x.Tag == 'N') nvs.Add(x);
+                else if (x.Tag == 'N') { nvs.Add(x); if (Community.KnownOptions(x) is var known && known != x) nvs.Add(known); }
                 else if (!foreign.Contains(x.Key)) records.Add(x);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { return []; }
         var map = new Dictionary<string, string>();
         foreach (var x in records)
             if (SamplerVariants.Pipeline(x, blobs.GetValueOrDefault) is { } p) map[x.Key] = p;
-        foreach (var n in nvs.Where(n => n.Payload.Length == PsoDb.NvState.Size))
+        foreach (var n in nvs.Where(n => n.Payload.Length == PsoDb.NvState.Size).Select(n => PsoDb.NvState.Parse(n).AsSet.ToRec()))
             if (map.GetValueOrDefault(PsoDb.Hex(n.Payload.AsSpan(0, 20))) is { } p)
                 map[n.Key] = PsoDb.Hex(SHA1.HashData([(byte)'N', .. Convert.FromHexString(p), .. n.Payload[20..]]));
         return map;
@@ -5857,7 +6013,7 @@ public sealed partial class ScsKiller : IScsKiller
         try
         {
             return KeyFiles.DerivedStamp([.. inputs, r.WarmKeysFile is { } wf ? Path.Combine(dir, wf) : null, r.PlanKeysFile is { } pf ? Path.Combine(dir, pf) : null],
-                $"{extra}|{string.Join(',', CrashKeysNow(r).Order())}|{CurrentPlanner(r.PlanVersion, r.PlanRules, r.PlanReaderVersion, e)}|planned-units|vulkan-plan-packs");   // the rule's mark: a count stored under another is redone
+                $"{extra}|{string.Join(',', CrashKeysNow(r).Order())}|{CurrentPlanner(r.PlanVersion, r.PlanRules, r.PlanReaderVersion, e)}|planned-units|vulkan-plan-packs|state-none|thread-slots");   // the rule's mark: a count stored under another is redone
         }
         catch (Exception x) when (x is IOException or UnauthorizedAccessException) { return null; }
     }
@@ -6176,7 +6332,7 @@ public sealed partial class ScsKiller : IScsKiller
 
     // a plan built with a community download checked other devices' records too: only this PC's recording counts
     static PlanStats? OwnPlanCheck(GameRecord rec, string contentHash) =>
-        rec.Plan is { Stats.BuiltN: not null } p && p.IndexContentHash == contentHash && rec.PlanCommunity == null ? p.Stats : null;
+        rec.Plan is { Stats.BuiltN: not null } p && p.IndexContentHash == contentHash && rec.PlanCommunity == null ? p.Stats with { BuiltOk = p.Stats.BuiltInForm } : null;
 
     /// <summary>"Family Version Fork" of the game's engine, at most 128 characters; null when not detected.</summary>
     string? EngineLabel(Game g)
@@ -6222,6 +6378,7 @@ public sealed partial class ScsKiller : IScsKiller
         if (legacy && !migrate) return false;
         var stamp = inbox.Exists && !foreign ? $"{inbox.Length}:{inbox.LastWriteTimeUtc.Ticks}" : null;
         var pending = !foreign && inbox is { Exists: true, Length: > 0 } && stamp != rec.RecordingInbox;
+        var sessions = ScanEngine(g.Id) is { } scanned && Planner.HasVendorForms(scanned) ? Path.Combine(inbox.DirectoryName!, "scskiller.log") : null;
         if (pending && Writing(inbox.FullName)) return false;   // imported once the game lets go of it
         if (!pending && legacy)
             using (Recordings.Lock(store, ct: ct))   // decided under it too: another process may have just imported into the copy
@@ -6237,7 +6394,9 @@ public sealed partial class ScsKiller : IScsKiller
             // imported while the game held it: emptied once it's gone, and nothing in its folder while it runs
             using (Recordings.Lock(store, ct: ct))
             {
+                var mark = sessions == null ? null : Recordings.LogMark(sessions);   // before: a session starting meanwhile is read next time
                 if (!GameFolderWrite(g) || Foreign(g) || !Recordings.Rotate(inbox.FullName, inbox.Length)) return false;   // taken over while this waited for the lock
+                rec.InboxLog = mark ?? rec.InboxLog;
                 if (rec.KeysPending) WriteKeys(g, rec, ct);   // imported while the game ran: its keys waited too
             }
             rec.RecordingInbox = null;
@@ -6256,6 +6415,8 @@ public sealed partial class ScsKiller : IScsKiller
                 PsoDb.Rec[]? aftermath = null;
                 if (pending && OwnDriver == GpuVendor.Nvidia && OperatingSystem.IsWindows()) aftermath = NvAftermath.Shared(AftermathFacts(g, rec)) is { } am ? [am] : [];
                 var keys = Recordings.Merge(store, pending ? inbox.FullName : null, shipped == null ? null : shipped.Contains, out var nvAdded, out var pipelines, aftermath);
+                // read after the inbox: a session logs its adapter before its first record
+                if (pending && keys.Count > 0 && sessions != null && Recordings.LogGpu(sessions, rec.InboxLog) is { } gpu) Recordings.NoteOrigin(store, gpu, keys);
                 rec.RecordedPipelines = pipelines;
                 File.Delete(all);
                 File.Delete(all + ".key");
@@ -6278,7 +6439,8 @@ public sealed partial class ScsKiller : IScsKiller
                 {
                     Store.SaveGame(g.Id, rec);
                     InboxRotating?.Invoke();
-                    if (Recordings.Rotate(inbox.FullName, inbox.Length)) rec.RecordingInbox = null;
+                    var mark = sessions == null ? null : Recordings.LogMark(sessions);
+                    if (Recordings.Rotate(inbox.FullName, inbox.Length)) (rec.RecordingInbox, rec.InboxLog) = (null, mark ?? rec.InboxLog);
                 }
             }
         }
@@ -7247,7 +7409,11 @@ public sealed partial class ScsKiller : IScsKiller
     }
 
     // SCSKILLER_TEST_PRELOAD_GENERIC=1: an exe that imports one of PreloadNames gets another name too (E2E)
+#if SCSK_TEST_HOOKS
     static readonly bool TestPreloadGeneric = Environment.GetEnvironmentVariable("SCSKILLER_TEST_PRELOAD_GENERIC") == "1";
+#else
+    const bool TestPreloadGeneric = false;
+#endif
 
     /// <summary>A name on the record that a preloader went in under: one of <see cref="PreloadNames"/>, or another DLL's
     /// that isn't the proxy's or one of the recorder's own files.</summary>
@@ -7434,7 +7600,11 @@ public sealed partial class ScsKiller : IScsKiller
     // ponytail: test-only until the DirectX 9 compile plans and warms its recordings, then AMD's DirectX 9 games
     // Windows only: Wine's d3d9.dll may lack exports the proxy forwards, and a missing one fails its load
     public static bool Records9(EngineInfo? engine) =>
+#if SCSK_TEST_HOOKS
         OperatingSystem.IsWindows() && engine is { } e && e.GraphicsApi.StartsWith("D3D9", StringComparison.Ordinal) && Environment.GetEnvironmentVariable("SCSKILLER_TEST_D3D9_RECORDER") == "1";
+#else
+        false;
+#endif
 
     public static bool Records11(EngineInfo? engine, VendorCaps caps) => engine is { Unsupported: null } && Records11Api(engine, caps) || Planner.Recorded11(engine, caps);
 
@@ -7687,6 +7857,7 @@ public sealed partial class ScsKiller : IScsKiller
 
     public void SetRecordAlongsideMod(string gameId, bool on)
     {
+        AskLibraries(gameId);
         lock (_recorderLock)
         {
             var s = Find(gameId);
@@ -7736,6 +7907,8 @@ public sealed partial class ScsKiller : IScsKiller
                 AppCacheFiles.DeleteAll(files);   // all or none; throws "files in use by <process>"
             }
             finally { foreach (var h in held) h.Dispose(); }
+            Recordings.ForgetOrigins(RecordingPath(gameId));
+            rec.InboxLog = null;
             // a changed recording: the next compile re-plans, and the scan's planner check runs again without it
             (rec.RecordingImportedAt, rec.RecordingInbox, rec.RecordingIndexHash, rec.RecordedLong, rec.RecordedPipelines) = (DateTimeOffset.Now, null, null, false, 0);
             rec.LastPlay = null;   // its log is gone with the rest: NeverSaw would take the run for one the recorder never saw
@@ -7750,9 +7923,43 @@ public sealed partial class ScsKiller : IScsKiller
 
     public void UninstallRecorder(string gameId)
     {
+        AdoptMoved(Find(gameId).Game);
         SetRecorderOverride(gameId, RecorderOverride.Off);
         if (Find(gameId) is ({ RecorderInstalled: true } or { RecorderUnarmed: true }) and var s)
             throw new InvalidOperationException($"{s.Game.Name}: recorder not removed{(IniPending(Store, Path.GetDirectoryName(s.Game.ExePath)!) ? ": " + IniPendingNote : s.RecorderNote is { Length: > 0 } note ? ": " + note : "")}");
+        var g = Find(gameId).Game;
+        if (new[] { g, RecordedAt(g, Store.LoadGame(gameId)) }.Any(x => ForeignRecorderIn(Path.GetDirectoryName(x.ExePath)!)))
+            throw new InvalidOperationException($"{g.Name}: recorder not removed: {RemovalForeign}");
+    }
+
+    /// <summary><see cref="AdoptRecord"/> for the game, its exe's folder too, under the recorder lock. A failure leaves every
+    /// folder as it was.</summary>
+    void AdoptMoved(Game g, GameRecord? rec = null)
+    {
+        lock (_recorderLock)
+            try
+            {
+                rec ??= Store.LoadGame(g.Id);
+                AdoptRecord(Store, rec, line => RecorderLog($"{g.Name}: {line}"), ArmTarget(g).ExePath, g.ExePath, RecordedAt(g, rec).ExePath);
+            }
+            catch (Exception e) when (e is not OperationCanceledException) { if (_adoptFailed.TryAdd($"{g.Id}\n{e.GetType().Name}", 0)) RecorderLog($"{g.Name}: a moved data folder's recorder stays another copy's: the check couldn't finish ({e.GetType().Name})"); }
+    }
+
+    /// <summary>Every folder the record names a recorder in (and <paramref name="exes"/>' folders) that reads as another copy's
+    /// is offered to <see cref="AdoptMoved(AppStore, string, IEnumerable{string}, Action{string})"/>: every take-out runs after it.</summary>
+    static void AdoptRecord(AppStore store, GameRecord rec, Action<string> log, params string?[] exes)
+    {
+        string?[] all = [rec.RecorderExe, rec.RecorderMoveFrom, rec.RecorderMoveTo, rec.OfflineSession?.Exe, .. exes];
+        try
+        {
+            foreach (var d in all.OfType<string>().Select(Path.GetDirectoryName).OfType<string>().Distinct(StringComparer.FromComparison(GameFiles.Names)).ToList())
+                if (!SteamManifests.Silent(d) && Foreign(d)) AdoptMoved(store, d, all, log);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // the take-out that called it goes on, the folder another copy's as it was
+            if (_adoptFailed.TryAdd($"{rec.RecorderExe}\n{e.GetType().Name}", 0)) log($"a moved data folder's recorder stays another copy's: the check couldn't finish ({e.GetType().Name})");
+        }
     }
 
     public ManualSource? Manual => _sources.OfType<ManualSource>().FirstOrDefault();
@@ -7813,7 +8020,7 @@ public sealed partial class ScsKiller : IScsKiller
         return dir => folders.Any(f => InOrUnder(f, dir)) && !keep.Any(k => InOrUnder(dir, k) || InOrUnder(k, dir));
     }
 
-    static bool InOrUnder(string folder, string dir)
+    internal static bool InOrUnder(string folder, string dir)
     {
         try
         {
@@ -8034,27 +8241,51 @@ public sealed partial class ScsKiller : IScsKiller
         lock (_recorderLock)
         {
             var rec = Store.LoadGame(gameId);
+            // GameRunning lists the game's folder, and one that can't be listed counts as running
+            bool Runs() => SteamManifests.Silent(g) ? IsPlaying(g.Id) || _offline.ContainsKey(g.Id) || ProcessNames().Contains(Path.GetFileNameWithoutExtension(g.ExePath)) : GameRunning(g);
+            AdoptMoved(g, rec);
+            // on a drive that doesn't answer: not looked at, the record keeps naming them
+            var folders = new[] { rec.RecorderExe, rec.RecorderMoveFrom, rec.RecorderMoveTo, g.ExePath }.OfType<string>().Select(Path.GetDirectoryName).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToLookup(SteamManifests.Silent);
             // a folder a store entry's recorder is in stays as it is: the copy added there never owned it
-            var kept = new[] { rec.RecorderExe, rec.RecorderMoveFrom, rec.RecorderMoveTo, g.ExePath }.OfType<string>().Select(Path.GetDirectoryName).OfType<string>()
-                .Distinct(StringComparer.OrdinalIgnoreCase).Select(d => (Dir: d, Owner: StoreOwner(d))).Where(k => k.Owner != null).ToList();
-            bool Kept(string dir) => kept.Exists(k => SameFinalDir(k.Dir, dir));
+            var kept = folders[false].Select(d => (Dir: d, Owner: StoreOwner(d))).Where(k => k.Owner != null).ToList();
+            bool Kept(string dir) => !SteamManifests.Silent(dir) && kept.Exists(k => SameFinalDir(k.Dir, dir));
             foreach (var (dir, owner) in kept) RecorderLog($"{g.Name}: kept, it's {owner!.Name}'s ({dir})");
             if (ForgetOwned(g, rec, Kept)) Store.SaveGame(gameId, rec);
             var named = new[] { rec.RecorderExe ?? rec.RecorderMoveFrom, g.ExePath }.OfType<string>().Select(e => Path.GetDirectoryName(e)!).Where(d => !Kept(d)).ToList();
-            var dirs = new[] { rec.RecorderExe, rec.RecorderMoveFrom, rec.RecorderMoveTo, g.ExePath }.OfType<string>().Select(Path.GetDirectoryName).OfType<string>()
-                .Distinct(StringComparer.OrdinalIgnoreCase).Where(d => !Kept(d) && (!Directory.Exists(d) || !Foreign(d))).ToList();
+            var dirs = folders[false].Where(d => !Kept(d) && (!Directory.Exists(d) || !Foreign(d))).ToList();
+            // the game and its record stay while another copy's recorder is in its folder: nothing would take it out later
+            if (folders[false].Any(d => !Kept(d) && ForeignRecorderIn(d)))
+                throw new InvalidOperationException($"{g.Name}: recorder not removed: {RemovalForeign}");
+            // no scan watches a silent folder once the game left: its recorder is switched off from here, but for a store game's there
+            var stores = folders[true].Any() ? Games.Select(s => s.Game).Concat(_silentGames).Where(x => x.Store != Core.Store.Manual).Select(x => Store.LoadGame(x.Id)).Where(r => r.RecorderFiles.Count > 0 || r.VulkanLayer != null)
+                .SelectMany(r => new[] { r.RecorderExe, r.RecorderMoveFrom, r.RecorderMoveTo }).OfType<string>().Select(Path.GetDirectoryName).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase) : [];
+            var off = folders[true].Where(d => !stores.Contains(d)).ToList();
+            if (off.Count > 0)
+            {
+                if (rec.RecorderFiles.Count > 0 && Runs()) throw new InvalidOperationException($"{g.Name} is running: close the game first");
+                var layer = rec.VulkanLayer != null;
+                var dropped = off.All(d => DropArm(d, silent: true)) && UnregisterVulkan(rec, Store, g.Name, RecorderLog);
+                if (layer) Store.SaveGame(gameId, rec);
+                if (!dropped) throw new InvalidOperationException($"{g.Name}: the recorder's scskiller.cfg can't be taken out yet: try again once nothing holds it");
+            }
             bool Left(string dir) => OurProxyIn(dir) || OurPreloadIn(dir) || RecorderDataFiles.Concat(Recordings.AppFiles).Append(LedgerStamp).Any(f => File.Exists(Path.Combine(dir, f)));
             if (rec.RecorderFiles.Count > 0 || rec.RecorderChained != null || rec.RecorderRollback || dirs.Any(Left) || dirs.Any(d => !Directory.Exists(d) && !Gone(d) || IniPending(Store, d)))
             {
-                if (GameRunning(g)) throw new InvalidOperationException($"{g.Name} is running: close the game first");
+                if (Runs()) throw new InvalidOperationException($"{g.Name} is running: close the game first");
                 rec.RecorderRollback = false;   // set again by a removal whose ini store failed
+                var held = SteamManifests.Silent(rec.RecorderExe) ? (rec.RecorderExe, rec.RecorderInstallDir, rec.RecorderChained, Files: rec.RecorderFiles.ToList()) : default;
                 foreach (var dir in dirs)   // as SCSKiller's own uninstall (RemoveAllRecorders)
                 {
                     var more = RemoveRecorder(dir, rec, Store, g.Name, RecorderLog, g.InstallDir);
                     Store.SaveGame(gameId, rec);
                     if (more && named.Contains(dir, StringComparer.OrdinalIgnoreCase)
-                        && !RemoveRecorderData(dir, RecordingPath(gameId), rec.RecordingInbox, () => GameRunning(g), rec.RecorderRollback || IniPending(Store, dir), log: l => RecorderLog($"{g.Name}: {l}")) && GameRunning(g))
+                        && !RemoveRecorderData(dir, RecordingPath(gameId), rec.RecordingInbox, Runs, rec.RecorderRollback || IniPending(Store, dir), log: l => RecorderLog($"{g.Name}: {l}")) && Runs())
                         throw new InvalidOperationException($"{g.Name} started: close the game first");
+                }
+                if (held.RecorderExe != null)
+                {
+                    (rec.RecorderExe, rec.RecorderInstallDir, rec.RecorderChained) = (held.RecorderExe, held.RecorderInstallDir, held.RecorderChained);
+                    foreach (var (file, hash) in held.Files) rec.RecorderFiles[file] = hash;
                 }
                 if (rec.RecorderRollback || dirs.Any(d => IniPending(Store, d)))   // the game and the record keep the folder until it's out
                 {
@@ -8063,7 +8294,7 @@ public sealed partial class ScsKiller : IScsKiller
                 }
                 // a folder that couldn't be reached (a drive away) stays on the record: SCSKiller's uninstall, or the game
                 // added again, takes it out, checked to be that folder still
-                var away = dirs.Where(d => !Directory.Exists(d) && !Gone(d)).ToList();
+                var away = dirs.Where(d => !Directory.Exists(d) && !Gone(d)).Concat(folders[true]).ToList();
                 bool Away(string? exe) => exe != null && away.Contains(Path.GetDirectoryName(exe)!, StringComparer.OrdinalIgnoreCase);
                 if (!Away(rec.RecorderMoveFrom)) (rec.RecorderMoveFrom, rec.RecorderMoveTo) = (null, null);
                 if (!Away(rec.RecorderExe) && !Away(rec.RecorderMoveFrom)) rec.RecorderInstallDir = null;
@@ -8177,6 +8408,7 @@ public sealed partial class ScsKiller : IScsKiller
 
     public void SetRecorderOverride(string gameId, RecorderOverride value)
     {
+        AskLibraries(gameId);
         lock (_recorderLock)
         {
             var s = Find(gameId);
@@ -8314,7 +8546,7 @@ public sealed partial class ScsKiller : IScsKiller
     {
         var g = s.Game;
         if (_removedFromAll) return RemovedFromAllNote;
-        if (!RecorderInstallAllowed(Store.DataDir, AppStore.Moved, Environment.GetEnvironmentVariable("SCSKILLER_TEST_RECORDER"))) return MovedDataRefusal;
+        if (!RecorderInstallAllowed(Store.DataDir, AppStore.Moved, TestRecorder)) return MovedDataRefusal;
         if (new[] { g, RecordedAt(g, rec) }.Any(x => TakeOverStuck(Path.GetDirectoryName(x.ExePath)!))) return TakeOverStuckNote;
         if (s.AnyAntiCheat) return "the game has anti-cheat";
         if (!Foreign(g)) return null;   // only the record's other folder: nothing is installed there
@@ -8347,9 +8579,9 @@ public sealed partial class ScsKiller : IScsKiller
     /// placed nothing in: a take-over an earlier build began there. Never finished: the folder is another copy's for the session.</summary>
     void HoldTakenFolder(Game g, GameRecord rec)
     {
-        if (RecorderInstallAllowed(Store.DataDir, AppStore.Moved, Environment.GetEnvironmentVariable("SCSKILLER_TEST_RECORDER"))
+        if (RecorderInstallAllowed(Store.DataDir, AppStore.Moved, TestRecorder)
             || rec.RecorderFiles.Count > 0 || rec.RecorderChained != null || rec.VulkanLayer != null) return;
-        foreach (var dir in new[] { g, RecordedAt(g, rec) }.Select(x => FullDir(Path.GetDirectoryName(x.ExePath)!)).Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (var dir in new[] { g, RecordedAt(g, rec) }.Select(x => FullDir(Path.GetDirectoryName(x.ExePath)!)).Where(d => !SteamManifests.Silent(d)).Distinct(StringComparer.OrdinalIgnoreCase))
             try
             {
                 var stamp = Path.Combine(dir, LedgerStamp);
@@ -8526,14 +8758,27 @@ public sealed partial class ScsKiller : IScsKiller
         return true;
     }
 
+    /// <summary>Asked before <see cref="_recorderLock"/> is taken: a Steam library that doesn't answer is waited for once
+    /// (<see cref="SteamManifests"/>), and never with the lock held.</summary>
+    void AskLibraries(string? gameId)
+    {
+        if (!ManageRecorders) return;
+        // one game of each library: a check asks its own and those Steam lists
+        foreach (var s in Games.Where(s => (gameId == null || s.Game.Id == gameId) && !SteamManifests.Silent(s.Game))
+                     .DistinctBy(s => s.Game.ExePath.IndexOf(SteamSource.CommonPart, StringComparison.OrdinalIgnoreCase) is var at and >= 0 ? s.Game.ExePath[..at] : ""))
+            VacCheck(s.Game);
+    }
+
     public void ReconcileRecorders(string? gameId = null)
     {
         if (gameId != null) gameId = Collections.RecordedBy(gameId) ?? gameId;   // a collection's other game: its first game's recorder
+        AskLibraries(gameId);
         lock (_recorderLock)
         {
             if (_removedFromAll) return;   // also a pass that waited for the lock while the removal ran
             if (gameId == null) RestampLedgers();   // first: a proxy reading a ledger that names the earlier folder finds no key
-            foreach (var s in Games.Where(s => gameId == null || s.Game.Id == gameId))
+            // a recorder that has to go never waits behind another game's folder
+            foreach (var s in Games.Where(s => (gameId == null || s.Game.Id == gameId) && !SteamManifests.Silent(s.Game)).OrderBy(s => s.AnyAntiCheat ? 0 : 1))
                 try { Reconcile(s); }
                 catch (Exception e)   // one game's failure is that game's: it stays as it is, the others go on
                 {
@@ -8566,7 +8811,7 @@ public sealed partial class ScsKiller : IScsKiller
         foreach (var dir in exes.OfType<string>().Select(Path.GetDirectoryName).OfType<string>().Distinct(names))
         {
             var stamp = Path.Combine(dir, LedgerStamp);
-            if (CfgLocked(dir)) continue;
+            if (SteamManifests.Silent(dir) || CfgLocked(dir)) continue;
             try
             {
                 if (!File.Exists(stamp) || File.ReadAllText(stamp).Trim() is not { } text || !text.Equals(wine, GameFiles.Names) && !text.Equals(native, GameFiles.Names)) continue;
@@ -8583,8 +8828,12 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>The warm processes' device-loss times: the proxy keeps them in the user's temp folder, a test run's in
     /// SCSKILLER_TEST_DEVICE_LOSSES.</summary>
+#if SCSK_TEST_HOOKS
     public static string DeviceLossesFile => Environment.GetEnvironmentVariable("SCSKILLER_TEST_DEVICE_LOSSES") is { Length: > 0 } test ? test
         : Path.Combine(Path.GetTempPath(), "scskiller_device_losses.bin");
+#else
+    public static string DeviceLossesFile => Path.Combine(Path.GetTempPath(), "scskiller_device_losses.bin");
+#endif
 
     /// <summary>What SCSKiller leaves outside its folder past the recorders, caches, task and sign-in entry: the toast registration
     /// of <paramref name="exe"/> started without an AUMID (null: none to remove) and <see cref="DeviceLossesFile"/>. Settings'
@@ -8633,7 +8882,19 @@ public sealed partial class ScsKiller : IScsKiller
     bool Reconcile(GameState s)
     {
         var (g, id) = (s.Game, s.Game.Id);
-        if (OfflineLive(id) || _unread.ContainsKey(id) || IsUnchecked(s) || Collections.RecordedBy(id) != null) return false;   // its own end takes it out; a failed evaluation changes nothing
+        if (OfflineLive(id) || _unread.ContainsKey(id) || IsUnchecked(s) || SteamManifests.Silent(g) || Collections.RecordedBy(id) != null) return false;   // its own end takes it out; a failed evaluation changes nothing
+        var names = Store.LoadGame(id);
+        if (SteamManifests.Silent(names.RecorderExe)) return false;   // moved off a drive that doesn't answer, nothing is at the new place before the old one is out
+        if (SteamManifests.Silent(names.RecorderMoveFrom))   // only the old folder waits
+        {
+            if (!ProxyOnDisk(g)) return false;
+            if (VacCheck(g)) TakeOutVac(g);
+            else if (FullCheck(g) is not AntiCheat.None and var bad) AntiCheatFound(g, bad ?? AntiCheat.Other, unfinished: bad == null);
+            else return false;
+            Refresh(g);
+            return true;
+        }
+        if (Store.LoadGame(id) is var before && (Foreign(g) || Foreign(RecordedAt(g, before)))) AdoptMoved(g, before);
         // before the welcome only the user's own On or before and after run for this game goes in
         if (AwaitsWelcome && !_pairInstall.ContainsKey(id) && Store.LoadGame(id) is var held && held.Recorder != RecorderOverride.On && held.BeforeAfter is not { Stage: not BeforeAfterStage.Done } && (!HoldsRecorder(held) || Foreign(g) || Foreign(RecordedAt(g, held)))) return false;
         var dir = Path.GetDirectoryName(g.ExePath)!;
@@ -8762,6 +9023,8 @@ public sealed partial class ScsKiller : IScsKiller
                     if (s.AntiCheat == AntiCheat.None)   // nothing of ours into an anti-cheat game's folder
                     {
                         StampLedger(dir);   // first: session files there without this copy's marker would make the folder another copy's
+                        rec.InboxLog = MovedLog;   // the old inbox, not imported yet, is without its sessions
+                        Store.SaveGame(id, rec);
                         MoveSessionFiles(wasDir, dir);
                     }
                     if (!Uninstall(old, rec))
@@ -8770,7 +9033,7 @@ public sealed partial class ScsKiller : IScsKiller
                 }
                 if (left == null)
                 {
-                    (rec.RecorderMoveFrom, rec.RecorderMoveTo) = (null, null);
+                    (rec.RecorderMoveFrom, rec.RecorderMoveTo, rec.InboxLog) = (null, null, MovedLog);   // the import marked the old folder's
                     Store.SaveGame(id, rec);
                     RecorderLog($"{g.Name}: recorder removed ({wasDir}): the game runs {g.ExePath}");
                     (ours, moved, changed) = (IsOurProxy(dll), true, true);
@@ -8981,11 +9244,14 @@ public sealed partial class ScsKiller : IScsKiller
                 var code => $"Windows error {code}",
             };
         if (e is System.ComponentModel.Win32Exception w) return $"Windows error {w.NativeErrorCode}";
-        var text = e.Message.Replace(Path.TrimEndingDirectorySeparator(dir) + Path.DirectorySeparatorChar, "", StringComparison.OrdinalIgnoreCase);   // our own English text: its first sentence
+        var text = UriUserInfo.Strip(e.Message).Replace(Path.TrimEndingDirectorySeparator(dir) + Path.DirectorySeparatorChar, "", StringComparison.OrdinalIgnoreCase);   // our own English text: its first sentence
         return text.IndexOf(". ", StringComparison.Ordinal) is > 0 and var end ? text[..end] : text.TrimEnd('.');
     }
 
     static readonly string[] SessionFiles = ["scskiller_creates.csv", "scskiller.log", FrameLog.FileName];
+
+    // no log's mark (Recordings.LogMark): unknown until an inbox is emptied beside its own log
+    const string MovedLog = "moved";
 
     /// <summary>The last session's csv, log and frame log go along with a recorder that moves, so the game page keeps its
     /// report; of two with the same name the newer by write time stays.</summary>
@@ -9039,7 +9305,7 @@ public sealed partial class ScsKiller : IScsKiller
                 try
                 {
                     using var f = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
-                    f.Write(System.Text.Encoding.UTF8.GetBytes($"{DateTimeOffset.Now:u} {line}{Environment.NewLine}"));
+                    f.Write(System.Text.Encoding.UTF8.GetBytes($"{DateTimeOffset.Now:u} {UriUserInfo.Strip(line)}{Environment.NewLine}"));
                     return true;
                 }
                 catch (IOException) when (attempt < 5) { Thread.Sleep(20); }   // a reader that shares no writes holds it a moment
@@ -9079,6 +9345,8 @@ public sealed partial class ScsKiller : IScsKiller
     internal static bool RecorderInstallAllowed(string dataDir, string? moved, string? testFlag) =>
         moved == null || !Path.GetFullPath(dataDir).Equals(moved, StringComparison.OrdinalIgnoreCase) || testFlag == "1";
 
+    static string? TestRecorder => Environment.GetEnvironmentVariable("SCSKILLER_TEST_RECORDER");
+
     const string MovedDataRefusal = "the data folder is moved (SCSKILLER_DATA_DIR), which SCSKiller's uninstall doesn't know: set SCSKILLER_TEST_RECORDER=1 to install a recorder anyway, and take it out yourself";
 
     /// <param name="name">the recorder's file name in the game (<see cref="RecorderDll"/>)</param>
@@ -9086,7 +9354,7 @@ public sealed partial class ScsKiller : IScsKiller
     void Install(Game g, GameRecord rec, string name, string? preload)
     {
         if (_removedFromAll) throw new RemovedFromAllException();   // also a change that waited for the lock while the removal ran
-        if (!RecorderInstallAllowed(Store.DataDir, AppStore.Moved, Environment.GetEnvironmentVariable("SCSKILLER_TEST_RECORDER")))
+        if (!RecorderInstallAllowed(Store.DataDir, AppStore.Moved, TestRecorder))
             throw new InvalidOperationException(MovedDataRefusal);
         RefuseAntiCheat(g, rec);   // fresh, not the cached scan: a patch may have added one
         if (!GameFolderWrite(g)) throw new InvalidOperationException($"{g.Name} is running");
@@ -9111,6 +9379,7 @@ public sealed partial class ScsKiller : IScsKiller
         if (preload != null && PreloadTaken(dir, preload, rec)) throw new InvalidOperationException($"{Path.Combine(dir, preload)} already exists and is not SCSKiller's (another mod or the game's own). Not installing.");
         if (preload != null && !File.Exists(PreloadSource(preload, g))) throw new FileNotFoundException($"the recorder's preloader {preload} was not found next to the app");
         (rec.RecorderExe, rec.RecorderInstallDir) = (g.ExePath, g.InstallDir);
+        if (InboxOf(g.ExePath) is var at && Length(Path.Combine(at, "scskiller.db")) == 0 && !File.Exists(Path.Combine(at, "scskiller.log"))) rec.InboxLog = null;
         StampLedger(dir);   // first: a recorder cut off halfway in is still this copy's
         // read before anything is renamed; saved with the chain, before any rename or copy: a stop after the copy leaves the
         // name and kind on record (RecorderDll)
@@ -9262,6 +9531,7 @@ public sealed partial class ScsKiller : IScsKiller
     bool Outside(int pid, string?[] roots)
     {
         if (ProcessPath(pid) is not { } path) return false;
+        if (roots.Any(SteamManifests.Silent)) return false;
         foreach (var root in roots.OfType<string>().Where(Directory.Exists))
             if (GameFiles.Inside(root, path) || GameFiles.FinalPath(root) is not { } real || GameFiles.Inside(real, path)) return false;
         return true;
@@ -9283,14 +9553,19 @@ public sealed partial class ScsKiller : IScsKiller
     bool RunsFromItsFolder(Game g, ILookup<string, GameState> byExe)
     {
         string?[] roots = [g.InstallDir, Path.GetDirectoryName(g.ExePath)];
+        if (roots.Any(SteamManifests.Silent)) return _playing.Contains(g.Id);   // one that played when its drive went silent plays on
         if ((Collections.Exes(g) is { } own ? own.Select(n => Path.GetFileNameWithoutExtension(n)).ToHashSet(StringComparer.OrdinalIgnoreCase) : ExeNamesIn(roots)) is not { } names)
             return true;   // can't tell: as if it runs
-        if (names.Count == 0) return false;
+        if (names.Count > 0) KeepExes(g, names);
         var all = Processes(false);
+        // a drive that fails lists as empty before a scan calls it silent
+        if (names.Count == 0) return _playing.Contains(g.Id) && _ranAs.TryGetValue(g.Id, out var last) && all.Any(p => p.Exe.Equals(last, StringComparison.OrdinalIgnoreCase) && NotOurs(p, all));
         var exe = Path.GetFileName(g.ExePath);
         var twins = Twins(g, byExe);
-        return all.Any(p => names.Contains(Path.GetFileNameWithoutExtension(p.Exe)) && NotOurs(p, all)
-                            && (p.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase) ? !TwinRuns(p.Pid, roots, twins) : !Outside(p.Pid, roots)));
+        if (all.FirstOrDefault(p => names.Contains(Path.GetFileNameWithoutExtension(p.Exe)) && NotOurs(p, all)
+                            && (p.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase) ? !TwinRuns(p.Pid, roots, twins) : !Outside(p.Pid, roots))).Exe is not { } ran) return false;
+        _ranAs[g.Id] = ran;
+        return true;
     }
 
     /// <summary>The folders of the other discovered games whose exe has the game's file name.</summary>
@@ -9303,8 +9578,8 @@ public sealed partial class ScsKiller : IScsKiller
     bool TwinRuns(int pid, string?[] roots, string?[][] twins) => twins.Length > 0 && Outside(pid, roots) && twins.Any(t => Inside(pid, t));
 
     /// <summary>The process's image is known to be inside one of the roots, as named or as it resolves.</summary>
-    bool Inside(int pid, string?[] roots) => ProcessPath(pid) is { } path && roots.OfType<string>().Where(Directory.Exists)
-        .Any(r => GameFiles.Inside(r, path) || GameFiles.FinalPath(r) is { } real && GameFiles.Inside(real, path));
+    bool Inside(int pid, string?[] roots) => ProcessPath(pid) is { } path && roots.OfType<string>().Where(r => SteamManifests.Silent(r) || Directory.Exists(r))
+        .Any(r => GameFiles.Inside(r, path) || !SteamManifests.Silent(r) && GameFiles.FinalPath(r) is { } real && GameFiles.Inside(real, path));
 
     /// <summary>Every process named like the game's exe is another game's of that name (<see cref="TwinRuns"/>).</summary>
     bool TwinsOnly(Game g, ILookup<string, GameState> byExe)
@@ -9410,6 +9685,7 @@ public sealed partial class ScsKiller : IScsKiller
     /// named like (a game a launcher started under another exe name too). Null when a folder can't be listed.</summary>
     static HashSet<string>? ExeNamesIn(string?[] dirs)
     {
+        if (dirs.Any(SteamManifests.Silent)) return null;
         try
         {
             return dirs.OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).Where(Directory.Exists)
@@ -9444,6 +9720,8 @@ public sealed partial class ScsKiller : IScsKiller
         var folders = new[] { (Dir: Path.GetDirectoryName(at.ExePath)!, Install: rec.RecorderInstallDir ?? at.InstallDir, Keys: true), (Dir: exeDir, Install: g.InstallDir, Keys: true) }
             .Concat(new[] { rec.RecorderExe, rec.RecorderMoveTo }.OfType<string>().Select(e => (Dir: Path.GetDirectoryName(e)!, Install: rec.RecorderInstallDir ?? at.InstallDir, Keys: false)))
             .DistinctBy(f => f.Dir, StringComparer.OrdinalIgnoreCase).ToList();
+        var waits = folders.RemoveAll(f => SteamManifests.Silent(f.Dir)) > 0;   // for its drive to answer
+        var kept = SteamManifests.Silent(rec.RecorderExe) ? (rec.RecorderExe, rec.RecorderInstallDir, rec.RecorderChained, Files: rec.RecorderFiles.ToList()) : default;
         foreach (var f in folders.Where(f => Directory.Exists(f.Dir) && Foreign(f.Dir)).ToList())
         {
             folders.Remove(f);
@@ -9451,7 +9729,7 @@ public sealed partial class ScsKiller : IScsKiller
         }
         var dirs = folders.Select(f => f.Dir).ToList();
         bool done;
-        if (!GameFolderWrite(g) || !GameFolderWrite(at))
+        if (!GameFolderWrite(g) || !SteamManifests.Silent(at) && !GameFolderWrite(at))
         {
             foreach (var f in folders)   // ours, beside a running game too: its next launch is a pass-through
                 StripIni(f.Dir, Store, rec.RecorderChained?.Name, f.Install, g.Name, RecorderLog);
@@ -9482,7 +9760,12 @@ public sealed partial class ScsKiller : IScsKiller
                     failed = true;   // the next folder is tried all the same
                     RecorderLog($"{g.Name}: {cause}; removing the recorder from {f.Dir} failed ({e.Message}): tried again");
                 }
-            done = !failed && !rec.RecorderRollback && rec.RecorderFiles.Count == 0 && !dirs.Any(d => IniPending(Store, d) || !Directory.Exists(d) && !Gone(d));
+            if (kept.RecorderExe != null)
+            {
+                (rec.RecorderExe, rec.RecorderInstallDir, rec.RecorderChained) = (kept.RecorderExe, kept.RecorderInstallDir, kept.RecorderChained);
+                foreach (var (file, hash) in kept.Files) rec.RecorderFiles[file] = hash;
+            }
+            done = !failed && !waits && !rec.RecorderRollback && rec.RecorderFiles.Count == 0 && !dirs.Any(d => IniPending(Store, d) || !Directory.Exists(d) && !Gone(d));
             (rec.KeysIndexHash, rec.RecorderRollback) = (null, !done);
             if (done) _rollbacks.TryRemove(g.Id, out _); else _rollbacks[g.Id] = cause;
             RecorderLog(done ? $"{g.Name}: {cause}: recorder removed ({string.Join(", ", dirs)})"
@@ -9508,6 +9791,8 @@ public sealed partial class ScsKiller : IScsKiller
     void AntiCheatFound(Game g, AntiCheat found, Evaluation? fresh = null, GameRecord? installing = null, bool unfinished = false)
     {
         NewRemoval(g);   // first: a stamp whose check began before this is never written
+        if (unfinished && _earlier.Files(g.Id) is not AntiCheat.None and var earlier) (found, fresh, unfinished) = (earlier, null, false);
+        if (!unfinished) _earlier.Keep(g.Id, found, found is AntiCheat.EasyAntiCheat or AntiCheat.BattlEye ? true : fresh?.Found == null ? null : fresh.FoundAt != null);   // no Found: held from before, or no scan's
         bool changed, told;
         lock (_scanLock)
         {
@@ -9672,13 +9957,16 @@ public sealed partial class ScsKiller : IScsKiller
         try { recorded = Store.LoadGame(g.Id); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { }
         foreach (var dir in new[] { g.ExePath, recorded?.RecorderExe, recorded?.RecorderMoveFrom, recorded?.RecorderMoveTo }.OfType<string>().Select(Path.GetDirectoryName).OfType<string>()
-                     .Distinct(StringComparer.OrdinalIgnoreCase).Where(d => File.Exists(IniPath(d))))
+                     .Distinct(StringComparer.OrdinalIgnoreCase).Where(d => !SteamManifests.Silent(d) && File.Exists(IniPath(d))))
             Revoke(dir, true, RecorderLog);
         lock (_recorderLock)
         {
             var rec = installing ?? Store.LoadGame(g.Id);
+            // all that's left is on a drive that doesn't answer: it waits
+            if (SteamManifests.Silent(RecordedAt(g, rec).ExePath) && rec.VulkanLayer == null && !SteamManifests.Silent(g) && !ProxyOnDisk(g) && !File.Exists(IniPath(exeDir))) return;
+            AdoptMoved(g, rec);
             var foreign = new[] { g, RecordedAt(g, rec) }.DistinctBy(x => Path.GetDirectoryName(x.ExePath)!, StringComparer.OrdinalIgnoreCase)
-                .Where(x => Path.GetDirectoryName(x.ExePath) is var d && Directory.Exists(d) && Foreign(d)).ToList();
+                .Where(x => Path.GetDirectoryName(x.ExePath) is var d && !SteamManifests.Silent(d) && Directory.Exists(d) && Foreign(d)).ToList();
             if (foreign.Count > 0 && !anyCopys) return;   // its own copy takes it out
             foreach (var x in foreign) ForeignTakeOut(Path.GetDirectoryName(x.ExePath)!, x, why);
             if (Foreign(g) && Foreign(RecordedAt(g, rec))) return;
@@ -9691,7 +9979,7 @@ public sealed partial class ScsKiller : IScsKiller
                     // entry keeps it for later)
                     if (!Foreign(exeDir)) StripIni(exeDir, Store, null, g.InstallDir, g.Name, RecorderLog);
                     foreach (var dir in new[] { rec.RecorderExe, rec.RecorderMoveFrom, rec.RecorderMoveTo }.OfType<string>().Select(e => Path.GetDirectoryName(e)!)
-                                 .Where(d => !d.Equals(exeDir, StringComparison.OrdinalIgnoreCase) && !(Directory.Exists(d) && Foreign(d))).Distinct(StringComparer.OrdinalIgnoreCase))
+                                 .Where(d => !d.Equals(exeDir, StringComparison.OrdinalIgnoreCase) && !SteamManifests.Silent(d) && !(Directory.Exists(d) && Foreign(d))).Distinct(StringComparer.OrdinalIgnoreCase))
                         StripIni(dir, Store, null, rec.RecorderInstallDir ?? g.InstallDir, g.Name, RecorderLog);
                     return;
                 }
@@ -9731,10 +10019,15 @@ public sealed partial class ScsKiller : IScsKiller
     /// an older recorder already there (an update) goes too.</summary>
     void RefuseAntiCheat(Game g, GameRecord rec)
     {
-        if (VacCheck(g)) throw new InvalidOperationException($"{g.Name} uses VAC: a DLL in its folder could get the account banned. Not installing.");
+        t_passed = false;
+        if (VacCheck(g)) throw VacUnknownCheck(g) ? AntiCheatRefusal(g, AntiCheat.Other, late: true) : new InvalidOperationException($"{g.Name} uses VAC: a DLL in its folder could get the account banned. Not installing.");
         var late = false;
         var antiCheat = InstallWalk(g, ref late);
-        if (antiCheat == AntiCheat.None) return;
+        if (antiCheat == AntiCheat.None)
+        {
+            if (!t_passed) _earlier.Clean(g.Id);
+            return;
+        }
         AntiCheatFound(g, antiCheat, installing: rec, unfinished: late);
         throw AntiCheatRefusal(g, antiCheat, late);
     }
@@ -9907,7 +10200,11 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>SCSKILLER_TEST_TRAVERSAL ("suballocate=1;probe_ms=2"), for a test of the traversal stutter fix: the recorder's
     /// ini gets those traversal_ keys. Unset: none.</summary>
+#if SCSK_TEST_HOOKS
     internal string? TraversalSpec { get; set; } = Environment.GetEnvironmentVariable("SCSKILLER_TEST_TRAVERSAL");
+#else
+    internal string? TraversalSpec { get; set; }
+#endif
 
     /// <summary>The traversal_ lines of the game's ini: <see cref="TraversalSpec"/>'s when set, else
     /// <see cref="TraversalFix.Keys"/> while the fix is on for the game (<see cref="TraversalFix.On"/>).</summary>
@@ -9992,7 +10289,7 @@ public sealed partial class ScsKiller : IScsKiller
     }
 
     /// <summary>SCSKiller wants the folder's ini out and it isn't yet: it can't be read, or couldn't be deleted.</summary>
-    internal static bool IniPending(AppStore store, string dir) => GetIni(store, dir) is { Remove: true };
+    internal static bool IniPending(AppStore store, string dir) => SteamManifests.Silent(dir) || GetIni(store, dir) is { Remove: true };
 
     /// <summary>The user's from now on (also once it's untracked), until SCSKiller writes its own there: nothing of SCSKiller's to take out there.</summary>
     static void MarkUsers(AppStore store, string dir, TimeSpan? wait = null, string? ini = null) =>
@@ -10293,6 +10590,7 @@ public sealed partial class ScsKiller : IScsKiller
     /// done there now (gone, or away).</summary>
     static bool RemoveRecorder(string dir, GameRecord rec, AppStore store, string name, Action<string> log, string? installDir = null, TimeSpan? wait = null, bool logGone = true)
     {
+        AdoptRecord(store, rec, log);
         RefuseForeign(dir);
         DropStamps(PathFolderKey(dir));
         var armDropped = DropArm(dir);
@@ -10479,12 +10777,18 @@ public sealed partial class ScsKiller : IScsKiller
             try
             {
                 var rec = store.LoadGame(id);
+                AdoptRecord(store, rec, Log);
                 // a move's old folder, or an offline session's whose files went first, may still hold the data files
                 if ((rec.RecorderExe ?? rec.RecorderMoveFrom ?? rec.OfflineSession?.Exe) is not { } exe) continue;
                 var dir = Path.GetDirectoryName(exe)!;
                 report.Add((id, dir, why));
                 var installDir = rec.RecorderInstallDir ?? rec.OfflineSession?.InstallDir;
                 var moveTo = rec.RecorderMoveTo;   // a move pending: the game may run from its new folder
+                if (SteamManifests.Silent(dir) || SteamManifests.Silent(installDir))
+                {
+                    Leave(why, "its folder can't be reached", $"{dir} doesn't answer: the recorder there is left for later, {(DropArm(dir, silent: true) ? "switched off" : "still on")}");
+                    continue;
+                }
                 // the record's folders may be stale (the game's exe moved since): any exe of the install counts, its
                 // names read once; null: not read whole (in time), as if it runs
                 HashSet<string>? tree = installDir == null ? [] : InstallExeNames(installDir, Late);
@@ -10504,6 +10808,11 @@ public sealed partial class ScsKiller : IScsKiller
                                  .Distinct(StringComparer.OrdinalIgnoreCase).ToList())
                         try
                         {
+                            if (SteamManifests.Silent(d))
+                            {
+                                Leave(why, "its folder can't be reached", $"{d} doesn't answer: the recorder there is left for later, {(DropArm(d, silent: true) ? "switched off" : "still on")}");
+                                continue;
+                            }
                             if (Foreign(d)) { Leave(why, RemovalForeign, $"recorder left in {d}: another SCSKiller copy's"); continue; }   // a move's other end taken over since
                             if (RemoveRecorder(d, rec, store, d, Log, installDir, Left()) && d.Equals(dir, StringComparison.OrdinalIgnoreCase)) removed.Add((id, d, Runs));
                             if (rec.VulkanLayer != null) Leave(why, RemovalVulkan, null);   // its unregistration failed: RemoveRecorder logged it
@@ -10689,7 +10998,7 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>A listed game still there: its exe is, or can't be told not to be.</summary>
     static bool Uses(Game g)
     {
-        try { return g.ExePath.Length == 0 || Present(g.ExePath); }
+        try { return g.ExePath.Length == 0 || SteamManifests.Silent(g) || Present(g.ExePath); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return true; }
     }
 
@@ -10742,7 +11051,7 @@ public sealed partial class ScsKiller : IScsKiller
         try
         {
             var game = id.Replace('_', ':');   // a record's folder name has '_' for ':'
-            if (SteamSource.AppId(game) is not { } app) return false;
+            if (SteamSource.AppId(game) is not { } app || SteamManifests.Silent(installDir) || SteamManifests.Silent(exe)) return false;
             var root = GameFiles.DirKey(Collections.AppDir(new Game(game, "", Core.Store.Steam, installDir, exe)));
             var common = Path.GetDirectoryName(root);
             var apps = Path.GetDirectoryName(common);
@@ -10851,6 +11160,12 @@ public sealed partial class ScsKiller : IScsKiller
 
     public bool Compiling { get { lock (_lock) return _current != null; } }
 
+    public bool EndFolds()
+    {
+        Interlocked.Exchange(ref _foldsEnded, 1);
+        return !_folds.IsEmpty;
+    }
+
     /// <summary>Adds the game at the end of the waiting items. Runs when the queue is started (or right away if it is
     /// running). On a queued "when idle" item: it becomes a normal item (runs with the queue, in the foreground).</summary>
     public void Enqueue(string gameId) => Add(gameId, whenIdle: false);
@@ -10916,7 +11231,7 @@ public sealed partial class ScsKiller : IScsKiller
                 var end = _queue.FindIndex(q => Finished(q.Stage));
                 _queue.Insert(end < 0 ? _queue.Count : end, item);
             }
-            if (whenIdle || _running) _worker ??= Task.Run(Work);
+            if (whenIdle || _running) StartWorker();
             autoEnded = AutoRunEnded();   // its last background item moved to the foreground
         }
         QueueChanged?.Invoke(item);
@@ -11175,8 +11490,24 @@ public sealed partial class ScsKiller : IScsKiller
     {
         if (_current != null) _whenIdle.Remove(_current);
         _running = _queue.Any(q => q.Stage == QueueStage.Waiting && !_whenIdle.Contains(q.GameId));
-        if (_running) _worker ??= Task.Run(Work);
+        if (_running) StartWorker();
     }
+
+    /// <summary>Under _lock: a worker unless one runs. One that died stays in _worker: it is replaced, or nothing would run again.</summary>
+    void StartWorker()
+    {
+        if (_worker is not { IsCompleted: false }) _worker = Task.Run(Work);
+    }
+
+#if SCSK_TEST_HOOKS
+    // SCSKILLER_TEST_WORKER_THROW=<file>: while it exists, the queue's worker dies after an item (E2E)
+    static readonly string? TestWorkerThrowFile = Busy.Scope.Length > 0 && Environment.GetEnvironmentVariable("SCSKILLER_TEST_WORKER_THROW") is { Length: > 0 } t ? t : null;
+
+    static void TestWorkerThrow()
+    {
+        if (TestWorkerThrowFile is { } file && File.Exists(file)) throw new InvalidOperationException("test worker throw");
+    }
+#endif
 
     /// <summary>Moves a waiting item to position <paramref name="index"/> among the listed waiting items, plan checks left
     /// out as the lists leave them out (0 = next, clamped).</summary>
@@ -11321,6 +11652,7 @@ public sealed partial class ScsKiller : IScsKiller
     void TellAutoFailed(List<(string Id, string? Error)>? failed)
     {
         if (failed == null) return;
+        failed = [.. failed.Select(f => (f.Id, f.Error is { } x ? UriUserInfo.Strip(x) : null))];
         try { AppStore.WriteAtomic(Path.Combine(Store.GameDir(failed[0].Id), AutoFailedFile), System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(failed.Select(f => new[] { f.Id, f.Error }).ToList()), ownerOnly: true); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log?.Report($"couldn't keep the automatic run's failures: {e.Message}"); }
         Notice?.Invoke(failed[0].Id, AutoFailedNotice(failed), AutoFailedKind);
@@ -11336,7 +11668,7 @@ public sealed partial class ScsKiller : IScsKiller
 
     internal static (string Title, string Text) AutoFailedText(string name, int others, string? error) =>
         (others > 0 ? $"{name} and {others} more: the automatic compiles failed" : $"{name}: the automatic compile failed",
-            error is { } e ? ShortFailure(e) : "No reason was given");
+            error is { } e ? ShortFailure(UriUserInfo.Strip(e)) : "No reason was given");
 
     void SetCurrent(QueueStage stage, string? note = null)
     {
@@ -11427,17 +11759,21 @@ public sealed partial class ScsKiller : IScsKiller
             {
                 QueueItem? item;
                 lock (_lock) item = _queue.FirstOrDefault(q => q.GameId == id);
-                if (item == null || Finished(item.Stage) || !Set(item with { Stage = QueueStage.Failed, Error = e.Message }))   // else Set logs it
+                if (item == null || Finished(item.Stage) || !Set(item with { Stage = QueueStage.Failed, Error = UriUserInfo.Strip(e.Message) }))   // else Set logs it
                     Log?.Report($"{id}: {e.Message}");
             }
             finally
             {
+                await EndWarm();
                 lock (_lock)
                 {
                     (_current, _run, _itemCts) = (null, null, null);
                     _asksOldPlans.Remove(id);
                 }
             }
+#if SCSK_TEST_HOOKS
+            TestWorkerThrow();
+#endif
             bool asked;
             lock (_lock) asked = _clearsFirst.Contains(id);
             if (asked)   // here: a clear refuses _current and needs the compile lock. The item stays first for its next run
@@ -11473,6 +11809,18 @@ public sealed partial class ScsKiller : IScsKiller
             else if (ended != null) QueueChanged?.Invoke(ended);   // Compiling changed: the item's own Done came before it did
         }
         ReleaseMemory();
+    }
+
+    /// <summary>Stops the item's warm if it still runs and waits for its end, a stop that failed included. Never throws.</summary>
+    async Task EndWarm()
+    {
+        IWarmRun? run;
+        lock (_lock) run = _run;
+        if (run is not { Completion.IsCompleted: false }) return;
+        try { run.Stop(); }
+        catch (Exception) { }   // it still runs: only its end says it's gone
+        try { await run.Completion; }
+        catch (Exception) { }   // the compile has failed already: the warm's outcome adds nothing
     }
 
     /// <summary>A waiting item's <see cref="QueueItem.Note"/> while another process compiles the game.</summary>
@@ -11664,6 +12012,7 @@ public sealed partial class ScsKiller : IScsKiller
         Game? compiling = null;   // the installed build, once read
         void Stage(QueueStage s, string? error = null)
         {
+            if (error != null) error = UriUserInfo.Strip(error);
             if (s is not QueueStage.Paused) _stage = s;
             if (s == QueueStage.Stopped) endedStopped = true;
             bool paused = s is not (QueueStage.Done or QueueStage.Failed or QueueStage.Stopped or QueueStage.Merging or QueueStage.Finishing) && (!_go.IsSet || _pauseWhy != null);
@@ -11732,6 +12081,7 @@ public sealed partial class ScsKiller : IScsKiller
         Func<string>? madeFrom = null;   // while the work dbs are as Materialize left them: what they came from (WorkMadeFrom)
         string? recordingsRead = null;   // RecordingsStamp as the recordings were prepared
         string? indexed = null;   // this build's content hash, once this compile has indexed it
+        Exception? planFailure = null;   // the plan's with the community recording in: compile-error.log keeps it when a later stage fails too
         var replans = 0;
         var started = DateTime.UtcNow;
         bool refreshed = false, completed = false, foldRan = false, stoppedHere = false, foldCut = false;
@@ -11889,7 +12239,7 @@ public sealed partial class ScsKiller : IScsKiller
             TopUp? topUp = null, toppedUp = null;   // what the first Materialize leaves out, and what one that did left out
             TopUp? TopUpNow() => !rtOnly && _planner is Planner && rec.Plan is { } p && p.Platform != VulkanPlan.Platform
                 && rec.StoppedCreated is not { Folded: false } && FullReplayReason(game, rec, engine, Snapshot(), compiling: true) == null
-                && CompiledItems.Load(Path.Combine(Store.GameDir(id), CompiledItems.File)) is { } done && ColdAgain(id, rec) is { } again ? new TopUp(done, again) : null;
+                && CompiledItems.Load(Path.Combine(Store.GameDir(id), CompiledItems.File)) is { } done && ColdAgain(id, rec) is { } again ? new TopUp(done, again, KeysNvState) : null;
             Recording? recording = null;
             WarmInputs.Recorded? recorded = null;   // the warm's recorded inputs, read before the recordings are prepared
             string? preparedCommunity = null, preparedOfficial = null;   // the downloads' objects in the recording prepared
@@ -11910,6 +12260,7 @@ public sealed partial class ScsKiller : IScsKiller
                         var db = Path.Combine(work, "recording.db");
                         (prepared, recording) = (true, File.Exists(db) ? new Recording(db)
                         {
+                            Slots = Planner.FromFiles(() => ThreadSlots.Of(RecordingPath(id), Downloads(id), KeysNvState)),
                             CommunityStateObjects = rec.PlanRayTracing && !Planner.D3D11Decided(engine) && Planner.RtCollectionCache(Vendor.Caps) ? CommunityOnlyStateObjects(id, RecordingPath(id)) : null,
                         } : null);
                         Log?.Report($"{game.Name}: the stopped compile's work files are used again");
@@ -11950,11 +12301,29 @@ public sealed partial class ScsKiller : IScsKiller
                     Store.SaveGame(id, rec);
                 }
                 var planCaps = PlanCaps(id, rec);
-                var plan = await Yielding(Lowered(Threads(), Low(), () =>
+                Task<Plan> Built() => Yielding(Lowered(Threads(), Low(), () =>
                 {
                     using var rebuilt = UnrealReader.RebuildCache(Store.GameDir(id));
                     return _planner.Build(game, engine, index, Prepared(), planCaps, checking ? Path.Combine(Store.GameDir(id), "check") : Store.GameDir(id), Log, ct, Maximum(rec) || maxOnce, rec.PlanRayTracing);
                 }, checking));
+                Plan plan;
+                try { plan = await Built(); }
+                catch (Exception e) when (Planner.DataFault(e) && Codecs.Reason(e) == null && PlannedDownloads(id, engine) is { Length: > 0 })
+                {
+                    var without = PlannedDownloads(id, engine);
+                    planFailure = e;
+                    KeepError(id, _stage, e, null);
+                    Log?.Report($"warning: {game.Name}: planning with the community recording failed ({e.GetType().Name}: {e.Message}): planning once more without it");
+                    _plannedWithout[id] = without;
+                    (prepared, recording, recorded, recordingsRead, preparedCommunity, preparedOfficial) = (false, null, null, null, null, null);
+                    try { plan = await Built(); }
+                    catch
+                    {
+                        _plannedWithout.TryRemove(id, out _);   // not the downloads' fault, or not theirs alone
+                        throw;
+                    }
+                    MarkPlanFailed(id, without);
+                }
                 if (checking)
                 {
                     var into = Path.Combine(Store.GameDir(id), Path.GetFileName(plan.FilePath));
@@ -12050,7 +12419,7 @@ public sealed partial class ScsKiller : IScsKiller
             (long NotInPlan, long Compiled)? OldPlansCount()
             {
                 if (CompiledItems.Load(compiledFile) is not { } onRecord || ColdAgain(id, rec) is not { } launchAgain) return null;
-                var would = CompiledItems.WouldHold(recording?.Lazy?.Invoke() ?? (recording != null && File.Exists(recording.DbPath) ? PsoDb.Read(recording.DbPath) : []), rec.Plan.FilePath, onRecord, launchAgain, elsewhere);
+                var would = CompiledItems.WouldHold(recording?.Lazy?.Invoke() ?? (recording != null && File.Exists(recording.DbPath) ? PsoDb.Read(recording.DbPath) : []), rec.Plan.FilePath, onRecord, launchAgain, elsewhere, KeysNvState, recording?.Slots?.Keys);
                 ReleaseMemory();   // a count over a million keys leaves 2 GB committed, through the question and Materialize
                 return would is { } w ? (onRecord.Count - w.Held, onRecord.Count - w.Redone) : null;
             }
@@ -12160,9 +12529,11 @@ public sealed partial class ScsKiller : IScsKiller
             }
             if (FullReplayReason(game, rec, engine, Snapshot(), compiling: true) is { } all)
             {
+                var movedStopped = new Dictionary<string, List<string>>(StringComparer.Ordinal);
                 if (all == NothingOnRecord && StoppedLeftOut(game, rec, indexed, Snapshot().Id) is { } stopped
-                    && (rec.Plan!.Platform == VulkanPlan.Platform ? 0 : CompiledItems.LeaveOut(workDbs, stopped, log: Log)) is { } stoppedLeftOut)
+                    && (rec.Plan!.Platform == VulkanPlan.Platform ? 0 : CompiledItems.LeaveOut(workDbs, stopped, log: Log, moved: movedStopped, nvidia: KeysNvState)) is { } stoppedLeftOut)
                 {
+                    CompiledItems.Move(stopped, movedStopped);
                     (compiled, stoppedUsed, keptEarlier) = (stopped, true, stoppedLeftOut);
                     Log?.Report($"{game.Name}: {keptEarlier:N0} pipelines stopped compiles on this driver created are left out");
                 }
@@ -12177,10 +12548,11 @@ public sealed partial class ScsKiller : IScsKiller
             else if (ColdAgain(id, rec) is not { } again) Log?.Report($"{game.Name}: replaying every pipeline: what the game's launch after the last compile still compiled isn't on record");
             else
             {
-                var (held, redone) = (new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
+                var (held, redone, moved) = (new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal), new Dictionary<string, List<string>>(StringComparer.Ordinal));
                 var vulkanWork = File.Exists(Path.Combine(work, VulkanPlan.WorkFile));
-                if (toppedUp != null) (held, redone) = (toppedUp.Held, toppedUp.Redone);
-                if ((toppedUp != null ? toppedUp.LeftOut + toppedUp.SteamLeftOut : rec.Plan!.Platform == VulkanPlan.Platform ? 0 : CompiledItems.LeaveOut(workDbs, done, held, again, redone, Log)) is not { } dbsLeftOut)
+                var oldSlots = toppedUp?.OldSlots ?? new HashSet<string>(StringComparer.Ordinal);
+                if (toppedUp != null) (held, redone, moved) = (toppedUp.Held, toppedUp.Redone, toppedUp.Moved);
+                if ((toppedUp != null ? toppedUp.LeftOut + toppedUp.SteamLeftOut : rec.Plan!.Platform == VulkanPlan.Platform ? 0 : CompiledItems.LeaveOut(workDbs, done, held, again, redone, Log, moved: moved, nvidia: KeysNvState, slotKeys: recording?.Slots?.Keys, oldSlots: oldSlots)) is not { } dbsLeftOut)
                     Log?.Report($"{game.Name}: replaying every pipeline: the work files couldn't be written without what earlier compiles created");
                 else
                 {
@@ -12198,6 +12570,16 @@ public sealed partial class ScsKiller : IScsKiller
                         ClearFirst();
                         return;
                     }
+                    if (moved.Count + oldSlots.Count > 0)
+                        try
+                        {
+                            done.ExceptWith(oldSlots);
+                            var kept = done.ToHashSet(StringComparer.Ordinal);
+                            CompiledItems.Move(kept, moved);
+                            AppStore.WriteAtomic(compiledFile, CompiledItems.Bytes(kept.Union(redone)));
+                            CompiledItems.Move(done, moved);
+                        }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log?.Report($"{game.Name}: {CompiledItems.File} not written: {e.Message}"); }
                 }
             }
             // not replayed (a shader not in this install): reported apart from failed. Counted for the whole plan, so not an RT-only run's
@@ -12378,8 +12760,10 @@ public sealed partial class ScsKiller : IScsKiller
                 if (keyResume && rec.ResumeAt > 0)
                 {
                     var past = CompiledItems.Load(resumeFile);
-                    if (past != null && CompiledItems.LeaveOut(workDbs, past, log: Log) is { } n)
+                    var movedPast = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+                    if (past != null && CompiledItems.LeaveOut(workDbs, past, log: Log, moved: movedPast, nvidia: KeysNvState) is { } n)
                     {
+                        CompiledItems.Move(past, movedPast);
                         keyResumedPast = past;
                         resumedCount += n;
                         workOrder = WorkOrderOf();   // the stop keeps the order of the dbs as left out
@@ -12421,11 +12805,20 @@ public sealed partial class ScsKiller : IScsKiller
                 madeFrom = compiled == null && resumedCount == 0 && !rtOnly && !vulkan && recording?.VulkanSources == null && !File.Exists(Path.Combine(work, GenRam.MemFile))
                     ? () => WorkMadeFrom(engine, rec, indexed!, Maximum(rec) || maxOnce, recordingsRead!, inputs) : null;
                 if (options.StartAt > 0) Log?.Report($"{game.Name}: continuing from {options.StartAt:N0} where the stopped compile ended");
+                // the parts this compile goes on from had the recording's first pipelines in front, as this one has
+                var fronted = !vulkan && File.Exists(Path.Combine(work, Planner.FrontFile))
+                    && (options.StartAt == 0 && !keyResumed && rec.StoppedCreated == null || rec.ResumeSeconds > 0 && rec.WarmedFront?.Stopped == rec.ResumeSeconds);
                 if (options.StartAt == 0 && !keyResumed) (rec.ResumeItems, rec.ResumeSeconds, rec.ResumeFailed, rec.ResumeDriverSkipped, rec.ResumeInvalid, rec.ResumeUnsupported, rec.ResumeKnown) = (0, 0, 0, 0, 0, 0, 0);   // a resume point reset elsewhere drops its segments too
                 if (options.StartAt == 0) (rec.ResumeSkipEnd, rec.ResumeSkipWidth) = (0, 0);   // a skipped window is its compile's alone
                 // stopped in Steam's pipelines: the warm replays them all again, and counts them again
                 else if (!vulkan && options.StartAt < SteamFirstRun.Pipelines(work)) (rec.ResumeFailed, rec.ResumeDriverSkipped, rec.ResumeInvalid, rec.ResumeUnsupported, rec.ResumeKnown) = (0, 0, 0, 0, 0);
                 if (options.StartAt == 0) File.Delete(stoppedFailed);
+                // once a compile: one that starts over keeps its first start
+                if (OperatingSystem.IsLinux() && options.StartAt == 0 && !keyResumed && QueueItemOf(id)?.StartedAt is { } startedAt && rec.CompileStarts?.Contains(startedAt) != true)
+                {
+                    rec.CompileStarts = [.. (rec.CompileStarts ?? []).TakeLast(7), startedAt];
+                    Store.SaveGame(id, rec);
+                }
                 var staged = game with { ExePath = Path.Combine(Path.GetDirectoryName(game.ExePath)!, exe) };
                 long? from = null;   // the count at the warm's first report: a fold wait and the db load before it aren't compile time
                 var running = new Stopwatch();
@@ -12551,7 +12944,9 @@ public sealed partial class ScsKiller : IScsKiller
                 }
                 else if (result is { Outcome: WarmOutcome.Completed, Full: null } && result.Total <= notGame && compiled is not { Count: > 0 } && resumedCount == 0)
                 {
-                    result = result with { Outcome = WarmOutcome.Failed, Error = rtOnly ? RtOnlyNoneReason : NothingToCompileReason, Resumable = false };
+                    string? full = null;
+                    if (!rtOnly) PlanWithoutRoom(id, rec, ref full);
+                    result = result with { Outcome = WarmOutcome.Failed, Error = rtOnly ? RtOnlyNoneReason : full ?? NothingToCompileReason, Resumable = false };
                     (rec.ResumeAt, rec.ResumeItems, rec.ResumeSeconds, rec.ResumeFailed) = (0, 0, 0, 0);
                     if (!rtOnly) rec.IdleHeldBack = HeldBackKey(rec.PlanRules ?? RulesFile.Embedded.Hash(engine));
                 }
@@ -12565,6 +12960,7 @@ public sealed partial class ScsKiller : IScsKiller
                     (rec.ResumeDriverSkipped, rec.ResumeKnown, rec.ResumeLeftOut, rec.ResumeAftermath, rec.ResumeWork) = (result.DriverSkipped, result.Known, compiled != null, aftermathUsed != null && !result.AftermathDropped, workOrder);
                     (rec.ResumeInvalid, rec.ResumeUnsupported) = (result.Invalid, result.Unsupported);
                     rec.ResumeDelivery = delivery;
+                    rec.WarmedFront = fronted && !result.WithoutFront ? new(rec.WarmedFront?.Warmed, seconds) : rec.WarmedFront?.Warmed is { } whole ? new(whole) : null;
                     rec.ResumeUnnamed = options.StartAt > 0 && rec.ResumeUnnamed || result.DiedUnnamed;
                     // the estimate's rate until a complete warm on this driver measures one; a run ending on a retry doesn't say
                     // whether the hook skipped d3dscache's flushes, and a rate RateOn wouldn't take must not replace one it would
@@ -12589,7 +12985,7 @@ public sealed partial class ScsKiller : IScsKiller
                             File.Delete(resumeFile);
                             return;
                         }
-                        var past = CompiledItems.Created(workDbs, [stoppedFailed], options.StartAt, to, d3d11: D3D11OnRecord);
+                        var past = CompiledItems.Created(workDbs, [stoppedFailed], options.StartAt, to, d3d11: D3D11OnRecord, nvidia: KeysNvState);
                         // the earlier segments' part only from their own file: a killed one's has none
                         if (options.StartAt > 0 || keyResumed)
                         {
@@ -12619,7 +13015,7 @@ public sealed partial class ScsKiller : IScsKiller
                     try
                     {
                         // this run's processes only: an earlier segment's was kept at its own stop, unless a killed process left it unnamed
-                        var made = CompiledItems.Created(workDbs, Directory.EnumerateFiles(work, Recordings.FailedFile, SearchOption.AllDirectories), options.StartAt, result.Done, psosOnly: true);
+                        var made = CompiledItems.Created(workDbs, Directory.EnumerateFiles(work, Recordings.FailedFile, SearchOption.AllDirectories), options.StartAt, result.Done, psosOnly: true, nvidia: KeysNvState);
                         // the set this compile left out, while the cache still holds what the folds put in, or one no fold has
                         // counted yet whose baseline its count will check
                         var earlier = rec.StoppedCreated is { } was && was with { Bytes = null, At = null, Folded = false } == key
@@ -12731,6 +13127,8 @@ public sealed partial class ScsKiller : IScsKiller
                         // a warm that wrote nothing names no key: the earlier warm's it built on, on this driver, still hold what it left out
                         var wroteNothing = cacheKeys.Count == 0 && compiled != null && !cold && rec.WarmedKeys != null;
                         if (wroteNothing) cacheKeys.UnionWith(rec.WarmedKeys!);
+                        // a top-up's earlier pipelines too
+                        fronted &= !result.WithoutFront && (compiled == null || stoppedUsed || rec.WarmedFront?.Warmed is { } frontedAt && frontedAt == rec.WarmedAt);
                         (rec.WarmedDriverId, rec.WarmedDriverVersion) = (driverId, gpu.DriverVersion);
                         (rec.WarmedPlanVersion, rec.WarmedPlanRules, rec.WarmedReaderVersion) = (rec.PlanVersion, rec.PlanRules, rec.PlanReaderVersion);
                         rec.WarmedVulkanDevices = WarmedDevices(devicesKept, vulkan ? options.CacheEnv?.GetValueOrDefault(VulkanPlan.DeviceVariable) : null);
@@ -12750,6 +13148,7 @@ public sealed partial class ScsKiller : IScsKiller
                         (rec.WarmedPlanItems, rec.WarmedPlanCount, rec.IdleHeldBack) = (rec.PlanItems, PlanItems(rec.Plan?.Stats), null);
                         rec.WarmedLayer = layer?.Fingerprint;
                         (rec.WarmedAt, rec.LastWarmTime, rec.LastCacheGrowthBytes) = (DateTimeOffset.Now, TimeSpan.FromSeconds(seconds), result.CacheGrowthBytes);
+                        rec.WarmedFront = fronted ? new(rec.WarmedAt) : null;
                         (rec.LastWarmFailed, rec.LastWarmSkipped, rec.LastWarmNeedsRecording, rec.WarmedKeys) = (result.Failed - unbuilt, result.Skipped, needsRecording, [.. cacheKeys]);
                         lock (warmParts)
                         {
@@ -12796,7 +13195,7 @@ public sealed partial class ScsKiller : IScsKiller
                             var earlierHeld = (OperatingSystem.IsLinux() || options.D3DSCacheNoFlush || ResumeFilesHeld(rec)) && !rec.ResumeUnnamed && !result.DiedUnnamed;
                             var chain = lastOnly && earlierHeld;
                             AppStore.WriteAtomic(compiledFile, CompiledItems.Bytes(result.Full != null || options.StartAt > 0 && !lastOnly ? compiled ?? []
-                                : (options.Vulkan ? vkCreated ?? [] : CompiledItems.Created(workDbs, failedFiles, chain ? 0 : options.StartAt, d3d11: D3D11OnRecord).Concat(vkCreated ?? [])).Union(compiled ?? []).Union(earlierHeld ? keyResumedPast ?? [] : [])));
+                                : (options.Vulkan ? vkCreated ?? [] : CompiledItems.Created(workDbs, failedFiles, chain ? 0 : options.StartAt, d3d11: D3D11OnRecord, nvidia: KeysNvState).Concat(vkCreated ?? [])).Union(compiled ?? []).Union(earlierHeld ? keyResumedPast ?? [] : [])));
                             lock (_lock) _maxNext.Remove(id);
                             File.Delete(stoppedFailed);
                             rec.StoppedCreated = null;   // in compiledFile from here on
@@ -12900,7 +13299,7 @@ public sealed partial class ScsKiller : IScsKiller
             Ended("failed");
             if (indexed != null) SendDiagnostics(game, indexed, work, DiagnosticFailure.FromException(_stage, e), null);
             if (Checking()) SaveFailed(id, r => r.PlanCheckFailed = Planner.Version);   // not retried at every start: its page asks for a compile
-            Stage(QueueStage.Failed, e is NotReadyException ? e.Message : CompileError(id, _stage, e));
+            Stage(QueueStage.Failed, e is NotReadyException ? e.Message : CompileError(id, _stage, e, planFailure));
         }
         finally
         {
@@ -12911,15 +13310,7 @@ public sealed partial class ScsKiller : IScsKiller
             {
                 if (_warmer is Warmer done) done.Ags = null;   // its closure holds this compile's whole index and recording
                 // a throw outside the warm leaves it running, its staged exe holding files in work\
-                IWarmRun? left;
-                lock (_lock) left = _run;
-                if (left is { Completion.IsCompleted: false })
-                    try
-                    {
-                        left.Stop();
-                        await left.Completion;
-                    }
-                    catch (Exception) { }   // the compile has failed already: the warm's outcome adds nothing
+                await EndWarm();
                 KeepLastLog(work, id);
                 if (!foldRan) Fold();
                 // after the fold: while work\ is there, D3DSCacheGone doesn't judge the game's folder
@@ -12986,6 +13377,11 @@ public sealed partial class ScsKiller : IScsKiller
         _folds.TryAdd(shown, 0);
         try
         {
+            if (Interlocked.CompareExchange(ref _foldsEnded, 0, 0) == 1)   // after the add: EndFolds sees this one, or this one sees it
+            {
+                cut?.Invoke();
+                return false;
+            }
             // after the add: a clear either sees this fold and waits for it, or this fold sees the clear
             var halted = !Clearing(g.Id) && FoldD3DSCache(g, own, new FoldProgress((done, total) =>
             {
@@ -13246,7 +13642,7 @@ public sealed partial class ScsKiller : IScsKiller
                     AppStore.Locked(Path.Combine(Store.GameDir(g.Id), "state.json"), () =>
                     {
                         var r = Store.LoadGame(g.Id);
-                        (r.D3DSCacheDamaged, r.WarmedDriverId, r.StoppedCreated) = (true, LostD3DSCache, null);
+                        (r.D3DSCacheDamaged, r.WarmedDriverId, r.StoppedCreated, r.WarmedFront) = (true, LostD3DSCache, null, null);
                         Store.SaveGame(g.Id, r);
                     });
                     foreach (var f in lost.SelectMany(f => new[] { f, f + "-wal", f + "-shm" })) File.Delete(f);
@@ -13487,9 +13883,14 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>The status reasons of a compile that isn't in the game's cache.</summary>
     public static bool NotReached(string? reason) => reason is D3DSCachePendingReason or D3DSCacheDamagedReason;
 
+    public const string LauncherPartEnd = " of the compile is in the game's cache file, the rest doesn't fit";
+
+    /// <summary>A launcher game's compile that is partly in the file the game reads (<see cref="GameState.CompileNotPlaced"/>).</summary>
+    public static bool PartPlaced(GameState s) => s is { CompileNotPlaced: true, StatusReason: { } reason } && reason.EndsWith(LauncherPartEnd, StringComparison.Ordinal);
+
     /// <summary>A game the UI shows as Not reached yet: a compile that only owes a run of the game, or the running game's exit, shows as
     /// Warmed, a damaged one as Stale.</summary>
-    public static bool ShownNotReached(GameState s) => s is { StatusReason: D3DSCachePendingReason, LaunchChecks: false, Playing: false };
+    public static bool ShownNotReached(GameState s) => s is { StatusReason: D3DSCachePendingReason, LaunchChecks: false, Playing: false } or { CompileNotPlaced: true };
 
     public const string LaunchCheckNote = "Launch the game once and close it to check the compile worked", CloseGameNote = "Close the game first";
 
@@ -13805,16 +14206,25 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>A failed compile's error: the stage it failed in, with the whole exception (its stack is nowhere else) kept in
     /// compile-error.log beside warm-failed.log for a bug report; the next failure overwrites it.</summary>
-    string CompileError(string id, QueueStage stage, Exception e)
+    string CompileError(string id, QueueStage stage, Exception e, Exception? earlier = null)
     {
         while (e is AggregateException { InnerExceptions.Count: 1 } a) e = a.InnerExceptions[0];
         var codec = Codecs.Reason(e);
         Log?.Report(codec != null ? $"{id}: {stage} failed: {e}" : $"{id}: {stage} failed: {e.GetType().Name}: {e.Message}");
         var error = codec ?? $"{(stage is QueueStage.Indexing or QueueStage.Planning or QueueStage.Materializing or QueueStage.Warming ? $"{stage} failed: " : "")}{e.Message}";
-        var kept = Path.Combine(Store.GameDir(id), "compile-error.log");
-        try { AppStore.WriteAtomic(kept, System.Text.Encoding.UTF8.GetBytes($"{DateTimeOffset.Now:O}\r\nSCSKiller {AppVersion.Current}\r\nstage: {stage}\r\n\r\n{e}\r\n")); }
-        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { return error; }
+        if (KeepError(id, stage, e, earlier) is not { } kept) return error;
         return codec ?? $"{error} (log: {kept})";
+    }
+
+    /// <summary>compile-error.log's path; null: it can't be written. <paramref name="earlier"/>: the throw of the same compile's
+    /// plan with the community recording in.</summary>
+    string? KeepError(string id, QueueStage stage, Exception e, Exception? earlier)
+    {
+        var kept = Path.Combine(Store.GameDir(id), "compile-error.log");
+        var before = earlier == null ? "" : $"\r\nbefore it, planning with the community recording:\r\n{earlier}\r\n";
+        try { AppStore.WriteAtomic(kept, System.Text.Encoding.UTF8.GetBytes(UriUserInfo.Strip($"{DateTimeOffset.Now:O}\r\nSCSKiller {AppVersion.Current}\r\nstage: {stage}\r\n\r\n{e}\r\n{before}"))); }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { return null; }
+        return kept;
     }
 
     /// <summary>A failed warm's log copied out of work\, which the item deletes, then its error and last stderr lines (the
@@ -13843,7 +14253,7 @@ public sealed partial class ScsKiller : IScsKiller
             }
             o.SetLength(end);
             o.Seek(0, SeekOrigin.End);
-            o.Write(System.Text.Encoding.UTF8.GetBytes($"\r\n[failed] {result.Error}\r\n{string.Concat((result.Stderr ?? []).Select(l => $"[stderr] {l}\r\n"))}"));
+            o.Write(System.Text.Encoding.UTF8.GetBytes(UriUserInfo.Strip($"\r\n[failed] {result.Error}\r\n{string.Concat((result.Stderr ?? []).Select(l => $"[stderr] {l}\r\n"))}")));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return ""; }
         return $" (log: {kept})";
@@ -13986,7 +14396,11 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>The folders <see cref="FreshWork"/> makes: work, or work-&lt;n&gt; when an earlier one can't be emptied.</summary>
     /// <summary>SCSKILLER_TEST_STAGED_TO: a lab's key-match run takes the compile's staged D3DSCache folders out to this folder
     /// instead of folding them, the game's own cache left as it is. Never a setting.</summary>
+#if SCSK_TEST_HOOKS
     internal string? StagedTo { get; set; } = Environment.GetEnvironmentVariable("SCSKILLER_TEST_STAGED_TO") is { Length: > 0 } v ? v : null;
+#else
+    internal string? StagedTo { get; set; }
+#endif
 
     /// <summary><see cref="StagedTo"/>'s fold: the staged folders moved into <paramref name="to"/>, nothing merged anywhere.</summary>
     bool StageOut(Game g, DateTime since, string to)
@@ -14004,7 +14418,11 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>SCSKILLER_TEST_STAGED_EXE: the file name a lab's compile stages its warms under in place of the game's, so the
     /// driver's own caches of the game's exe name stay as they are. Never a setting.</summary>
+#if SCSK_TEST_HOOKS
     internal string? StagedExe { get; set; } = Environment.GetEnvironmentVariable("SCSKILLER_TEST_STAGED_EXE") is { Length: > 0 } v ? Path.GetFileName(v) : null;
+#else
+    internal string? StagedExe { get; set; }
+#endif
 
     internal static IReadOnlyList<string> WorkDirs(string gameDir) => [.. Enumerable.Range(0, 10).Select(n => Path.Combine(gameDir, n == 0 ? "work" : $"work-{n}"))];
 
@@ -14037,7 +14455,7 @@ public sealed partial class ScsKiller : IScsKiller
     volatile bool _genMemoryRefused;   // a warm couldn't reach the plan in memory: its way doesn't change while the app runs
 
     const string KeptWorkStamp = "made-from.txt";
-    static readonly string[] KeptWorkFiles = ["recording.db", "scskiller.db", "scskiller_gen.db", Planner.SkippedFile];
+    static readonly string[] KeptWorkFiles = ["recording.db", "scskiller.db", "scskiller_gen.db", Planner.FrontFile, Planner.SkippedFile];
 
     /// <summary>A stopped compile's work files, beside work\: while that folder exists a compile counts as running or left behind.</summary>
     string KeptWorkDir(string id) => Path.Combine(Store.GameDir(id), "kept-work");
@@ -14208,6 +14626,9 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>The last complete warm left out what the game's Advanced Shader Delivery served, and that delivery is gone or another.</summary>
     static string? DeliveryChanged(Game g, GameRecord r) =>
         r.WarmedDelivery != null && OperatingSystem.IsWindows() && D3DSCache.Delivered(g.ExePath)?.Stamp != r.WarmedDelivery ? "the game's Advanced Shader Delivery changed" : null;
+
+    /// <summary>The GPU's driver looks at the NVAPI state a pipeline is created with (<see cref="PsoDb.NvState"/>).</summary>
+    bool KeysNvState => Vendor.Caps.Profile.StartsWith("nvidia", StringComparison.Ordinal);
 
     /// <summary>The warm's own pipelines a partly warmed first launch created cold (<see cref="LaunchCheck.WarmedCold"/>), by record key.</summary>
     public const string ColdFile = "cold.keys";
@@ -14400,6 +14821,7 @@ public sealed partial class ScsKiller : IScsKiller
 
     public void SetGameTraversal(string gameId, bool? on)
     {
+        AskLibraries(gameId);
         lock (_recorderLock)
         {
             var s = Find(gameId);
@@ -14705,7 +15127,7 @@ public sealed partial class ScsKiller : IScsKiller
     /// the recorder's #session marker (MergeLaunched), not from here.</summary>
     IReadOnlySet<string> DiscoveredGamesRunning()
     {
-        var disk = Games.Select(s => Path.GetFileName(s.Game.ExePath)).Distinct(StringComparer.OrdinalIgnoreCase)
+        var disk = Games.Select(s => s.Game).Concat(_silentGames).Select(g => Path.GetFileName(g.ExePath)).Distinct(StringComparer.OrdinalIgnoreCase)
             .ToDictionary(n => n, StringComparer.OrdinalIgnoreCase);
         var all = Processes(true);   // fresh: one per poll
         var running = all.Where(p => disk.ContainsKey(p.Exe) && NotOurs(p, all)).Select(p => disk[p.Exe])   // the install's case
@@ -14718,7 +15140,7 @@ public sealed partial class ScsKiller : IScsKiller
     partial void AddLaunches(List<(int Pid, int Parent, string Exe)> all, HashSet<string> running);
 
     string? GameNameIn(IReadOnlySet<string> runningExes) =>
-        Games.FirstOrDefault(s => runningExes.Contains(Path.GetFileName(s.Game.ExePath)))?.Game.Name;
+        Games.Select(s => s.Game).Concat(_silentGames).FirstOrDefault(g => runningExes.Contains(Path.GetFileName(g.ExePath)))?.Name;
 
     // Polled: WMI's Win32_ProcessStartTrace would push starts but needs admin (access denied unelevated).
     volatile HashSet<string> _playing = [];                 // game ids; replaced, never changed in place (read from any thread)
@@ -14745,7 +15167,71 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>A discovered game runs now (a fresh process list) or the watcher saw one still running. Until a scan has
     /// listed the games, true: none is known not to run.</summary>
-    public bool GameRunning() => Volatile.Read(ref _listed) == 0 || RunningGameExes().Count > 0 || _playing.Count > 0;
+    public bool GameRunning(bool lastList = false) => !GamesListed && !(lastList && Games.Count > 0) || RunningGameExes().Count > 0 || _playing.Count > 0 || RunsByKeptExes();
+
+    /// <summary>Within <paramref name="patience"/>, a poll of the watcher has ended without a fault, with
+    /// <paramref name="sawList"/> one that saw the games listed now.</summary>
+    public async Task<bool> PollEndsAsync(TimeSpan patience, bool sawList)
+    {
+        for (var until = Environment.TickCount64 + patience.TotalMilliseconds; !Ended(); await Task.Delay(50))
+            if (Environment.TickCount64 >= until) return false;
+        return true;
+
+        bool Ended() => _pollEnded && (!sawList || Volatile.Read(ref _polledListed) == Volatile.Read(ref _listed));
+    }
+
+    /// <summary>The exe names (without extensions) of a game's folders as they were last listed, and the folders as named and
+    /// as they resolve: what runs is told from them without asking a drive that may not answer.</summary>
+    sealed record KeptExes(Game Game, HashSet<string> Names, string[] Roots, bool Resolved);
+    readonly ConcurrentDictionary<string, KeptExes> _keptExes = new();   // game id ->
+
+    /// <summary><paramref name="names"/>: never an empty listing, which a failing drive gives too.</summary>
+    void KeepExes(Game g, HashSet<string> names)
+    {
+        if (_keptExes.TryGetValue(g.Id, out var was) && was.Resolved && was.Game.InstallDir == g.InstallDir && was.Game.ExePath == g.ExePath)
+        {
+            _keptExes[g.Id] = was with { Names = names };
+            return;
+        }
+        string?[] real = [GameFiles.FinalPath(g.InstallDir), GameFiles.FinalPath(Path.GetDirectoryName(g.ExePath) ?? g.InstallDir), Path.GetDirectoryName(GameFiles.FinalPath(g.ExePath))];
+        string?[] roots = [g.InstallDir, Path.GetDirectoryName(g.ExePath), .. real!];
+        _keptExes[g.Id] = new(g, names, [.. roots.OfType<string>().Distinct()], !real!.Contains(null));
+    }
+
+    /// <summary>A process of a listed game runs, or of one whose drive doesn't answer, told by the kept names and its path's
+    /// text (<see cref="KeptExes"/>). A path that can't be read counts with a game's exe name. Without kept names any process
+    /// inside the game's folders counts, helpers aside.</summary>
+    bool RunsByKeptExes()
+    {
+        var all = Processes(true);
+        var paths = new Dictionary<int, string?>();
+        return Games.Select(s => s.Game).Concat(_silentGames).Any(g =>
+        {
+            var kept = _keptExes.TryGetValue(g.Id, out var k) && k.Game.InstallDir == g.InstallDir ? k : null;
+            var names = kept?.Names ?? Collections.Exes(g)?.Select(n => Path.GetFileNameWithoutExtension(n)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var roots = kept?.Roots ?? new[] { g.InstallDir, Path.GetDirectoryName(g.ExePath) }.OfType<string>().ToArray();
+            return all.Any(p => (names != null ? names.Contains(Path.GetFileNameWithoutExtension(p.Exe)) : !GameFiles.NeverTheGame(p.Exe))
+                && (PathOf(p.Pid) is { } path ? roots.Any(r => GameFiles.Inside(r, path)) : names != null) && NotOurs(p, all));
+        });
+
+        string? PathOf(int pid)
+        {
+            if (!paths.TryGetValue(pid, out var path)) paths[pid] = path = ProcessPath(pid);
+            return path;
+        }
+    }
+
+    /// <summary><paramref name="exit"/> ends the process while no recorder is being placed in a game folder or removed from
+    /// one, which a scan or the watcher does beside it.</summary>
+    public void ExitBetweenRecorders(Action exit)
+    {
+        if (!Monitor.TryEnter(_recorderLock, TimeSpan.FromSeconds(10))) throw new IOException("the games' recorders are still being checked");
+        try { exit(); }
+        finally { Monitor.Exit(_recorderLock); }
+    }
+
+    /// <summary>A scan of this run has listed the games.</summary>
+    public bool GamesListed => Volatile.Read(ref _listed) != 0;
 
     /// <summary>How often <see cref="WatchGames"/> checks every game with the recorder in for anti-cheat in full (about 3 ms
     /// a game): with the app in the notification area nothing else takes the recorder out of a game an update gave anti-cheat
@@ -14857,7 +15343,7 @@ public sealed partial class ScsKiller : IScsKiller
         removals.Add(Off(ArmAlways, "starting Always record sessions"));
         if (ManageRecorders) removals.Add(Off(() => CleanUninstalled(), "cleaning up after uninstalled games"));
         if (ManageRecorders) removals.Add(Off(SweepVulkan, "sweeping the Vulkan recorders' registrations"));
-        var states = Games;
+        var states = Games.Where(s => !SteamManifests.Silent(s.Game)).ToList();
         bool compiling;
         lock (_lock) compiling = _current != null;
         var walks = states.Where(s => !IsUnchecked(s) && Collections.RecordedBy(s.Game.Id) == null
@@ -14906,7 +15392,7 @@ public sealed partial class ScsKiller : IScsKiller
         }
         var walked = walks.Select(w => w.Game.Id).ToHashSet();
         var probes = states.Where(s => !walked.Contains(s.Game.Id)).Select(s => (s.Game.Id, Vac: Task.Run(() => VacCheck(s.Game)))).ToList();   // Steam's verdict now, each on its own
-        var vac = new HashSet<string>();
+        var (vac, clean) = (new HashSet<string>(), new HashSet<string>());
         var pending = walks.ToList();
         while (pending.Count > 0)
         {
@@ -14940,12 +15426,16 @@ public sealed partial class ScsKiller : IScsKiller
                         if (RemovalGen(g.Id) == w.Gen && _unknown.TryRemove(g.Id, out _)) (_, _) = (_verdicts.TryRemove(g.Id, out _), _rechecked.TryRemove(g.Id, out _));   // nothing found or given up on since the walk began
                     removals.Add(Off(() =>
                     {
+                        var pending = _rollbacks.ContainsKey(g.Id) || Store.LoadGame(g.Id).RecorderRollback;
                         Refresh(g);
-                        if (ManageRecorders) ReconcileRecorders(g.Id);
+                        if (!ManageRecorders) return;
+                        ReconcileRecorders(g.Id);
+                        if (pending) ReconcileRecorders(g.Id);   // the first only finishes the pending removal
                     }, $"{g.Name}: checking it for anti-cheat again"));
                 }
                 else if (found == AntiCheat.None)
                 {
+                    clean.Add(w.Game.Id);
                     var stamp = w.Done.Task.Result.Stamp;
                     removals.Add(Off(() => Restamp(g, stamp, w.Gen), $"{g.Name}: stamping the recorder"));
                 }
@@ -14959,6 +15449,22 @@ public sealed partial class ScsKiller : IScsKiller
         }
         if (clock.Elapsed < RecorderCheckTimeout) await Task.WhenAny(Task.WhenAll(probes.Select(p => p.Vac)), Task.Delay(RecorderCheckTimeout - clock.Elapsed));
         vac.UnionWith(probes.Where(p => p.Vac.IsCompletedSuccessfully && p.Vac.Result).Select(p => p.Id));   // one still reading: its removal's retry waits for the next pass
+        // VAC no longer (Steam's data read again after it couldn't be): evaluated again, and the recorder back in where it's wanted,
+        // its install walks the folder in full first
+        if (!compiling)
+            foreach (var s in states.Where(s => s.Vac && s.AntiCheat == AntiCheat.None && (clean.Contains(s.Game.Id) || probes.Exists(p => p.Id == s.Game.Id && p.Vac is { IsCompletedSuccessfully: true, Result: false })
+                             || s.VacUnknown && vac.Contains(s.Game.Id))
+                         && _rechecking.TryAdd(s.Game.Id, true)))
+                removals.Add(Off(() =>
+                {
+                    try
+                    {
+                        if (VacCheck(s.Game) && VacUnknownCheck(s.Game)) return;
+                        Refresh(s.Game);
+                        if (ManageRecorders) ReconcileRecorders(s.Game.Id);
+                    }
+                    finally { _rechecking.TryRemove(s.Game.Id, out _); }
+                }, $"{s.Game.Name}: checking it for VAC again"));
         // a marker finding this build kept whose marker is gone or whose folders changed, in a game the recorder may go in: evaluated
         // again, its full walk begun now, and back in only if that walk is clean. Other findings wait for the next scan, as before
         if (!compiling)
@@ -14992,8 +15498,11 @@ public sealed partial class ScsKiller : IScsKiller
                 if (rec.RecorderFiles.Count == 0 && rec.RecorderChained == null && rec.VulkanLayer == null && !ProxyOnDisk(s.Game) && !ProxyOnDisk(RecordedAt(s.Game, rec))
                     && !new[] { s.Game.ExePath, rec.RecorderExe, rec.RecorderMoveFrom, rec.RecorderMoveTo }.OfType<string>().Any(e => IniPending(Store, Path.GetDirectoryName(e)!))
                     && !new[] { s.Game, RecordedAt(s.Game, rec) }.Select(x => Path.GetDirectoryName(x.ExePath)!).Any(d => Directory.Exists(d) && Foreign(d) && ChainLeft(d).Count > 0)) return;
-                TakeOutNow(s.Game, s.AntiCheat == AntiCheat.None ? "VAC found" : _unknown.ContainsKey(s.Game.Id) ? UnfinishedCause : $"{s.AntiCheat} found");
+                if (s.AntiCheat == AntiCheat.None) TakeOutVac(s.Game);
+                else TakeOutNow(s.Game, _unknown.ContainsKey(s.Game.Id) ? UnfinishedCause : $"{s.AntiCheat} found");
                 Refresh(s.Game);
+                // clean in the meantime, its own reconcile may have come first
+                if (ManageRecorders && Games.FirstOrDefault(x => x.Game.Id == s.Game.Id) is { Vac: false, AntiCheat: AntiCheat.None }) ReconcileRecorders(s.Game.Id);
             }, $"{s.Game.Name}: removing the recorder failed"));
         }
         if (ManageRecorders)   // a game's own Intel driver copy that arrived while the app ran
@@ -15005,6 +15514,20 @@ public sealed partial class ScsKiller : IScsKiller
                     ReconcileRecorders(s.Game.Id);
                 }, $"{s.Game.Name}: removing the recorder"));
         return removals;
+    }
+
+    /// <summary><see cref="TakeOutNow"/> for VAC. The game's state says so from then on, after a restart too: once Steam's data
+    /// no longer does, the pass (<see cref="WalkRecorderGames"/>) puts the recorder back.</summary>
+    void TakeOutVac(Game g)
+    {
+        var unknown = VacUnknownCheck(g);
+        lock (_lock)
+        {
+            var i = _games.FindIndex(x => x.Game.Id == g.Id);
+            if (i >= 0) _games[i] = _games[i] with { Vac = true, VacUnknown = unknown };
+        }
+        KeepList();
+        TakeOutNow(g, unknown ? UnfinishedCause : "VAC found");
     }
 
     Evaluation? Marked(string id)
@@ -15071,14 +15594,59 @@ public sealed partial class ScsKiller : IScsKiller
     {
         var (late, linked) = (false, false);
         Exception? unread = null;
-        var found = GameFiles.DetectAntiCheat(g, budget: budget, late: () => late = true, unreadable: e => unread = e, linked: () => linked = true);
+        var (before, since) = (t_passed, _earlier.Now);
+        t_passed = false;
+        var found = GameFiles.DetectAntiCheat(g, budget: budget, late: () => late = true, unreadable: e => unread = e, linked: () => linked = true, passed: PassedOver);
+        found = _earlier.Settle(g.Id, found, ref late, t_passed, since, LeftOutLibraries(g, found != AntiCheat.None), out var kept);
+        var passed = t_passed;
+        t_passed |= before;
         t_linked = linked;
+        if (kept) return found;
         if (found is AntiCheat.EasyAntiCheat or AntiCheat.BattlEye) return found;   // a named anti-cheat wins over a folder it couldn't read
         if (unread != null) throw new UnreadWalk($"{g.Name}: a folder of its install couldn't be read: {unread.Message}", unread);
-        return late ? null : found;
+        return late || found == AntiCheat.None && NotKnown(g, passed) ? null : found;
     }
+
+    /// <summary>A check that passed over a Steam library can't call the game free: its earlier findings were lost, and only its Steam
+    /// id would tell another library's. A recorder already in stays, but one a session put in doesn't make the game free.</summary>
+    bool NotKnown(Game g, bool passed) => passed && !g.Id.StartsWith("steam:", StringComparison.Ordinal) && _earlier.Unknown(g.Id)
+        && (_unknown.ContainsKey(g.Id) || Store.LoadGame(g.Id) is { RecorderFiles.Count: 0, VulkanLayer: null } && !ProxyOnDisk(g));
+
+    readonly EarlierFindings _earlier;
+
+    /// <summary>What the Steam libraries the user left out mean for the game's earlier finding, asked only when a check
+    /// (<paramref name="found"/>: it found something) could end one. By name: nothing in one is opened.</summary>
+    EarlierFindings.LeftOut LeftOutLibraries(Game g, bool found)
+    {
+        if (found || Settings.LeftOutFolders is not { Count: > 0 } || !_earlier.Has(g.Id)) return EarlierFindings.LeftOut.None;
+        try
+        {
+            var steam = SteamSource.Root();
+            if (steam.Length > 0 && !SteamManifests.LibrariesRead(steam)) return EarlierFindings.LeftOut.There;   // a damaged list may name one
+            return SteamSource.Libraries(steam).Any(LibraryLeftOut) ? EarlierFindings.LeftOut.There : EarlierFindings.LeftOut.None;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return EarlierFindings.LeftOut.There; }   // can't be told
+    }
+
+    // a left-out library is the user's word, never a gap in a check
+    void PassedOver(string? library) =>
+        t_passed = t_passed || library == null || !LeftOutFolder(library) && !LeftOutFolder(Path.Combine(library, "steamapps", "common"));
+
+    /// <summary><see cref="Vac.Verdict"/>, true also while an earlier finding stands (<see cref="EarlierFindings"/>).</summary>
+    bool? VacNow(Game g)
+    {
+        var (before, since) = (t_passed, _earlier.Now);
+        t_passed = false;
+        var said = Vac.Verdict(g, leftOut: LeftOutFolder, passed: PassedOver);
+        said = _earlier.Vac(g.Id, said, t_passed, since, LeftOutLibraries(g, said != false));
+        t_passed |= before;
+        return said;
+    }
+
     /// <summary>Valve Anti-Cheat (<see cref="Vac.Is"/>): the recorder never goes in, nor is ever stamped.</summary>
     internal Func<Game, bool> VacCheck { get; set; }
+    /// <summary>Asked of a game <see cref="VacCheck"/> holds: only because Steam's data can't say.</summary>
+    internal Func<Game, bool> VacUnknownCheck { get; set; }
     readonly ConcurrentDictionary<string, bool> _rechecking = new();   // game ids whose finding a pass is checking again
     readonly ConcurrentDictionary<string, string> _rechecked = new();   // game id -> the finding and folders a pass last evaluated it again on, until an evaluation finds it clean
     readonly ConcurrentDictionary<string, Evaluation> _noRecorder = new();   // game id -> the evaluation whose engine lets no recorder in
@@ -15132,7 +15700,7 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>The data folder's recorder files go in <see cref="RecorderFolderName"/>: on Linux, in the installed copy's
     /// data folder or a test copy's a recorder may go in (<see cref="RecorderInstallAllowed"/>), never a portable copy's.</summary>
     static bool MovesRecorder(string dataDir) =>
-        OperatingSystem.IsLinux() && !AppStore.IsPortable && RecorderInstallAllowed(dataDir, AppStore.Moved, Environment.GetEnvironmentVariable("SCSKILLER_TEST_RECORDER"));
+        OperatingSystem.IsLinux() && !AppStore.IsPortable && RecorderInstallAllowed(dataDir, AppStore.Moved, TestRecorder);
 
     /// <summary>The <see cref="LedgerDir"/> of a data folder: the data folder's own armed path while recorder.key is there,
     /// else its recorder folder's where recorder.key is there or in a fresh data folder whose recorder files go there
@@ -15185,12 +15753,214 @@ public sealed partial class ScsKiller : IScsKiller
     static bool OwnLedger(string named) => named.Equals(LedgerText(LedgerDir), GameFiles.Names) || SameDir(named, LedgerDir)
         || PreMoveLedger(LedgerDir) is { } old && (named.Equals(LedgerText(old), GameFiles.Names) || named.Equals(old, GameFiles.Names));
 
+    /// <summary>A recorder this copy placed before its data folder moved (SCSKILLER_DATA_DIR set elsewhere, a portable copy
+    /// carried to another folder or drive letter): its <see cref="LedgerStamp"/>, which names the old place, is written
+    /// again to name this copy, once <see cref="ProvenOwn"/> passes, while no folder is at the place it names (or that
+    /// folder is this copy's own by its file id). The copy a marker names keeps it while its data folder is there: no other
+    /// data folder's key or files are read for it. Windows only. True when the folder's marker names this copy now.</summary>
+    static bool AdoptMoved(AppStore store, string dir, IEnumerable<string?> exes, Action<string> log)
+    {
+        if (!OperatingSystem.IsWindows() || Vendors.Wine.Running || !WritesLedger) return false;
+        try
+        {
+            if (!Directory.Exists(dir) || !Directory.EnumerateFileSystemEntries(dir, LedgerStamp).Any()) return false;
+            var beside = exes.OfType<string>().Where(e => SameDir(Path.GetDirectoryName(Path.GetFullPath(e))!, dir)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (beside.Count == 0) return false;
+            string? from = null;
+            // the stamps mutex: the app and the command line restamp one at a time, the proof read again under it
+            StampsLocked(() =>
+            {
+                if (PinFolder(dir) is not var (pin, final)) return;
+                using (pin)
+                {
+                    if (ReadPinned((pin, final), Path.Combine(dir, LedgerStamp), 4096) is not { } was) return;
+                    var named = System.Text.Encoding.UTF8.GetString(was).Trim();
+                    if (named.Length == 0 || OwnLedger(named) || !Path.IsPathFullyQualified(named)) return;
+                    if (!NamedGone(named)) return;
+                    var swapped = LetterSwapped(named, dir);
+                    if (ProvenOwn(store, (pin, final), dir, swapped, beside) is not { } key) return;
+                    // the marker last: a restamp that fails puts the entry back, so a folder still another copy's never has it
+                    var undo = SameDir(key, dir) ? null : Rekey(store, key, FullDir(dir));
+                    try { ReplacePinned((pin, final), LedgerStamp, was, System.Text.Encoding.UTF8.GetBytes(LedgerText(LedgerDir))); }
+                    catch
+                    {
+                        undo?.Invoke();
+                        throw;
+                    }
+                    from = named;
+                }
+            });
+            if (from == null) return false;
+            log($"the recorder in {dir} is this copy's: its data folder moved from {Path.GetDirectoryName(from)}");
+            return true;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            // a failed adoption leaves the folder another copy's, as it was
+            if (_adoptFailed.TryAdd($"{dir}\n{e.GetType().Name}", 0)) log($"the recorder in {dir} stays another copy's: the check couldn't finish ({e.GetType().Name})");
+            return false;
+        }
+    }
+
+    static readonly ConcurrentDictionary<string, byte> _adoptFailed = new();
+
+    /// <summary>The proof that a folder's recorder is this copy's, whatever its marker names: its scskiller.cfg, read through
+    /// the pinned folder (one name, no reparse point), hashes to this data folder's recorder-inis.json entry for the folder
+    /// (by <paramref name="swapped"/> when the drive's letter changed), carries the arm= this data folder's arms\ keeps for
+    /// it, and its sig= verifies under this copy's recorder.key for one of <paramref name="exes"/>. The entry's key when it
+    /// passes; null when any of it fails or can't be read, recorder.key missing included.</summary>
+    static string? ProvenOwn(AppStore store, (Microsoft.Win32.SafeHandles.SafeFileHandle Pin, string Final) pinned, string dir, string? swapped, IReadOnlyList<string> exes)
+    {
+        if (!File.Exists(Path.Combine(RecorderDir, "recorder.key")) || !Directory.Exists(Path.Combine(RecorderDir, "arms"))) return null;
+        ReadKey(Path.Combine(RecorderDir, "recorder.key"));
+        if (ReadPinned(pinned, Path.Combine(dir, IniName), 1 << 17) is not { } bytes) return null;
+        var (key, entry) = GetIni(store, dir) is { } own ? (FullDir(dir), own) : swapped != null && store.LoadInis().GetValueOrDefault(swapped) is { } moved ? (swapped, moved) : (null, null);
+        if (entry == null || !$"{entry.Tracked}|{entry.Wrote}".Split('|', StringSplitOptions.RemoveEmptyEntries)
+                .Contains(Convert.ToHexString(SHA256.HashData(bytes)), StringComparer.OrdinalIgnoreCase)) return null;
+        var lines = System.Text.Encoding.UTF8.GetString(bytes).Split('\n').Select(l => l.TrimEnd('\r')).ToList();
+        if (ArmLine(dir, create: false).TrimEnd() is not { Length: > 0 } arm || !lines.Contains(arm) || !lines.Exists(l => IniKey(l) == "sig")) return null;
+        var stamp = string.Concat(lines.Where(l => IniKey(l) is { } k && StampKeys.Contains(k)).Select(l => l + "\r\n"));
+        if (lines.FirstOrDefault(l => IniKey(l) == "root") is not { } rootLine) return null;
+        var install = RootFolder(pinned.Final, rootLine[(rootLine.IndexOf('=') + 1)..].Trim());
+        return exes.Any(exe => File.Exists(exe) && SignedHere(new Game("", "", Core.Store.Manual, install, exe), stamp)) ? key : null;
+    }
+
+    /// <summary>The stamp lines' sig= is this copy's for the game's exe and root: a recorder's (<see cref="SignedStampExe"/>) or
+    /// an offline session's, whose pid=, pid_time= and risk= are signed between arm= and the other signed lines.</summary>
+    static bool SignedHere(Game g, string stamp)
+    {
+        if (SignedStampExe(g, stamp) != null) return true;
+        string Lines(Func<string, bool> keep) => string.Concat(stamp.Split("\r\n").Where(l => IniKey(l) is { } k && keep(k)).Select(l => l + "\r\n"));
+        var bound = Lines(k => k is "pid" or "pid_time" or "risk");
+        return bound.Length > 0 && Lines(k => k == "arm").Length > 0
+            && stamp == Signed(g, Lines(k => k is "exe_size" or "exe_time"), bound + Lines(SignedLineKeys.Contains), keep: false);
+    }
+
+    /// <summary>The folder's path on the drive letter the marker's data folder had, when this copy's data folder is that one
+    /// on another letter: both drive-letter roots, the same path below them, the folder on this copy's letter. Exactly one
+    /// letter swap, never a UNC path or a mount folder, Windows only; null otherwise.</summary>
+    static string? LetterSwapped(string named, string dir)
+    {
+        if (!OperatingSystem.IsWindows()) return null;
+        string own = Path.GetFullPath(LedgerDir), old = Path.GetFullPath(named), full = FullDir(dir);
+        if (!Lettered(own) || !Lettered(old) || !Lettered(full) || char.ToUpperInvariant(own[0]) == char.ToUpperInvariant(old[0])
+            || !own[3..].Equals(old[3..], GameFiles.Names) || char.ToUpperInvariant(full[0]) != char.ToUpperInvariant(own[0])) return null;
+        return old[..3] + full[3..];
+
+        static bool Lettered(string p) => p.Length > 3 && char.IsAsciiLetter(p[0]) && p[1] == ':' && p[2] == '\\';
+    }
+
+    /// <summary>No folder is at the data folder a marker names: no volume at its drive letter, or the path missing below a
+    /// nearest folder that is no reparse point (a junction or mount folder whose target is away only reads as missing).
+    /// Or the folder there is this copy's own recorder folder by its file id (another name for it). Only attributes and
+    /// identity are read, its last name opened without following a link.</summary>
+    static bool NamedGone(string named)
+    {
+        var folder = Path.GetDirectoryName(Path.GetFullPath(named))!;
+        if (Path.GetPathRoot(folder) is { Length: 3 } root && char.IsAsciiLetter(root[0]) && root[1] == ':' && new DriveInfo(root).DriveType == DriveType.NoRootDirectory) return true;
+        switch (PathState(folder))
+        {
+            case Presence.Absent: return !BelowLink(folder);
+            case Presence.Unknown: return false;
+        }
+        if (PinFolder(folder) is not var (there, _)) return false;
+        using (there)
+        {
+            if (PinFolder(RecorderDir) is not var (mine, _)) return false;
+            using (mine) return PinnedId(there) is { } a && a == PinnedId(mine);
+        }
+    }
+
+    enum Presence { Present, Absent, Unknown }
+
+    /// <summary>Whether <paramref name="path"/> is there, by its attributes: absent only when it isn't found on a drive that is
+    /// there, unknown on an access, sharing or IO error or a drive that's away.</summary>
+    static Presence PathState(string path)
+    {
+        if (SteamManifests.Silent(path)) return Presence.Unknown;
+        try
+        {
+            File.GetAttributes(path);
+            return Presence.Present;
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return RootThere(path) ? Presence.Absent : Presence.Unknown; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return Presence.Unknown; }
+
+        static bool RootThere(string path)
+        {
+            try { return Path.GetPathRoot(Path.GetFullPath(path)) is { Length: > 0 } root && File.GetAttributes(root).HasFlag(FileAttributes.Directory); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
+        }
+    }
+
+    /// <summary>The nearest folder above <paramref name="folder"/> that is there is a reparse point, or none can be read.</summary>
+    static bool BelowLink(string folder)
+    {
+        for (var up = Path.GetDirectoryName(folder); up != null; up = Path.GetDirectoryName(up))
+            try { return Path.GetPathRoot(up) != up && File.GetAttributes(up).HasFlag(FileAttributes.ReparsePoint); }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
+        return true;
+    }
+
+    /// <summary>The folder's recorder-inis.json entry from its path on the old drive letter to its path now, in one write;
+    /// the old key stays when a folder is at that path now (the letter given to another drive), so no other folder's entry
+    /// is taken. Waits a few seconds for recorder-inis.json, else throws: the marker then stays too, both tried again later.
+    /// Returns the write that puts both keys back as they were.</summary>
+    static Action Rekey(AppStore store, string from, string to)
+    {
+        var drop = PathState(from) switch
+        {
+            Presence.Absent => true,
+            Presence.Unknown => Path.GetPathRoot(from) is { } root && !Directory.Exists(root),
+            _ => false,
+        };
+        IniOwner? had = null, was = null;
+        store.UpdateInis(all =>
+        {
+            if (all.GetValueOrDefault(from) is not { } e) return;
+            (had, was) = (e, all.GetValueOrDefault(to));
+            all[to] = e with { Dir = to };
+            if (drop) all.Remove(from);
+        }, TimeSpan.FromSeconds(3));
+        return () =>
+        {
+            if (had == null) return;
+            store.UpdateInis(all =>
+            {
+                all[from] = had;
+                if (was == null) all.Remove(to);
+                else all[to] = was;
+            }, TimeSpan.FromSeconds(3));
+        };
+    }
+
+    /// <summary>The folder pinned against a rename or replacement while the handle is held, with its final path; null when it
+    /// isn't there or can't be pinned (Wine, Linux). Throws for a link.</summary>
+    private static partial (Microsoft.Win32.SafeHandles.SafeFileHandle Pin, string Final)? PinFolder(string dir);
+
+    /// <summary>The pinned folder's volume and file id; null when it can't be read.</summary>
+    private static partial string? PinnedId(Microsoft.Win32.SafeHandles.SafeFileHandle pin);
+
+    /// <summary>A file in the pinned folder, read through a handle on it: null when it isn't there, is over
+    /// <paramref name="max"/> bytes or isn't in that folder; an IOException for a link or a hard link's other name.</summary>
+    private static partial byte[]? ReadPinned((Microsoft.Win32.SafeHandles.SafeFileHandle Pin, string Final) folder, string path, int max);
+
+    /// <summary>The file <paramref name="name"/> in the pinned folder replaced with <paramref name="text"/>: a temp file made
+    /// there, renamed over it by its handle, only while it still holds <paramref name="was"/> (one name, no reparse point).</summary>
+    private static partial void ReplacePinned((Microsoft.Win32.SafeHandles.SafeFileHandle Pin, string Final) folder, string name, byte[] was, byte[] text);
+
+    /// <summary>The folder holds a recorder or its scskiller.cfg that is still another SCSKiller copy's.</summary>
+    static bool ForeignRecorderIn(string dir) =>
+        Directory.Exists(dir) && Foreign(dir) && (OurProxyIn(dir) || OurPreloadIn(dir) || File.Exists(IniPath(dir)));
+
     /// <summary>The folder's recorder, or what one left there, belongs to another SCSKiller copy (another data folder): its
     /// <see cref="LedgerStamp"/> names another copy, or it has none (the installed copy's) and this copy isn't that one.
     /// Such a folder is never adopted, stamped, updated, emptied or imported from. A marker that can't be read counts as
     /// another's.</summary>
     internal static bool Foreign(string dir)
     {
+        if (SteamManifests.Silent(dir)) return true;   // as one that can't be read
         if (!TakingOver.IsEmpty && TakingOver.Any(t => t.Value != Environment.CurrentManagedThreadId && SameDir(t.Key, dir))) return true;
         try
         {
@@ -15506,8 +16276,9 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>The folder's arm out (<see cref="ArmLine"/>): no ini signed for it before records again. Every arms\ file with
     /// its nonce goes, found by the folder's keys or by the path an entry names, so a folder renamed before the removal and
-    /// put back, or moved and armed elsewhere, keeps none. False when it couldn't be.</summary>
-    static bool DropArm(string dir)
+    /// put back, or moved and armed elsewhere, keeps none. False when it couldn't be. <paramref name="silent"/>: nothing of the
+    /// folder is opened, only the path an entry names finds it.</summary>
+    static bool DropArm(string dir, bool silent = false)
     {
         try
         {
@@ -15515,7 +16286,7 @@ public sealed partial class ScsKiller : IScsKiller
             {
                 var arms = Path.Combine(RecorderDir, "arms");
                 if (!Directory.Exists(arms)) return;
-                var own = ArmFiles(dir).Select(Path.GetFileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var own = (silent ? [] : ArmFiles(dir)).Select(Path.GetFileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 var path = ArmPath(dir);
                 // 40 hex: a temp file being written is <key>.<guid>
                 var entries = Directory.GetFiles(arms).Where(f => Path.GetFileName(f).Length == 40).Select(f => (File: f, Lines: File.ReadAllText(f).Split('\n'))).ToList();
@@ -15687,7 +16458,7 @@ public sealed partial class ScsKiller : IScsKiller
         if (Collections.RecordedBy(g.Id) != null) return false;
         if (VacCheck(g))
         {
-            TakeOutNow(g, "VAC found");   // out, the mod put back; a failure is tried again at each pass
+            TakeOutVac(g);   // out, the mod put back; a failure is tried again at each pass
             return false;
         }
         if (Foreign(g)) return false;   // that copy's to stamp or end, its pair recorder too: it may still record (ForeignNote)
@@ -15845,7 +16616,7 @@ public sealed partial class ScsKiller : IScsKiller
             var hash = rec.RecorderFiles.GetValueOrDefault(OldIniName);
             if (hash == null && !rec.IniIsUsers) continue;
             var folder = (rec.RecorderExe ?? rec.RecorderMoveFrom ?? rec.OfflineSession?.Exe) is { } at ? Path.GetDirectoryName(at)! : null;
-            if (folder != null && !Directory.Exists(folder)) continue;   // away: kept on the record for later
+            if (folder != null && (SteamManifests.Silent(folder) || !Directory.Exists(folder))) continue;   // away: kept on the record for later
             if (folder != null)
             {
                 // the user's mark, or SCSKiller's hash, unless a newer build's entry says whose it is since
@@ -16013,6 +16784,7 @@ public sealed partial class ScsKiller : IScsKiller
 
     readonly object _pollGate = new();
     long _polledAt;   // Environment.TickCount64 of the last poll
+    volatile bool _pollEnded;   // one has ended without a fault
     long _polledListed;   // the _listed the last poll that ended saw: _playing holds that listing's running games
 
     /// <summary>A start only raises GameChanged (nothing re-read: the recorder may be writing). Callers take turns.</summary>
@@ -16024,13 +16796,15 @@ public sealed partial class ScsKiller : IScsKiller
             var listed = Volatile.Read(ref _listed);
             PollNow();
             Volatile.Write(ref _polledListed, listed);
+            _pollEnded = true;
         }
     }
 
     void PollNow()
     {
         var games = Games;
-        if (games.Count == 0) { PutBackSetAside(); return; }
+        if (games.Count == 0 && _playing.Count == 0) { PutBackSetAside(); return; }
+        foreach (var id in _keptExes.Keys.Except(games.Select(s => s.Game.Id).Concat(_silentGames.Select(g => g.Id)))) _keptExes.TryRemove(id, out _);
         var at = Clock();
         var running = new HashSet<string>(Running(), StringComparer.OrdinalIgnoreCase);
         // also a game a launcher started under another exe name of its folders
@@ -16038,6 +16812,7 @@ public sealed partial class ScsKiller : IScsKiller
         var now = games.Where(s => running.Contains(Path.GetFileName(s.Game.ExePath)) && !TwinsOnly(s.Game, byExe) || RunsFromItsFolder(s.Game, byExe))
             .Select(s => s.Game.Id).ToHashSet();
         var was = _playing;
+        now.UnionWith(_silentGames.Where(g => was.Contains(g.Id) && running.Contains(Path.GetFileName(g.ExePath))).Select(g => g.Id));   // still the same session
         var started = now.Where(id => !was.Contains(id)).ToList();
         var ended = new List<string>();
         foreach (var id in was)

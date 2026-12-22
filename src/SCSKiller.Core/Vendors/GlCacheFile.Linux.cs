@@ -59,6 +59,14 @@ static class GlCacheFile
     public static bool IsHeader(ReadOnlySpan<byte> h, bool v4 = false) => h.Length >= HeaderSize && h[..4].SequenceEqual(FileMagic)
         && BinaryPrimitives.ReadUInt32LittleEndian(h[4..]) is var version && (version == Version || v4 && version == Version4);
 
+    /// <summary><paramref name="h"/> as version 4, which the driver writes and reads in its default folder.</summary>
+    public static byte[] AsVersion4(byte[] h)
+    {
+        var v4 = (byte[])h.Clone();
+        BinaryPrimitives.WriteUInt32LittleEndian(v4.AsSpan(4), Version4);
+        return v4;
+    }
+
     /// <summary>The .toc record size of a file with header <paramref name="h"/>: version 4's, else version 3's.</summary>
     public static int RecordSizeOf(ReadOnlySpan<byte> h) => h.Length >= 8 && BinaryPrimitives.ReadUInt32LittleEndian(h[4..]) == Version4 ? RecordSize4 : RecordSize;
 

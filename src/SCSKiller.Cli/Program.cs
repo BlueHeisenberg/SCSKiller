@@ -126,7 +126,7 @@ return code;
 
 static int Fail(string message)
 {
-    Console.Error.WriteLine("error: " + message);
+    Console.Error.WriteLine("error: " + UriUserInfo.Strip(message));
     Outcome.Message = message;
     return 1;
 }
@@ -177,7 +177,7 @@ static string Hms(TimeSpan? t) => t?.ToString(@"h\:mm\:ss") ?? "-";
 static string? RecorderWhy(GameState s) => s.RecorderSkip == ScsKiller.SkipAntiCheat ? ScsKiller.AntiCheatHeld(s) ? ScsKiller.HeldSkipped : ScsKiller.AntiCheatOpen(s) ? "its anti-cheat check didn't finish" : ScsKiller.AntiCheatName(s) : s.RecorderSkip == ScsKiller.SkipModNotChainable ? ScsKiller.NotChainableReason(s.RecorderMod) : s.RecorderSkip ?? s.RecorderFailure ?? s.RecorderNote;
 
 static void Row(GameState s) =>
-    Console.WriteLine($"{StatusName(s),-19} {s.Game.Id,-24} {s.Game.Name}{(ScsKiller.AntiCheatHeld(s) ? "  [couldn't check for anti-cheat]" : s is { AntiCheatUnfinished: true, Vac: false } ? "  [checking for anti-cheat]" : s.AnyAntiCheat ? $"  [{ScsKiller.AntiCheatName(s)}]" : "")}{(s.KnownStutter is { } ks ? $"  [known stutter: {ks.Severity.ToString().ToLowerInvariant()}]" : "")}{(s.NoStutter != null ? "  [no shader stutter]" : "")}{(s.RecorderInstalled ? "  [recorder]" : "")}{(s.CacheOnDisk is { } c ? $"  [cache {Format.Bytes(c)}]" : "")}  - {(ScsKiller.NeverRecorded(s) ? $"{ScsKiller.NothingRecordedTitle}. {s.RecorderRefused}" : s.StatusReason)}");
+    Console.WriteLine($"{StatusName(s),-19} {s.Game.Id,-24} {s.Game.Name}{(ScsKiller.AntiCheatHeld(s) ? "  [couldn't check for anti-cheat]" : s.AntiCheatOpen ? "  [checking for anti-cheat]" : s.AnyAntiCheat ? $"  [{ScsKiller.AntiCheatName(s)}]" : "")}{(s.KnownStutter is { } ks ? $"  [known stutter: {ks.Severity.ToString().ToLowerInvariant()}]" : "")}{(s.NoStutter != null ? "  [no shader stutter]" : "")}{(s.RecorderInstalled ? "  [recorder]" : "")}{(s.CacheOnDisk is { } c ? $"  [cache {Format.Bytes(c)}]" : "")}  - {(ScsKiller.NeverRecorded(s) ? $"{ScsKiller.NothingRecordedTitle}. {s.RecorderRefused}" : s.StatusReason)}");
 
 /// <summary>The tags' <see cref="Format.Middleware"/> lines joined with " · ", with the DLL names when <paramref name="dlls"/>.</summary>
 static string MiddlewareLine(IReadOnlyList<MiddlewareTag> tags, bool dlls) => string.Join(" · ", tags.Select(t =>
@@ -260,7 +260,7 @@ async Task<int> Status(string? query)
           runs as    {(rec.LaunchedExeName is { } l0 ? $"{l0} (seen {rec.LaunchedExeSeenAt:yyyy-MM-dd HH:mm})" : "not seen yet")}, warms stage {ScsKiller.WarmExeName(g.Game, rec)}
           engine     {(g.Engine is { } e ? string.Join(' ', new[] { Format.Engine(e) + (e.VersionGuessed ? " (guessed)" : ""), e.Fork, e.GraphicsApi }.OfType<string>()) + (e.Encrypted ? " encrypted" : "") + (e.Note is { } n ? " · " + n : "") : "-")}
           status     {StatusName(g)}: {ScsKiller.LaunchLine(g) ?? g.StatusReason}{(ScsKiller.DeliveryLine(g) is { } asd ? $"\n             {asd}" : "")}{(ScsKiller.CleanupLine(g) is { } cleanup ? $"\n             {cleanup}" : "")}
-          anti-cheat {(ScsKiller.AntiCheatHeld(g) ? "couldn't be fully checked, recorder kept out" : g is { AntiCheatUnfinished: true, Vac: false } ? "check didn't finish, kept out until it does" : g.AnyAntiCheat ? ScsKiller.AntiCheatName(g) : "None")}
+          anti-cheat {(ScsKiller.AntiCheatHeld(g) ? "couldn't be fully checked, recorder kept out" : g.AntiCheatOpen ? "check didn't finish, kept out until it does" : g.AnyAntiCheat ? ScsKiller.AntiCheatName(g) : "None")}
           shaders    {g.ShaderCount?.ToString() ?? "-"}
           plan       {(g.Plan is { } p ? $"{p.Recorded} recorded + {p.Generated} generated + {p.D3D11Shaders} DirectX 11 shaders{(p.D3D11Draws > 0 ? $" ({p.D3D11Draws} vertex shaders with recorded layouts)" : "")} + {p.MiddlewareItems} middleware, {p.RootSignatures} root sigs, rule verified: {p.RootSigRuleVerified}" : "-")}
           stutter    {(g.KnownStutter is { } st ? $"known, {st.Severity.ToString().ToLowerInvariant()}: {st.Reason} ({st.Source}, checked {st.Date})" : g.NoStutter is { } ns ? $"none: {ns}" : "-")}
@@ -282,7 +282,7 @@ async Task<int> Status(string? query)
     foreach (var line in Format.ModNote(g).Split('\n', StringSplitOptions.RemoveEmptyEntries)) Console.WriteLine($"  mod        {line}");
     if (g.RuntimeWarning is { } warning) Console.WriteLine($"  warning    {warning}");
     if (SCSKiller.Core.Games.LauncherPrefix.Is(g.Game))
-        Console.WriteLine($"  prefix     {(SCSKiller.Core.Games.LauncherPrefix.Of(g.Game, out var noPrefix) is { } pfx ? $"{pfx.WineDir} on {(pfx.Proton ? "Proton" : "Wine")} {pfx.Bin}" : $"- ({noPrefix})")}");
+        Console.WriteLine(UriUserInfo.Strip($"  prefix     {(SCSKiller.Core.Games.LauncherPrefix.Of(g.Game, out var noPrefix) is { } pfx ? $"{pfx.WineDir} on {(pfx.Proton ? "Proton" : "Wine")} {pfx.Bin}" : $"- ({noPrefix})")}"));
     return 0;
 }
 
@@ -305,7 +305,7 @@ static void PrintQueueChanges(ScsKiller k)
             if (!stageChanged && DateTime.Now - lastPrint < TimeSpan.FromSeconds(2)) return;
             lastStage[q.GameId] = stage;
             lastPrint = DateTime.Now;
-            Console.WriteLine($"{DateTime.Now:HH:mm:ss} {q.GameId} {q.Stage}{ScsKiller.ProgressText(q)}{(q.Error != null ? " - " + q.Error : "")}");
+            Console.WriteLine($"{DateTime.Now:HH:mm:ss} {q.GameId} {q.Stage}{ScsKiller.ProgressText(q)}{(q.Error != null ? " - " + UriUserInfo.Strip(q.Error) : "")}");
         }
     };
 }
@@ -364,7 +364,7 @@ async Task<int> BeforeAfterCommand()
     using var stop = new CancellationTokenSource();
     using var endWait = new CancellationTokenSource();
     var ending = false;
-    var status = new Say(s => Console.WriteLine($"{DateTime.Now:HH:mm:ss} {s}"));
+    var status = new Say(s => Console.WriteLine($"{DateTime.Now:HH:mm:ss} {UriUserInfo.Strip(s)}"));
     k.GameChanged += s =>
     {
         if (s.Game.Id != id || s.BeforeAfter is not { } b) return;
@@ -375,7 +375,7 @@ async Task<int> BeforeAfterCommand()
             shown = (b.Stage, b.Problem, b.ClearPending);
             if (changed || b.PlayedSeconds - printed >= 30)
             {
-                Console.WriteLine($"{DateTime.Now:HH:mm:ss} {b.Stage}{(b.PlayedSeconds > 0 ? $", {b.PlayedSeconds:0} s of {b.Minutes * 60} played" : "")}{(b.Problem is { } p ? ": " + p : "")}");
+                Console.WriteLine($"{DateTime.Now:HH:mm:ss} {b.Stage}{(b.PlayedSeconds > 0 ? $", {b.PlayedSeconds:0} s of {b.Minutes * 60} played" : "")}{(b.Problem is { } p ? ": " + UriUserInfo.Strip(p) : "")}");
                 printed = b.PlayedSeconds;
             }
             if (b.Stage == BeforeAfterStage.Done) done.TrySetResult(Report(k.BeforeAfterReport(id)));
@@ -386,7 +386,7 @@ async Task<int> BeforeAfterCommand()
                 continuing = Task.Run(() =>
                 {
                     try { k.ContinueBeforeAfter(id); }
-                    catch (Exception e) { Console.WriteLine("error: " + e.Message); done.TrySetResult(2); }
+                    catch (Exception e) { Console.WriteLine("error: " + UriUserInfo.Strip(e.Message)); done.TrySetResult(2); }
                 });
             // the app shows a run to play again or a wait and goes on: only a note that needs the user ends it here
             else if (b.Problem is { } p && (p.StartsWith(ScsKiller.RestoreFailedNote[..ScsKiller.RestoreFailedNote.IndexOf('{')], StringComparison.Ordinal)
@@ -488,7 +488,7 @@ async Task<int> QueueShell()
                 default: Console.WriteLine("list | add <game> | move <game> <index> | remove <game> | start | stop | wait | quit"); break;
             }
         }
-        catch (ArgumentException e) { Console.WriteLine("error: " + e.Message); }
+        catch (ArgumentException e) { Console.WriteLine("error: " + UriUserInfo.Strip(e.Message)); }
     }
     await k.WhenQueueIdle();   // end of input: let a started queue finish
     return 0;
@@ -806,7 +806,7 @@ static async Task<(ScsKiller K, GameState G, IEngineReader Reader, EngineInfo En
 async Task<int> Index()
 {
     if (args.Length < 2 || Opt("--out") is not { } outDir) return Fail("index <game> --out <dir>");
-    var (_, _, _, engine, index) = await OpenIndex(args[1], new Progress<string>(Console.WriteLine));
+    var (_, _, _, engine, index) = await OpenIndex(args[1], new Progress<string>(s => Console.WriteLine(UriUserInfo.Strip(s))));
     Directory.CreateDirectory(outDir);
     // streamed: a whole-string JSON of 100,000 shaders took GBs on top of the index
     await using (var json = File.Create(Path.Combine(outDir, "index.json"))) await JsonSerializer.SerializeAsync(json, new { engine, index }, AppStore.Json);
@@ -861,7 +861,7 @@ static int NvidiaSnapshot()
         Console.WriteLine($"  0x{id:X8} type {type} = 0x{value:X8}  {name}");
     foreach (var task in new[] { $@"\Users\{Environment.UserName}{NvidiaBackend.AutoShaderTaskName}", NvidiaBackend.AutoShaderTaskName })
     {
-        var psi = new ProcessStartInfo("schtasks.exe", ["/Query", "/TN", task, "/V", "/FO", "LIST"]) { RedirectStandardOutput = true, RedirectStandardError = true };
+        var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"), ["/Query", "/TN", task, "/V", "/FO", "LIST"]) { RedirectStandardOutput = true, RedirectStandardError = true };
         using var p = Process.Start(psi)!;
         var output = p.StandardOutput.ReadToEnd();
         p.StandardError.ReadToEnd();
@@ -961,7 +961,7 @@ sealed class NoThrowWriter(TextWriter inner) : TextWriter
 // Not Progress<T>: it posts to the thread pool, so its last messages could be lost when the process exits.
 sealed class StderrLog : IProgress<string>
 {
-    public void Report(string value) => Console.Error.WriteLine("  " + value);
+    public void Report(string value) => Console.Error.WriteLine("  " + UriUserInfo.Strip(value));
 }
 
 sealed class Say(Action<string> say) : IProgress<string>

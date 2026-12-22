@@ -2,7 +2,7 @@
 # A new line needs a reason in the PR: which algorithm or format the value belongs to.
 # "pin CUE4Parse <sha256>": the reviewed CUE4Parse.dll of build/packages/ (build/cue4parse/build.ps1 prints it). A rebuild of
 # another commit, a bump or -StripKept makes another file: pin it after the sweep of its source.
-pin CUE4Parse 8b760ddd6c64559f4140ca120656c56c9f78507c3bddd0de93785e52fd75cfd0
+pin CUE4Parse 4ebdd8e3a7588f84688ca6e850f1b9a5baa1aa624b34303f4dadcafaee2961af
 # Avalonia.Base elliptic-arc coefficients, Blake3 and Blake2s IVs, BouncyCastle curve parameters, Skein, Sparkle, Ed25519 and
 # the TLS downgrade sentinel, XxHash128's default secret, CoreLib calendar coefficients, the .NET apphost's bundle
 # placeholder, and our own: download hashes (Codecs, Dxvk9, GameFiles) and Ed25519 public keys (ContentTrust, FeedTrust).

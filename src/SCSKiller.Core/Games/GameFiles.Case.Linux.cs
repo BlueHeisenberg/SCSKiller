@@ -1,5 +1,3 @@
-using System.IO.Enumeration;
-
 namespace SCSKiller.Core.Games;
 
 public static partial class GameFiles
@@ -37,9 +35,50 @@ public static partial class GameFiles
         for (var i = 0; i < segments.Length; i++)
         {
             var (segment, folder) = (segments[i], i < segments.Length - 1);
-            paths = [.. paths.SelectMany(p => Entries(p, segment, folder).Select(n => Path.Combine(p, n)))];
+            paths = [.. paths.SelectMany(p => NamesIn(p, segment, folder).Select(n => Path.Combine(p, n)))];
         }
         return paths;
+    }
+
+    // the entries named so but for case, in Entries' order, none of them opened; a link counts as a folder
+    static List<string> NamesIn(string dir, string name, bool folder)
+    {
+        if (name is "." or "..") return [name];
+        // RootMarkers' folder: beside or above the game it may be a drive that never answers
+        if (RootMarkers.Any(m => m.Equals(Path.GetFileName(dir) + '\\' + name, StringComparison.OrdinalIgnoreCase)))
+            return FilesIn(dir, name) ?? throw new IOException($"{dir} can't be read");
+        try { return Named(dir, name, folder); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return []; }
+    }
+
+    static List<string> Named(string dir, string name, bool folder)
+    {
+        var all = Entries(dir).Where(e => (!folder || e.Folder || e.MayLink) && e.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            .Select(e => e.Name).Order(StringComparer.Ordinal).ToList();
+        return all.Remove(name) ? [name, .. all] : all;
+    }
+
+    sealed record MarkerQuestion(Task<List<string>?> Files, System.Diagnostics.Stopwatch Age, Task<List<string>?>? Before);
+    static readonly Dictionary<(string, string), MarkerQuestion> _markerFiles = new();
+    static readonly TimeSpan MarkerLimit = TimeSpan.FromSeconds(15);   // SteamManifests' limit
+    static readonly TimeSpan MarkerMoment = TimeSpan.FromMilliseconds(100);   // under a lock, for a folder that answers
+
+    // the files of a marker's folder named so, read on a thread of its own, never twice at once. Null: no answer within the limit, or an error
+    static List<string>? FilesIn(string dir, string name)
+    {
+        MarkerQuestion? asked;
+        lock (_markerFiles)
+            if (!_markerFiles.TryGetValue((dir, name), out asked) || asked.Files.IsCompleted)
+                _markerFiles[(dir, name)] = asked = new(Task.Factory.StartNew(() =>
+                {
+                    try { return Named(dir, name, folder: false).Where(n => File.Exists(Path.Combine(dir, n))).ToList(); }
+                    catch (Exception e) when (e is DirectoryNotFoundException or UnauthorizedAccessException || e is IOException { HResult: 20 or 40 }) { return []; }   // ENOTDIR, ELOOP
+                    catch (Exception) { return null; }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default), System.Diagnostics.Stopwatch.StartNew(), asked?.Files);
+        var wait = MayWait?.Invoke() != false;
+        if ((wait ? MarkerLimit : MarkerMoment) - asked.Age.Elapsed is { Ticks: > 0 } left) asked.Files.Wait(left);
+        if (asked.Files.IsCompleted) return asked.Files.Result;
+        return wait || asked.Age.Elapsed >= MarkerLimit ? null : asked.Before?.Result;   // the answer before
     }
 
     static string? Entry(string dir, string name, bool folder) =>
@@ -51,11 +90,7 @@ public static partial class GameFiles
         if (name is "." or "..") return [name];
         try
         {
-            var all = new FileSystemEnumerable<string>(dir, (ref FileSystemEntry e) => e.FileName.ToString(), AllNames)
-            {
-                ShouldIncludePredicate = (ref FileSystemEntry e) => (!folder || e.IsDirectory) && e.FileName.Equals(name, StringComparison.OrdinalIgnoreCase),
-            }.Order(StringComparer.Ordinal).ToList();
-            return all.Remove(name) ? [name, .. all] : all;
+            return Named(dir, name, folder).Where(n => !folder || Directory.Exists(Path.Combine(dir, n))).ToList();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return []; }
     }
@@ -78,10 +113,13 @@ public static partial class GameFiles
     public static partial IEnumerable<DirectoryInfo> EnumerateDirectories(DirectoryInfo dir, string pattern, EnumerationOptions options) =>
         Walk(dir.FullName, pattern, options, static (d, p, o) => new DirectoryInfo(d).EnumerateDirectories(p, o), f => f.Name);
 
-    internal static partial IEnumerable<FileSystemInfo>? MarkerEntries(DirectoryInfo dir, int left, Func<bool> over)
+    internal static partial IEnumerable<FileSystemInfo>? MarkerEntries(DirectoryInfo dir, int left, Func<bool> over, bool names)
     {
         var read = new List<FileSystemInfo>();
-        foreach (var e in dir.EnumerateFileSystemInfos("*", AllNames))
+        // .NET opens what each entry leads to
+        var entries = !names ? dir.EnumerateFileSystemInfos("*", AllNames)
+            : Entries(dir.FullName).Select(e => Path.Combine(dir.FullName, e.Name) is var p && e.Folder ? (FileSystemInfo)new DirectoryInfo(p) : new FileInfo(p));
+        foreach (var e in entries)
         {
             if (read.Count > left || over()) return null;
             read.Add(e);

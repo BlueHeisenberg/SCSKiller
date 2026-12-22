@@ -45,14 +45,14 @@ public sealed class ManualSource(AppStore store) : IGameSource, ILeavesOut
         Climb();
         var entries = Entries();
         var added = store.LoadAddedLibrary();
-        var games = entries.Where(e => File.Exists(e.Exe)).Select(ToGame).ToList();
+        var games = entries.Where(e => SteamManifests.Silent(e.Exe) || File.Exists(e.Exe)).Select(ToGame).ToList();   // one that doesn't answer isn't gone
         var listed = entries.Select(e => IdOf(e.Exe)).Concat(added.Removed ?? []).ToHashSet();
         var known = new Dictionary<string, Game>(StringComparer.OrdinalIgnoreCase);
         foreach (var g in Known?.Values ?? []) if (g.Store == Store.Manual) known.TryAdd(GameFiles.DirKey(g.InstallDir), g);
         var stores = (Known?.Values ?? []).Where(g => g.Store != Store.Manual && g.InstallDir.Length > 0).Select(g => GameFiles.DirKey(g.InstallDir)).ToList();
         bool Overlaps(string a, string b) => a.Equals(b, StringComparison.OrdinalIgnoreCase) || GameFiles.Inside(a, b) || GameFiles.Inside(b, a);
         var found = new HashSet<string>();
-        foreach (var root in (added.Folders ?? []).Where(f => !LeftOut(f)).SelectMany(f => GameRoots(f, LeftOut)).Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (var root in (added.Folders ?? []).Where(f => !LeftOut(f) && !SteamManifests.Silent(f)).SelectMany(f => GameRoots(f, LeftOut)).Distinct(StringComparer.OrdinalIgnoreCase))
             if (!entries.Any(e => GameFiles.Inside(root, e.Exe)) && !stores.Any(s => Overlaps(s, root))
                 && (known.GetValueOrDefault(root) is { } k && File.Exists(k.ExePath) ? k : Found(root)) is { } g && listed.Add(g.Id))
             {
@@ -180,7 +180,7 @@ public sealed class ManualSource(AppStore store) : IGameSource, ILeavesOut
         static bool Own(ManualEntry e) => Valid(e) && Path.GetDirectoryName(e.Exe) is { } dir && Same(GameFiles.DirKey(e.InstallDir), dir) && Same(InstallRoot(e.Exe, climb: false), dir);
         try
         {
-            var moved = store.LoadManualGames().Where(e => Own(e) && File.Exists(e.Exe)).Select(e => (e.Exe, Root: InstallRoot(e.Exe, climb: true)))
+            var moved = store.LoadManualGames().Where(e => !SteamManifests.Silent(e.Exe) && Own(e) && File.Exists(e.Exe)).Select(e => (e.Exe, Root: InstallRoot(e.Exe, climb: true)))
                 .Where(m => !Same(m.Root, Path.GetDirectoryName(m.Exe)!)).DistinctBy(m => m.Exe, StringComparer.OrdinalIgnoreCase).ToDictionary(m => m.Exe, m => m.Root, StringComparer.OrdinalIgnoreCase);
             if (moved.Count > 0)
                 Locked(() =>

@@ -613,6 +613,14 @@ public static partial class GameFiles
     /// it; null when it can't be opened.</summary>
     public static partial string? FinalPath(string dir);
 
+    /// <summary>A folder's entries, none of them opened: a link's target may be on a drive that never answers. MayLink: a
+    /// link, or that isn't known. Throws as .NET's own listing does.</summary>
+    /// <param name="first">only one entry: the folder answers</param>
+    internal static partial IReadOnlyList<(string Name, bool MayLink, bool Folder)> Entries(string dir, bool first = false);
+
+    static List<(string Name, bool MayLink, bool Folder)> Listed(string dir, bool first) => new DirectoryInfo(dir).EnumerateFileSystemInfos().Take(first ? 1 : int.MaxValue)
+        .Select(e => (e.Name, (e.Attributes & FileAttributes.ReparsePoint) != 0, (e.Attributes & FileAttributes.Directory) != 0)).ToList();
+
     /// <summary>Where the file system holding <paramref name="path"/> (or its nearest folder that exists) is mounted: a
     /// drive's root on Windows, a mount point on Linux. Null when none can be read.</summary>
     public static partial string? VolumeOf(string path);
@@ -779,6 +787,9 @@ public static partial class GameFiles
     /// <summary>An installer, redistributable or engine helper shipped beside a game's exe, by its file name.</summary>
     internal static bool IsHelper(string exe) => Helpers.Any(h => Path.GetFileName(exe).Contains(h, StringComparison.OrdinalIgnoreCase)) || TrialBeside(exe) || NetInstaller(exe);
 
+    /// <summary>A helper, crash reporter or installer shipped beside a game's exe, by its file name.</summary>
+    internal static bool NeverTheGame(string exe) => IsHelper(exe) || NotTheGame.Any(s => Path.GetFileName(exe).Contains(s, StringComparison.OrdinalIgnoreCase));
+
     /// <summary>A .NET Framework offline installer, NDP&lt;version&gt;-KB&lt;n&gt;-....exe (NDP461-KB3102436-x86-x64-AllOS-ENU.exe).</summary>
     static bool NetInstaller(string exe) => Path.GetFileName(exe) is var n && n.Length > 3 && n.StartsWith("NDP", StringComparison.OrdinalIgnoreCase) && char.IsAsciiDigit(n[3]);
 
@@ -898,13 +909,15 @@ public static partial class GameFiles
     /// (<see cref="WeGameId"/>) is found only by a marker under its install folder; any other Other, and a clean walk unless its id is
     /// confirmed clean (<see cref="GameVerdicts.NoAntiCheat"/>), is held: Other with <paramref name="late"/> called.
     /// <paramref name="unreadable"/>: given the error when a read failed (after <paramref name="late"/>).
+    /// <paramref name="passed"/>: given a Steam library, or a game folder in one, that couldn't be read or isn't there and that the
+    /// verdict doesn't rest on; null: Steam's list of them.
     /// An "anti-cheat" game verdict (<see cref="GameVerdicts.HasAntiCheat(Game)"/>) is Other by the game's or its WeGame id or
     /// its exe's name, and its names count in the walk as a marker's do, also for a WeGame game with a no-anti-cheat entry.</summary>
     public static AntiCheat DetectAntiCheat(Game game, bool quick = false, TimeSpan? budget = null, AntiCheat ignore = AntiCheat.None, Action<string>? at = null,
-        string? steamRoot = null, Action? late = null, Action<Exception>? unreadable = null, Action? linked = null)
+        string? steamRoot = null, Action? late = null, Action<Exception>? unreadable = null, Action? linked = null, Action<string?>? passed = null)
     {
         if (GameVerdicts.Current.HasAntiCheat(game)) return AntiCheat.Other;
-        if (WeGameId(game) is not { } wegame) return Walked(game, quick, budget, ignore, at, steamRoot, late, unreadable, linked);
+        if (WeGameId(game) is not { } wegame) return Walked(game, quick, budget, ignore, at, steamRoot, late, unreadable, linked, passed);
         if (GameVerdicts.Current.HasAntiCheat(wegame)) return AntiCheat.Other;
         string? marker = null;
         var wasLate = false;
@@ -923,23 +936,25 @@ public static partial class GameFiles
             marker = p;
             at?.Invoke(p);
         }
-        var found = Walked(game, quick, budget, ignore, Own, steamRoot, () => { wasLate = true; late?.Invoke(); }, unreadable, linked);
+        var found = Walked(game, quick, budget, ignore, Own, steamRoot, () => { wasLate = true; late?.Invoke(); }, unreadable, linked, passed);
         if (marker != null && found != AntiCheat.None || found == AntiCheat.None && GameVerdicts.Current.NoAntiCheat(wegame)) return found;
         if (!wasLate) late?.Invoke();
         return AntiCheat.Other;
     }
 
     /// <summary><see cref="DetectAntiCheat"/> before a WeGame game's hold.</summary>
-    static AntiCheat Walked(Game game, bool quick, TimeSpan? budget, AntiCheat ignore, Action<string>? at, string? steamRoot, Action? late, Action<Exception>? unreadable, Action? linked)
+    static AntiCheat Walked(Game game, bool quick, TimeSpan? budget, AntiCheat ignore, Action<string>? at, string? steamRoot, Action? late, Action<Exception>? unreadable, Action? linked, Action<string?>? passed)
     {
         var listed = GameVerdicts.Current;
         AntiCheat Marker(string name) => GameFiles.Marker(name) is var kind && kind != AntiCheat.None && kind != ignore ? kind : listed.HasAntiCheat(name) ? AntiCheat.Other : AntiCheat.None;
         void Unread(Exception e) { late?.Invoke(); unreadable?.Invoke(e); }
+        var notice = false;   // the folder of a game on NoticeIds, and why that can't be told
+        Exception? noticeUnread = null;
         if (game.Id.StartsWith("battlenet:", StringComparison.Ordinal) || game.Id.StartsWith("hoyoplay:", StringComparison.Ordinal)) return AntiCheat.Other;
         if (game.Id.StartsWith("riot:", StringComparison.Ordinal) || RiotGames(game.InstallDir) || RiotGames(game.ExePath)) return AntiCheat.Other;
         if (AntiCheatIds.Contains(game.Id, StringComparer.OrdinalIgnoreCase)) return AntiCheat.Other;
         // the same install listed under another id (added by hand, also through a junction): the Steam app whose folder it is counts too
-        if (!game.Id.StartsWith("steam:", StringComparison.Ordinal) && SteamAntiCheatApp(game, steamRoot, Unread)) return AntiCheat.Other;
+        if (!game.Id.StartsWith("steam:", StringComparison.Ordinal) && SteamAntiCheatApp(game, steamRoot, Unread, passed, out notice, out noticeUnread)) return AntiCheat.Other;
         var install =Path.TrimEndingDirectorySeparator(Path.GetFullPath(game.InstallDir));
         var exeDir = Path.GetDirectoryName(Path.GetFullPath(game.ExePath))!;
         // off Windows a folder spelled otherwise is another folder, and one reached twice has one real path
@@ -972,7 +987,7 @@ public static partial class GameFiles
                 try
                 {
                     // null: the folder's read stopped at the cap or the budget
-                    if (MarkerEntries(new DirectoryInfo(dir), MaxEntries - seen, Late) is not { } listed) return AntiCheat.Other;
+                    if (MarkerEntries(new DirectoryInfo(dir), MaxEntries - seen, Late, names: !deep || quick) is not { } listed) return AntiCheat.Other;
                     entries = listed.GetEnumerator();
                 }
                 catch (DirectoryNotFoundException) when (dir == root) { continue; }   // nothing installed there (access denied throws otherwise)
@@ -1041,6 +1056,14 @@ public static partial class GameFiles
             Unread(e);
             return AntiCheat.Other;
         }
+        // last: a kind the files show stays, and a session's check for any other than the ignored one asks the files alone
+        if (ignore != AntiCheat.None) return AntiCheat.None;
+        if (notice || NoticeIds.Contains(game.Id)) return AntiCheat.Other;
+        if (noticeUnread != null)
+        {
+            Unread(noticeUnread);
+            return AntiCheat.Other;
+        }
         return AntiCheat.None;
     }
 
@@ -1077,7 +1100,8 @@ public static partial class GameFiles
     /// <summary>A folder's entries for the anti-cheat walk in the order Windows lists them: on Windows streamed, never null.
     /// Elsewhere in NTFS's order once read whole, and null when the read reaches <paramref name="left"/> + 1 entries or
     /// <paramref name="over"/>: a folder not read whole, which the walk counts as anti-cheat.</summary>
-    internal static partial IEnumerable<FileSystemInfo>? MarkerEntries(DirectoryInfo dir, int left, Func<bool> over);
+    /// <param name="names">only the names count: on Linux no entry is opened, one may lead to a drive that never answers</param>
+    internal static partial IEnumerable<FileSystemInfo>? MarkerEntries(DirectoryInfo dir, int left, Func<bool> over, bool names);
 
     /// <summary>Entries one detection reads at most (names only: an install of 170,000 entries reads in about 0.1 s warm).</summary>
     public const int MaxEntries = 2_000_000;
@@ -1106,39 +1130,216 @@ public static partial class GameFiles
         "steam:1551360", "xbox:Microsoft.624F8B84B80_8wekyb3d8bbwe", "steam:2000950", "steam:1938090", "steam:1962663",
         "steam:238960", "steam:2694490", "steam:3564740"];
 
+    /// <summary>Games whose Steam store page names an anti-cheat ("Uses Kernel Level Anti-Cheat", "Uses Anti-Cheat Software"), VAC
+    /// alone left out: <see cref="AntiCheat.Other"/> when their files show none (<see cref="Walked"/>).</summary>
+    internal static readonly string[] NoticeIds =
+    [
+        "steam:216150",   // MapleStory: NGS (Nexon Game Security)
+        "steam:221100",   // DayZ: BattlEye
+        "steam:236390",   // War Thunder: BattlEye
+        "steam:251570",   // 7 Days to Die: Easy Anti-Cheat
+        "steam:252490",   // Rust: Easy Anti-Cheat
+        "steam:271590",   // Grand Theft Auto V Legacy: BattlEye
+        "steam:381210",   // Dead by Daylight: Easy Anti-Cheat
+        "steam:553850",   // HELLDIVERS 2: Easy Anti-Cheat
+        "steam:578080",   // PUBG: BATTLEGROUNDS: KSS (Krafton Security Services)
+        "steam:594650",   // Hunt: Showdown 1896: Easy Anti-Cheat
+        "steam:700330",   // SCP: Secret Laboratory: no name
+        "steam:924970",   // Back 4 Blood: Easy Anti-Cheat
+        "steam:1063730",   // New World: Aeternum: Easy Anti-Cheat
+        "steam:1085660",   // Destiny 2: BattlEye
+        "steam:1114150",   // CarX Street: Easy Anti-Cheat
+        "steam:1172470",   // Apex Legends: EA Javelin Anticheat
+        "steam:1172710",   // Dune: Awakening: BattlEye
+        "steam:1222730",   // STAR WARS: Squadrons: Easy Anti-Cheat
+        "steam:1238810",   // Battlefield V: EA Javelin Anticheat
+        "steam:1238840",   // Battlefield 1: EA Javelin Anticheat
+        "steam:1240440",   // Halo Infinite: Easy Anti-Cheat
+        "steam:1304930",   // The Outlast Trials: Easy Anti-Cheat
+        "steam:1430190",   // Killing Floor 3: Easy Anti-Cheat
+        "steam:1501750",   // Lords of the Fallen: Easy Anti-Cheat
+        "steam:1517290",   // Battlefield 2042: EA Javelin Anticheat
+        "steam:1665460",   // eFootball: Denuvo
+        "steam:1752080",   // HUNGER: Easy Anti-Cheat
+        "steam:1808500",   // ARC Raiders: Denuvo
+        "steam:1874880",   // Arma Reforger: BattlEye
+        "steam:2073620",   // Arena Breakout: Infinite: Anti-Cheat Expert (ACE)
+        "steam:2288340",   // ACE COMBAT 8: WINGS OF THEVE: Easy Anti-Cheat
+        "steam:2399420",   // Le Mans Ultimate: Easy Anti-Cheat
+        "steam:2406770",   // Bodycam: Easy Anti-Cheat
+        "steam:2437170",   // SMITE 2: Easy Anti-Cheat
+        "steam:2507950",   // Delta Force: Anti-Cheat Expert (ACE)
+        "steam:2622380",   // ELDEN RING NIGHTREIGN: Easy Anti-Cheat
+        "steam:2807960",   // Battlefield 6: EA Javelin Anticheat
+        "steam:2887580",   // Active Matter: BattlEye
+        "steam:3010850",   // Gears of War: E-Day: Easy Anti-Cheat
+        "steam:3065800",   // Marathon: BattlEye
+        "steam:3164330",   // Infinity Nikki: Anti-Cheat Expert (ACE)
+        "steam:3218230",   // ArcheAge Chronicles: XIGNCODE3
+        "steam:3240220",   // Grand Theft Auto V Enhanced: BattlEye
+        "steam:3513350",   // Wuthering Waves: Anti-Cheat Expert (ACE)
+        "steam:3932890",   // Escape from Tarkov: BattlEye
+        "steam:4032350",   // EA SPORTS College Football 27: EA Javelin Anticheat
+        "steam:4080220",   // EA SPORTS FC 27: EA Javelin Anticheat
+        "steam:4126040",   // Aniimo: NEP
+        "steam:4162040",   // Zenless Zone Zero: HoYoKProtect
+        "steam:4356430",   // NBA 2K27: Easy Anti-Cheat
+        "steam:4435490",   // Call of Duty: Modern Warfare 4: RICOCHET Anti-Cheat
+        "steam:4732690",   // Arknights: Endfield: Anti-Cheat Expert (ACE)
+        "steam:4821880",   // Roco Kingdom: Easy Anti-Cheat
+        "steam:5155360",   // Hood Warfare 2: Easy Anti-Cheat
+    ];
+
+    /// <summary>The app's left-out folders, null when its settings can't be read. Unset: no app runs.</summary>
+    internal static Func<IReadOnlyCollection<string>?>? LeftOutFolders;
+
+    /// <summary>False: the caller holds a lock no check may wait under. Unset: any may.</summary>
+    internal static Func<bool>? MayWait;
+
     /// <summary>The game's folder or exe, as given or as it is on disk, lies in the install folder, as named or as it is on disk,
-    /// of a Steam app on <see cref="AntiCheatIds"/>: in a library Steam lists or the one the game's path is in. Such an app's
+    /// of a Steam app on <see cref="AntiCheatIds"/> or the served list: in a library Steam lists that isn't left out, or the one the game's path is in. Such an app's
     /// manifest that can't be read counts for its library's whole steamapps\common, each folder in it as on disk too, as unknown
-    /// (<paramref name="unreadable"/>) unless another manifest names the game.</summary>
-    static bool SteamAntiCheatApp(Game g, string? steamRoot, Action<Exception> unreadable)
+    /// (<paramref name="unreadable"/>) unless another manifest names the game, and so does a left-out list that can't be read.
+    /// <paramref name="notice"/>, <paramref name="noticeUnread"/>: the same for <see cref="NoticeIds"/>, which the caller asks after the files.</summary>
+    static bool SteamAntiCheatApp(Game g, string? steamRoot, Action<Exception> unreadable, Action<string?>? passed, out bool notice, out Exception? noticeUnread)
     {
+        (notice, noticeUnread) = (false, null);
         Exception? unread = null;
         var names = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         var paths = new[] { g.InstallDir, g.ExePath }.SelectMany(p => new[] { Path.GetFullPath(p), FinalPath(p) }).OfType<string>().ToList();
         var libraries = paths.Select(p => p.IndexOf(SteamSource.CommonPart, names) is var at and >= 0 ? p[..at] : null).OfType<string>().ToList();
-        try { libraries.AddRange(SteamSource.Libraries(steamRoot ?? SteamSource.Root())); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { }
-        bool Holds(string? root) => root != null && paths.Any(p => p.Equals(root, names) || p.StartsWith(root + Path.DirectorySeparatorChar, names));
+        // unset: no app runs, so nothing is left out. A list that can't be read skips every library but the game's own, and the check isn't finished
+        var (asked, left) = (LeftOutFolders != null, LeftOutFolders?.Invoke());
+        if (asked && left == null) unread = new IOException("the left-out folders can't be read");
+        bool Skipped(string library) => asked && (left == null || left.Any(f => App.ScsKiller.InOrUnder(f, library) || App.ScsKiller.InOrUnder(f, Path.Combine(library, "steamapps", "common"))));
+        try
+        {
+            var steam = steamRoot ?? SteamSource.Root();
+            // a damaged list doesn't name every library: finding none doesn't end an earlier finding
+            if (SteamSource.RootGone(steamRoot) || steam.Length > 0 && !SteamManifests.LibrariesRead(steam)) passed?.Invoke(null);
+            libraries.AddRange(SteamSource.Libraries(steam).Where(l => !Skipped(l)));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { passed?.Invoke(null); }
+        bool Holds(string? root) => root != null && paths.Any(p => p.Equals(root, names) || p.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, names));   // a drive's root too
         static string[] Folders(string dir)
         {
             try { return Directory.GetDirectories(dir); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
         }
+        // the one look a left-out folder gets: a listed game's that is a link (any, when its manifest can't be read) is asked where it finally leads, all at once and judged last
+        var links = new List<(string Root, List<string> Targets, bool Later)>();
         foreach (var lib in libraries.Select(Path.TrimEndingDirectorySeparator).Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal))
-            foreach (var id in AntiCheatIds.Concat(GameVerdicts.Current.AntiCheatIds).Distinct(StringComparer.OrdinalIgnoreCase).Where(i => i.StartsWith("steam:", StringComparison.Ordinal)))
+        {
+            if (SteamManifests.Silent(lib))
             {
-                var common = Path.Combine(lib, "steamapps", "common");
+                passed?.Invoke(lib);
+                continue;
+            }
+            var steamapps = Path.Combine(lib, "steamapps");
+            var common = Path.Combine(steamapps, "common");
+            var realCommon = new Lazy<string?>(() => FinalPath(common));   // it may be a link itself
+            bool Here()
+            {
+                var targets = new List<string>();
+                if (Holds(common) || Holds(realCommon.Value) || Folders(common).Any(f => Look(f, targets).Here)) return true;
+                foreach (var to in targets) SteamManifests.Real(to, wait: false);
+                return targets.Any(t => SteamManifests.Real(t, wait: MayWait?.Invoke() != false) is var r && (r.Open || Holds(r.Path)));
+            }
+            // the game is in the folder or in what it leads to; Over: what it leads to isn't told
+            (bool Here, bool Over) Look(string dir, List<string> targets)
+            {
+                if (SteamManifests.Silent(dir)) return (Holds(dir), true);
+                // as it is behind common too, from where a relative link counts
+                var both = new[] { dir, left is { Count: > 0 } && realCommon.Value is { } c ? Path.GetFullPath(Path.Combine(c, Path.GetRelativePath(common, dir))) : null }.OfType<string>().Distinct().ToList();
+                if (left?.Any(f => both.Any(d => App.ScsKiller.InOrUnder(f, d))) == true)   // left out: the link's own text, what it leads to isn't opened here
+                {
+                    var (at, linked) = (false, false);
+                    foreach (var d in both)
+                    {
+                        at |= Holds(d);
+                        try
+                        {
+                            var to = SteamManifests.LinkOf(d, folder: true);
+                            at |= Holds(to);
+                            if (to == null && (File.GetAttributes(d) & FileAttributes.ReparsePoint) == 0) continue;
+                            linked = true;
+                            targets.Add(d);   // not the text: it can name a volume without a letter
+                        }
+                        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { linked = true; }
+                    }
+                    return (at, linked);
+                }
+                var real = FinalPath(dir);
+                return (Holds(dir) || Holds(real), real == null && (SteamSource.LeadsNowhere(dir) || SteamSource.LeadsNowhere(common)));
+            }
+            HashSet<string> manifests;
+            // one question a library, not one an id: it may be on a slow or dead server, which isn't asked again
+            try { manifests = new(Entries(steamapps).Select(e => e.Name), OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal); }
+            catch (DirectoryNotFoundException)
+            {
+                passed?.Invoke(lib);
+                continue;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                passed?.Invoke(lib);
+                if (SteamSource.Offline(e) ? Holds(common) : Here()) unread ??= e;
+                continue;
+            }
+            var ids = AntiCheatIds.Concat(GameVerdicts.Current.AntiCheatIds).Select(i => (Id: i, Notice: false)).Concat(NoticeIds.Select(i => (Id: i, Notice: true)));
+            foreach (var (id, later) in ids.DistinctBy(i => i.Id, StringComparer.OrdinalIgnoreCase).Where(i => i.Id.StartsWith("steam:", StringComparison.Ordinal)))
+            {
+                var manifest = $"appmanifest_{id["steam:".Length..]}.acf";
+                if (!manifests.Contains(manifest)) continue;
                 string? dir;
-                try { dir = SteamSource.Values(File.ReadAllText(Path.Combine(lib, "steamapps", $"appmanifest_{id["steam:".Length..]}.acf")), "installdir").FirstOrDefault(); }
-                catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { continue; }
+                try { dir = SteamSource.Values(File.ReadAllText(Path.Combine(steamapps, manifest)), "installdir").FirstOrDefault(); }
+                catch (FileNotFoundException) { continue; }
+                catch (DirectoryNotFoundException)
+                {
+                    passed?.Invoke(lib);
+                    continue;
+                }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
-                    if (Holds(common) || Holds(FinalPath(common)) || Folders(common).Any(f => Holds(FinalPath(f)))) unread ??= e;
+                    passed?.Invoke(lib);
+                    if (!Here()) continue;
+                    if (later) noticeUnread ??= e;
+                    else unread ??= e;
                     continue;
                 }
                 var root = string.IsNullOrEmpty(dir) ? common : Path.Combine(common, dir);
-                if (Holds(root) || Holds(FinalPath(root))) return true;
+                var targets = new List<string>();
+                var (here, over) = Look(root, targets);
+                if (!here && targets.Count > 0)
+                {
+                    foreach (var to in targets) SteamManifests.Real(to, wait: false);
+                    links.Add((root, targets, later));
+                }
+                else if (here)
+                {
+                    if (!later) return true;
+                    notice = true;
+                }
+                else if (over) passed?.Invoke(null);   // not by its name: one the user left out wouldn't count
             }
+        }
+        foreach (var (root, targets, later) in links)
+        {
+            var reals = targets.Select(t => SteamManifests.Real(t, wait: MayWait?.Invoke() != false)).ToList();
+            if (reals.Any(r => Holds(r.Path)))
+            {
+                if (!later) return true;
+                notice = true;
+            }
+            else if (reals.Any(r => r.Open))
+            {
+                var e = new IOException($"where {root} leads isn't known yet");
+                if (later) noticeUnread ??= e;
+                else unread ??= e;
+            }
+            else if (reals.Any(r => r.Path == null)) passed?.Invoke(null);
+        }
         if (unread != null) unreadable(unread);
         return unread != null;
     }

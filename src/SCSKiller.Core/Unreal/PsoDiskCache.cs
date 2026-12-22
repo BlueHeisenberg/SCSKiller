@@ -272,6 +272,8 @@ public static class PsoDiskCache
                     if (!keys.Add(rec.Key)) return;
                     foreach (var (sha, b) in stages.Values) Blob(sha, b);
                     Write(f, rec.Tag, rec.Payload);
+                    // with the table, the game creates its compute PSOs at NVAPI slot 0 space 1001 (PlanBuilder.NvStates)
+                    if (nvExtension && p.Before == null) Write(f, 'N', new NvState(rec.Key, 0, 1001, 2, 0).ToRec().Payload);
                     if (p.Before != null) graphics++;
                     else compute++;
                 }

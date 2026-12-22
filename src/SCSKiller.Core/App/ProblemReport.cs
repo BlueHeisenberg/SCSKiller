@@ -21,7 +21,7 @@ public static class ProblemReport
         MaxWarmLines = 80, MaxWarmBytes = 10 << 10;
 
     /// <summary>Masks what could name the user or the PC: the profile folder (~), the Windows user name, the computer
-    /// name, e-mail addresses and access tokens.</summary>
+    /// name, a URI's user name and password, e-mail addresses and access tokens.</summary>
     public sealed class Masker(string? profile, string? user, string? machine)
     {
         readonly (Regex? Profile, Regex? User) pc = AppLog.Maskers([profile], user);
@@ -32,11 +32,18 @@ public static class ProblemReport
         static readonly Regex Email = new(@"(?:""[^""\r\n]*""|[^\s""'<>()\[\],;]+)@[^\s""'<>(),;]+", RegexOptions.CultureInvariant);
         static readonly Regex Token = new(@"\bv\d\.(?:local|public)\.[A-Za-z0-9_\-.]+|\bBearer\s+\S+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+        // app.log lines from builds that masked the user name before taking a URI's userinfo out: http://bob:x-<user>@host
+        static readonly Regex MaskedUserInfo = new(@"(?<![A-Za-z0-9+.\-])(?<s>[A-Za-z][A-Za-z0-9+.\-]*://)(?:[^\s/?#""<>\\]|<[a-z]+>)*@",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+        static string WithoutUserInfo(string s) =>
+            s.Contains('<') && s.Contains('@') && s.Contains("://", StringComparison.Ordinal) ? MaskedUserInfo.Replace(UriUserInfo.Strip(s), "${s}") : UriUserInfo.Strip(s);
+
         public static Masker ThisPc { get; } = new(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Environment.UserName, Environment.MachineName);
 
         public string Mask(string s)
         {
-            s = AppLog.Mask(Token.Replace(Email.Replace(s, "<email>"), "<token>"), pc.Profile, null);
+            s = AppLog.Mask(Token.Replace(Email.Replace(WithoutUserInfo(s), "<email>"), "<token>"), pc.Profile, null);
             if (machine != null) s = machine.Replace(s, "<pc>");   // before the user name, which a PC's name often holds
             return AppLog.Mask(s, null, pc.User);
         }
@@ -122,6 +129,9 @@ public static class ProblemReport
     static readonly Regex Stamp = new(@"^\[\s+", RegexOptions.CultureInvariant);
     static readonly Regex Vram = new(@"(?<!non-)\blocal usage \d+ of \d+ MB", RegexOptions.CultureInvariant);
     static readonly Regex PathLike = new(@"[A-Za-z]:/|\\|<(?:game|system32)>", RegexOptions.CultureInvariant);
+    // proxy.cpp's logf stamp and adapter line (Recordings.LogGpu)
+    internal static readonly Regex RecorderStamp = new(@"^\[ {0,8}([0-9]{1,9}\.[0-9])s\] ", RegexOptions.CultureInvariant);
+    internal static readonly Regex AdapterLine = new(@"^device: adapter vendor 0x([0-9A-F]{4}) \((kernel|DXGI, the kernel didn't say)\), DXGI reports 0x[0-9A-F]{4}$", RegexOptions.CultureInvariant);
 
     /// <summary>The last <see cref="MaxLogLines"/> lines of app.log (app.log.1 before it) that name any of
     /// <paramref name="about"/>; none when there is no log yet.</summary>

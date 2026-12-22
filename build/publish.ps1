@@ -41,7 +41,9 @@ if ($Version -and $Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z
 if ($Version -and (Get-Content (Join-Path $repo "src\SCSKiller.Core\App\ContentTrust.cs") -Raw) -notmatch '\["rules-a"\]\s*=\s*"[A-Za-z0-9+/]{43}="') {
     throw "ContentTrust.RulesKeys has no rules-a key: pin the public key from tools/release-sign keygen --for rules before a release"
 }
-$versionArgs = if ($Version) { @("-p:Version=$Version", "-p:IncludeSourceRevisionInInformationalVersion=false") } else { @() }
+# global, so Directory.Build.props sees it: the SDK sets Version from VersionPrefix/VersionSuffix only after the props,
+# and SCSK_TEST_HOOKS must follow the stamp
+$versionArgs = @(if ($Version) { "-p:Version=$Version", "-p:IncludeSourceRevisionInInformationalVersion=false" } else { "-p:Version=0.0.0-internal.0" })
 # Published debug symbols embed the private checkout path and repository URL.
 $versionArgs += "-p:DebugType=None", "-p:DebugSymbols=false"
 Write-Host "version: $(if ($Version) { $Version } else { '0.0.0-internal.0 (dev)' })"
@@ -49,6 +51,7 @@ $dotnet = Join-Path $env:LOCALAPPDATA "Microsoft\dotnet\dotnet.exe"   # .NET 10 
 # setup-dotnet's SDK sets the shipped runtime: a runner account's per-user SDK can be older
 if ($env:DOTNET_ROOT -and (Test-Path (Join-Path $env:DOTNET_ROOT "dotnet.exe"))) { $dotnet = Join-Path $env:DOTNET_ROOT "dotnet.exe" }
 if (-not (Test-Path $dotnet)) { $dotnet = "dotnet" }
+Write-Host ".NET SDK $(& $dotnet --version) ($dotnet)"
 $dist = Join-Path $repo "dist"
 $out = Join-Path $dist "SCSKiller"
 $cli = Join-Path $out "cli"
@@ -63,6 +66,16 @@ function KeyScan([string[]]$paths) {
     # the workflow's VERSION env (with its v) reaches MSBuild as the Version property: restore fails on it
     Run $dotnet (@("run", "--project", (Join-Path $repo "tools\keyscan"), "-c", "Release") + $versionArgs + @("--", "--known", (Join-Path $repo "build\keyscan\known-keys.txt"),
         "--allow", (Join-Path $repo "build\keyscan\allow.txt")) + $paths)
+}
+
+# the compiler CMake took in a build folder: its VC folder, toolset and version
+function Compiler([string]$dir) {
+    $f = Get-ChildItem (Join-Path $dir "CMakeFiles\*\CMakeCXXCompiler.cmake") | Sort-Object LastWriteTime | Select-Object -Last 1
+    $t = "$(if ($f) { Get-Content -LiteralPath $f.FullName -Raw })"
+    $exe = [regex]::Match($t, '(?m)^set\(CMAKE_CXX_COMPILER "([^"]+)/Tools/MSVC/([\d.]+)/[^"]*"\)')
+    $v = [regex]::Match($t, '(?m)^set\(CMAKE_CXX_COMPILER_VERSION "([\d.]+)"\)').Groups[1].Value
+    if (-not $exe.Success -or -not $v) { throw "the C++ compiler can't be read from $dir\CMakeFiles" }
+    [pscustomobject]@{ VC = $exe.Groups[1].Value -replace '/', '\'; Toolset = $exe.Groups[2].Value; Version = $v }
 }
 
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }
@@ -80,10 +93,13 @@ Copy-Item (Join-Path $build "Release\segheap\scskiller_warm.exe") (Join-Path $na
 # the DirectX 9 recorder, also as x86 for 32-bit games: a Win32 build of the same CMake project makes only it
 $build86 = Join-Path $repo "proxy\build-x86"
 Run cmake @("-S", (Join-Path $repo "proxy"), "-B", $build86, "-A", "Win32", "-DSCSK_VERSION=$scskVersion")
+$cl, $cl86 = (Compiler $build), (Compiler $build86)
+if ("$cl" -ne "$cl86") { throw "the x64 natives were compiled with $cl, the 32-bit ones would be with $cl86" }
 Run cmake @("--build", $build86, "--config", "Release")
 New-Item -ItemType Directory -Force (Join-Path $native "x86") | Out-Null
 Copy-Item (Join-Path $build "Release\d3d9.dll") $native
 Copy-Item (Join-Path $build86 "Release\d3d9.dll") (Join-Path $native "x86")
+& (Join-Path $PSScriptRoot "check-test-hooks.ps1") -Dir $out -Version $scskVersion
 if ($NativeOnly) { KeyScan @($native); Write-Host "dist\SCSKiller\native only"; return }
 
 # 2. app + CLI
@@ -95,6 +111,7 @@ Run $dotnet (@("publish", (Join-Path $repo "src\SCSKiller.Ui\SCSKiller.Ui.csproj
 Get-ChildItem $out -Filter *.pdb | Remove-Item
 Run $dotnet (@("publish", (Join-Path $repo "src\SCSKiller.Cli\SCSKiller.Cli.csproj"), "-c", $Configuration, "-r", "win-x64",
     "--self-contained", "true", "-o", $cli) + $versionArgs)
+& (Join-Path $PSScriptRoot "check-test-hooks.ps1") -Dir $out -Version $scskVersion -Managed
 
 # 3. scskillerw.exe: optional header Subsystem (e_lfanew + 24 + 68) 3 = console -> 2 = GUI, as the SDK does for WinExe.
 #    The apphost still runs scskiller.dll from the same folder.
@@ -136,14 +153,19 @@ Run (Join-Path $cli "scskiller.exe") @("fetch-codecs", $cache)
 foreach ($c in $codecs) { Copy-Item (Join-Path $cache $c) $cli; Copy-Item (Join-Path $cache $c) $out }
 
 # 4a. the VC++ runtime next to both executables: libsodium and the codecs import vcruntime140.dll and Windows doesn't
-#     ship it (step 5 checks every import). App-local copies from this machine's Visual Studio redist (VC\redist is
+#     ship it (step 5 checks every import). App-local copies from the redist beside the compiler step 1 used (VC\redist is
 #     distributable code, Redist.txt), Microsoft-signed, never the system's.
-$vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-$vs = & $vswhere -latest -products "*" -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-if (-not $vs) { throw "no Visual Studio with the x64 C++ tools (vswhere): the VC++ runtime DLLs come from its redist" }
-$vsVersion = & $vswhere -path $vs -property installationVersion
-$redistVersion = (Get-Content (Join-Path $vs "VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt") -TotalCount 1).Trim()
-$crt = @(Get-ChildItem (Join-Path $vs "VC\Redist\MSVC\$redistVersion\x64") -Directory -Filter "Microsoft.VC14*.CRT")
+$crtPinned = "14.52.37029.0"   # the tested packages': a release with another 14.x stops, another build of it warns
+$vc = $cl.VC
+$vsVersion = & (Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe") -path (Split-Path $vc -Parent) -property installationVersion
+$vcFrom = if ($vsVersion) { "Visual Studio $vsVersion" } else { "Microsoft's C++ tools $($cl.Toolset)" }   # tools in a folder of their own are no installed Visual Studio
+$redistDefault = Join-Path $vc "Auxiliary\Build\Microsoft.VCRedistVersion.default.txt"
+$redistVersion = if (Test-Path -LiteralPath $redistDefault) { (Get-Content -LiteralPath $redistDefault -TotalCount 1).Trim() } else {
+    $redists = @(Get-ChildItem (Join-Path $vc "Redist\MSVC") -Directory | Where-Object Name -match '^\d+\.\d+\.\d+$')
+    if ($redists.Count -ne 1) { throw "$vc\Redist\MSVC has $($redists.Count) versions and no default" }
+    $redists[0].Name
+}
+$crt = @(Get-ChildItem (Join-Path $vc "Redist\MSVC\$redistVersion\x64") -Directory -Filter "Microsoft.VC14*.CRT")
 if ($crt.Count -ne 1) { throw "VC\Redist\MSVC\$redistVersion\x64 has $($crt.Count) Microsoft.VC14*.CRT folders, not one" }
 $crtFiles = foreach ($f in "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll") {
     $p = Join-Path $crt[0].FullName $f
@@ -155,17 +177,22 @@ $crtFiles = foreach ($f in "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.d
 $crtVersions = @($crtFiles | ForEach-Object { $v = (Get-Item $_).VersionInfo; "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart).$($v.FilePrivatePart)" } | Sort-Object -Unique)
 if ($crtVersions.Count -ne 1) { throw "the VC++ runtime DLLs in $($crt[0].FullName) differ in version: $($crtVersions -join ', ')" }
 $crtVersion = $crtVersions[0]
+if ($Version -and $Version -notmatch '-internal' -and $crtVersion -ne $crtPinned) {
+    $say = "The VC++ runtime is $crtVersion, the tested packages have $crtPinned"
+    if ((($crtVersion -split '\.')[0..1] -join '.') -ne (($crtPinned -split '\.')[0..1] -join '.')) { throw "$say" }
+    Write-Host "::warning::$say. Compare its files with the tested ones before the release."
+}
 foreach ($d in $out, $cli) { Copy-Item $crtFiles $d }
 $crtSource = "VC\Redist\MSVC\$redistVersion\x64\$($crt[0].Name)"
 Write-Host "VC++ runtime $crtVersion (app-local): $($crt[0].FullName)"
 [IO.File]::WriteAllText((Join-Path $out "VC-REDIST.txt"), "Microsoft Visual C++ runtime $crtVersion (x64), app-local next to SCSKiller.exe and cli\scskiller.exe: " +
-    "$(($crtFiles | Split-Path -Leaf) -join ', ')`r`nFrom Visual Studio $vsVersion, $crtSource`r`n")
+    "$(($crtFiles | Split-Path -Leaf) -join ', ')`r`nFrom $vcFrom, $crtSource`r`n")
 
 # 4b. licences: our notices and licence (GPL-3.0-or-later + the section 7 permission), plus the large notice files of the Microsoft packages as shipped
 foreach ($l in "LICENSE", "LICENSE-EXCEPTION.txt") { Copy-Item (Join-Path $repo $l) $out }
 $nuget = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $env:USERPROFILE ".nuget\packages" }
 New-Item -ItemType Directory -Force (Join-Path $out "notices") | Out-Null
-# versions come from what was actually published (any SDK/runtime of this major or newer builds it)
+# versions come from what was actually published
 $runtime = ((Get-Content (Join-Path $out "SCSKiller.runtimeconfig.json") -Raw | ConvertFrom-Json).runtimeOptions.includedFrameworks |
     Where-Object name -eq "Microsoft.NETCore.App").version
 $row = "| .NET runtime (self-contained) |"
@@ -204,8 +231,14 @@ $missing = $expected | Where-Object { -not (Test-Path (Join-Path $out $_)) }
 if ($missing) { throw "dist\SCSKiller is missing: $($missing -join ', ')" }
 if ($NoOodle -and (Get-ChildItem $out -Recurse -Filter "oodle-data-shared.dll")) { throw "-NoOodle, but oodle-data-shared.dll is in dist\SCSKiller" }
 if (Get-ChildItem $out -Recurse -Filter "*.pdb") { throw "debug symbols must not be published" }
+# the runtime ci-linux-package.sh pins, exactly: whatever SDK this machine has must not take a user's .NET back
+$pinned = [regex]::Match((Get-Content (Join-Path $PSScriptRoot "ci-linux-package.sh") -Raw), '(?m)\bruntime_version=(\d+\.\d+\.\d+)\s*$').Groups[1].Value
+if (-not $pinned) { throw "ci-linux-package.sh names no runtime_version" }
 foreach ($rc in "SCSKiller.runtimeconfig.json", "cli\scskiller.runtimeconfig.json") {
-    if ((Get-Content (Join-Path $out $rc) -Raw) -notmatch '"includedFrameworks"') { throw "$rc is framework-dependent" }
+    $frameworks = (Get-Content (Join-Path $out $rc) -Raw | ConvertFrom-Json).runtimeOptions.includedFrameworks
+    if (-not $frameworks) { throw "$rc is framework-dependent" }
+    $carried = @($frameworks | Where-Object name -eq "Microsoft.NETCore.App").version -join ', '
+    if ($carried -ne $pinned) { throw "$rc carries .NET $carried, not ${pinned}: publish with the SDK ci-linux-package.sh pins" }
 }
 & (Join-Path $PSScriptRoot "check-vcruntime.ps1") -Dir $out
 

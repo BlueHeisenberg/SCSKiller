@@ -25,6 +25,15 @@ gut GameTypes/CodeVein2/Encryption/*
 gut GameTypes/DQXI/Encryption/*
 # EOTU
 gut GameTypes/EOTU/Encryption/*
+# Misa Online
+gut GameTypes/MisaOnline/Encryption/**
+# March of Giants: the key pool and the header constant
+gut GameTypes/MarchOfGiants/Encryption/*
+empty Resources/MogKeyPool.bin
+# Monster Hunter Outlanders
+gut GameTypes/MonsterHunterOutlanders/Encryption/**
+# Century: Age of Ashes
+gut GameTypes/Century/Encryption/CenturyDecryptPWC.cs
 # 3on3 FreeStyle: Rebound, Funko Fusion, Tony Hawk's Pro Skater 1+2 and 3+4, Assault Fire Future
 gut GameTypes/FSR/Encryption/**
 gut GameTypes/FunkoFusion/Encryption/**
@@ -37,8 +46,8 @@ gut GameTypes/ProSpi/Encryption/**
 gut GameTypes/ProSpi/UE4/Pak/*
 empty Resources/ProSpiDecryptor.dll.gz
 # Game for Peace
-gut GameTypes/PUBG/UE4/Lua/*
-gut GameTypes/PUBG/UE4/Pak/*
+gut GameTypes/Krafton/PUBG/UE4/Lua/*
+gut GameTypes/Krafton/PUBG/UE4/Pak/*
 # PUBG Mobile, PUBG Lite, Valorant (UE5 build), Gangstar Mirage City: and the RSA helper only they use
 gut GameTypes/Tencent/Encryption/*
 gut GameTypes/Tencent/PUBGMobile/Encryption/**
@@ -48,19 +57,20 @@ gut GameTypes/Tencent/ValorantSource/Encryption/**
 gut GameTypes/Tencent/ValorantSource/Lua/*
 gut GameTypes/Tencent/ValorantSource/Pak/*
 gut GameTypes/Tencent/GangstarMirageCity/Encryption/*
-# Rennsport, Rocket League, Silver Palace, One Piece Ambition, Need for Speed Mobile
+# Rennsport, Rocket League, One Piece Ambition, Need for Speed Mobile
 gut GameTypes/Rennsport/Encryption/**
 gut GameTypes/Rennsport/Pak/*
 gut GameTypes/RL/Encryption/**
-gut GameTypes/SilverPalace/Encryption/*
 gut GameTypes/OPA/Encryption/*
 gut GameTypes/NFS/Mobile/**
-# Lua and table keys: Roco Kingdom World, Snowbreak, Undawn, Strinova, Lord of Mysteries, Ni no Kuni: Cross Worlds
-gut GameTypes/RocoKingdomWorld/Lua/*
+# Lua and table keys: Racing Master, Roco Kingdom World, Snowbreak, Undawn, Strinova, Lord of Mysteries, Ni no Kuni: Cross Worlds
+gut GameTypes/NetEase/RacingMaster/Lua/*
+gut GameTypes/Tencent/RocoKingdomWorld/Lua/*
+gut GameTypes/Tencent/RocoKingdomWorld/Encryption/**
 gut GameTypes/Snowbreak/Encryption/Lua/*
 gut GameTypes/UDWN/Lua/*
 gut GameTypes/Strinova/Lua/*
 gut GameTypes/LordOfMysteries/UE4/Lua/*
 gut GameTypes/Netmarble/NiNoKuni/UE4/Encryption/*
 # their pak footer masks
-gut-if UE4/Pak/Objects/FPakInfo.cs GAME_GameForPeace GAME_PUBGMobile GAME_PUBGLite GAME_ArenaBreakoutMobile GAME_ArenaBreakoutInfinite GAME_DragonQuestXI GAME_ValorantSource GAME_SilverPalace GAME_OnePieceAmbition
+gut-if UE4/Pak/Objects/FPakInfo.cs GAME_GameForPeace GAME_PUBGMobile GAME_PUBGLite GAME_ArenaBreakoutMobile GAME_ArenaBreakoutInfinite GAME_DragonQuestXI GAME_ValorantSource GAME_OnePieceAmbition

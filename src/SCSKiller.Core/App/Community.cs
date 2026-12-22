@@ -27,6 +27,8 @@ public sealed record CommunityDownload(string Object, string ContentHash, int Ps
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Full = false,
     // the index content hash of an install that has none of its shaders: not used there, kept for a later build
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] string? MatchesNothingIn = null,
+    // the Planner.Version that builds a plan without this download and none with it: not used by that version
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int PlanFailedIn = 0,
     // its uploaders' NVIDIA Aftermath (HashOnly.AftermathOn): true when every one started it so it changes the key, false when one didn't
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool? Aftermath = null);
 
@@ -503,19 +505,21 @@ public sealed class Community
     /// left out: it would take the place of <paramref name="first"/>'s copy. Returns how many were. The records of
     /// <paramref name="more"/> that <paramref name="front"/> ranks come right after <paramref name="first"/>'s, lowest rank
     /// first: the warm creates in file order, and a download's records are in key order, not the game's.</summary>
-    public static int Union(string first, IReadOnlyList<string> more, string output, IReadOnlySet<string>? leaveOut = null, Func<PsoDb.Rec, int?>? front = null)
+    public static int Union(string first, IReadOnlyList<string> more, string output, IReadOnlySet<string>? leaveOut = null, Func<PsoDb.Rec, int?>? front = null, Action? masked = null, ThreadSlots? slots = null)
     {
         var bad = 0;
         var tmp = output + ".tmp";
         using (var f = new BufferedStream(File.Create(tmp), 1 << 20))
-            foreach (var r in UnionRecords(first, more, leaveOut, front, () => bad++))
+            foreach (var r in UnionRecords(first, more, leaveOut, front, () => bad++, masked, slots))
                 PsoDb.Write(f, r.Tag, r.Payload);
         File.Move(tmp, output, true);
         return bad;
     }
 
-    /// <summary><see cref="Union"/>'s records as they are read. <paramref name="unsound"/>: a downloaded blob that doesn't match its hash.</summary>
-    internal static IEnumerable<PsoDb.Rec> UnionRecords(string first, IReadOnlyList<string> more, IReadOnlySet<string>? leaveOut, Func<PsoDb.Rec, int?>? front, Action? unsound = null)
+    /// <summary><see cref="Union"/>'s records as they are read. <paramref name="unsound"/>: a downloaded blob that doesn't match its hash.
+    /// <paramref name="masked"/>: a downloaded 'N' taken with <see cref="KnownOptions"/> other than its own.
+    /// <paramref name="slots"/>: which slots of the 'N' records count; null: all.</summary>
+    internal static IEnumerable<PsoDb.Rec> UnionRecords(string first, IReadOnlyList<string> more, IReadOnlySet<string>? leaveOut, Func<PsoDb.Rec, int?>? front, Action? unsound = null, Action? masked = null, ThreadSlots? slots = null)
     {
         bool Sound(PsoDb.Rec r)
         {
@@ -527,15 +531,33 @@ public sealed class Community
         var have = new HashSet<string>();
         var nv = OwnNv(File.Exists(first) ? PsoDb.Read(first) : [], have);
         if (leaveOut != null) have.UnionWith(leaveOut);
-        IEnumerable<PsoDb.Rec> First(bool blobs) => (File.Exists(first) ? PsoDb.Read(first) : []).Where(r => r.Tag == 'B' == blobs);
-        IEnumerable<PsoDb.Rec> More(Func<PsoDb.Rec, bool> pick) =>
-            more.SelectMany(m => PsoDb.Read(m).Where(r => pick(r) && Sound(r) && !(NvTarget(r) is { } t && nv.Contains(t)) && have.Add(r.Key)));
+        IEnumerable<PsoDb.Rec> First(bool blobs) => (File.Exists(first) ? PsoDb.Read(first) : []).Where(r => r.Tag == 'B' == blobs) is var own && slots != null ? slots.Own(own) : own;
+        IEnumerable<PsoDb.Rec> More(Func<PsoDb.Rec, bool> pick) => slots?.Shared(Theirs(pick)) ?? Theirs(pick);
+        IEnumerable<PsoDb.Rec> Theirs(Func<PsoDb.Rec, bool> pick)
+        {
+            foreach (var r in more.SelectMany(m => PsoDb.Read(m)))
+            {
+                if (!pick(r) || !Sound(r) || NvTarget(r) is { } t && nv.Contains(t)) continue;
+                var known = KnownOptions(r);
+                if (!have.Add(known.Key)) continue;
+                if (known != r) masked?.Invoke();
+                yield return known;
+            }
+        }
         IEnumerable<PsoDb.Rec> picked = front == null ? [] : More(r => r.Tag != 'B' && front(r) != null).OrderBy(front);
         return First(true).Concat(More(r => r.Tag == 'B')).Concat(First(false)).Concat(picked).Concat(More(r => r.Tag != 'B'));
     }
 
     /// <summary>The record an 'N' is about; null for any other record.</summary>
     internal static string? NvTarget(PsoDb.Rec r) => r.Tag == 'N' && r.Payload.Length == PsoDb.NvState.Size ? PsoDb.Hex(r.Payload.AsSpan(0, 20)) : null;
+
+    /// <summary>nvapi.h NVAPI_D3D12_PIPELINE_CREATION_STATE_FLAGS: opacity and displacement micromaps, clusters, spheres, linear swept spheres.</summary>
+    const uint NvOptions = 0x1f;
+
+    /// <summary>A download's 'N' with only <see cref="NvOptions"/> in its options, which go to the driver as they are; any other
+    /// record, an Aftermath one too, unchanged.</summary>
+    internal static PsoDb.Rec KnownOptions(PsoDb.Rec r) =>
+        NvTarget(r) != null && !HashOnly.IsAftermath(r) && PsoDb.NvState.Parse(r) is var n && (n.Options & ~NvOptions) != 0 ? (n with { Options = n.Options & NvOptions }).ToRec() : r;
 
     /// <summary>The PSOs ('G' 'C' 'S') of a recording that have an 'N' there, and its state objects whose 'N' has
     /// <see cref="PsoDb.NvState.GlobalOptions"/> (their options as the driver had them: nothing for a download to repair);

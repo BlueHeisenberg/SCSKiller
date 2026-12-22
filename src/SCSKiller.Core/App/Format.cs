@@ -172,6 +172,7 @@ public static class Format
             GameStatus.Warmed when r is ScsKiller.OverCacheLimitReason or ScsKiller.OverGameCapReason or ScsKiller.OverCompileFolderReason => "Too big for the shader cache",
             GameStatus.Warmed when r == ScsKiller.CacheFullReason => "Shader cache full",
             _ when ScsKiller.LaunchLine(s) is { } launch => launch,
+            _ when ScsKiller.PartPlaced(s) => Sentence(s.StatusReason),
             _ when ScsKiller.ShownNotReached(s) => "Not in the game's cache yet",
             _ when ScsKiller.LinkedAway(r) => Sentence(r),
             GameStatus.Warmed when ScsKiller.IsPartlyCompiled(s) => Sentence(ScsKiller.PartlyCompiledNote(s)),
@@ -196,13 +197,13 @@ public static class Format
             GameStatus.NeedsRecording when s.RiskEligible => "Record a session on its page",
             GameStatus.NeedsRecording when s.RecorderSkip != null => "Recorder not available",
             GameStatus.NeedsRecording => "Turn on Record and play",
-            GameStatus.Ready when Has("ray-traced effects aren't compiled") => !s.AnyAntiCheat || s.RiskEligible || s is { AntiCheatUnfinished: true, Vac: false } ? "Ray tracing not compiled" : "Ray tracing not compiled, contains anti-cheat",
+            GameStatus.Ready when Has("ray-traced effects aren't compiled") => !s.AnyAntiCheat || s.RiskEligible || s.AntiCheatOpen ? "Ray tracing not compiled" : "Ray tracing not compiled, contains anti-cheat",
             GameStatus.Ready when Has(ScsKiller.RtUnseenNote) => "No ray tracing seen while recording",
             GameStatus.Ready when Has(ScsKiller.RtInlineNote) => "Path tracing needs a recording",
             GameStatus.Ready when s.Engine?.KeyMissing == true => Sentence(ScsKiller.KeyForFullCoverage),
             GameStatus.Ready when ScsKiller.IsPartial(s.Plan) => "Partly covered",
             GameStatus.Ready when Has(Planning.Planner.UntestedNote) => "Not tested on this engine version",
-            GameStatus.Ready when Has("for DirectX 12, ") && s.RecorderSkip != ScsKiller.SkipCrashes => !s.AnyAntiCheat || s.RiskEligible || s is { AntiCheatUnfinished: true, Vac: false } ? "DirectX 11, DirectX 12 needs a recording" : "DirectX 11 only, contains anti-cheat",
+            GameStatus.Ready when Has("for DirectX 12, ") && s.RecorderSkip != ScsKiller.SkipCrashes => s.MaySuggestRecording ? "DirectX 11, DirectX 12 needs a recording" : !s.AnyAntiCheat || s.RiskEligible || s.AntiCheatOpen ? "DirectX 11" : "DirectX 11 only, contains anti-cheat",
             GameStatus.Ready when Has("also compiles every DirectX 11 shader") => "DirectX 11 and 12",
             GameStatus.Ready when Starts("compiles every DirectX 11 shader") => "DirectX 11",
             GameStatus.Ready => null,
@@ -230,7 +231,7 @@ public static class Format
         + (s.Dxvk && s.Status != GameStatus.Unsupported ? "\n" + (s.DxvkCompiled ? ScsKiller.DxvkCompiledNote : ScsKiller.DxvkNote) : "")
         + (s is { SmartAppControl: true, RecorderEffective: true } ? "\n" + ScsKiller.SmartAppControlNote : "")
         + (s.MfgUnlocker ? "\n" + ScsKiller.MfgUnlockerNote : "")
-        + (s.StarfieldLuma && s.Status != GameStatus.Unsupported ? "\n" + ScsKiller.StarfieldLumaNote : "");
+        + (s.StarfieldLuma && s.MaySuggestRecording && s.Status != GameStatus.Unsupported ? "\n" + ScsKiller.StarfieldLumaNote : "");
 
     /// <summary>Recorder in, not long enough yet: the DirectX 12 hint stays, a DirectX 11 run never loads the recorder.</summary>
     public static string RecorderOnNote(GameState s) => "recorder on: play for about 5 minutes"

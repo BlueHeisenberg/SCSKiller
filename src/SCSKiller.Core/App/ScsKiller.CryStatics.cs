@@ -8,7 +8,11 @@ namespace SCSKiller.Core.App;
 public sealed partial class ScsKiller
 {
     /// <summary>SCSKILLER_TEST_STATICS_TRACE: a file a lab's compile appends each pass-1 record's stage id and outcome to. Never a setting.</summary>
+#if SCSK_TEST_HOOKS
     internal string? StaticsTrace { get; set; } = Environment.GetEnvironmentVariable("SCSKILLER_TEST_STATICS_TRACE") is { Length: > 0 } v ? v : null;
+#else
+    internal string? StaticsTrace { get; set; }
+#endif
 
     /// <summary>The AMD sampler tables by build stamp; null: <see cref="CryAmdSamplers.Tables"/>. Tests only.</summary>
     internal IReadOnlyDictionary<string, IReadOnlyDictionary<CryAmdLearn.Place, CrySampler>>? CryAmdTables { get; set; }

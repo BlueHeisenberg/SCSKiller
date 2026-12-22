@@ -122,8 +122,9 @@ public sealed class ExactLayouts
     /// <param name="blobs">sha1 -> bytes: the recorded root signatures (for <see cref="RsKey"/>) and shaders (their signatures
     /// when <paramref name="index"/> lacks them, and their read masks: an index may not carry those)</param>
     /// <param name="tick">called once per record (<see cref="PlanBudget.Tick"/>)</param>
+    /// <param name="each">runs each record's step, to handle its throw; null: it throws</param>
     public static ExactLayouts Build(IEnumerable<Rec> records, IReadOnlyDictionary<string, byte[]> blobs, UnitPolicy policy,
-        IReadOnlyDictionary<string, ShaderInfo>? index = null, Action? tick = null)
+        IReadOnlyDictionary<string, ShaderInfo>? index = null, Action? tick = null, Action<Rec, Action<Rec>>? each = null)
     {
         var shaders = new Dictionary<string, ShaderInfo>();
         if (index != null) foreach (var (h, s) in index) shaders[h] = s;
@@ -147,11 +148,16 @@ public sealed class ExactLayouts
         {
             tick?.Invoke();
             if (r.Tag is not ('G' or 'C' or 'S')) continue;
-            var pso = Parse(r);
-            if (pso.Stages.ContainsKey((int)Stage.Compute)) { x.Compute.Add(pso); continue; }
-            x.Add(ParseState(r)!);
+            if (each != null) each(r, Take);
+            else Take(r);
         }
         return x;
+        void Take(Rec r)
+        {
+            var pso = Parse(r);
+            if (pso.Stages.ContainsKey((int)Stage.Compute)) x.Compute.Add(pso);
+            else x.Add(ParseState(r)!);
+        }
     }
 
     void Add(PsoState s)

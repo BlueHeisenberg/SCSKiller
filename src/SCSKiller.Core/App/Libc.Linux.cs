@@ -32,6 +32,27 @@ static partial class Libc
         return (*(uint*)(buf + 20), *(ushort*)(buf + 28));   // stx_uid, stx_mode
     }
 
+    /// <summary>A folder's entries by its listing alone, the errno when it can't be read. .NET's own listing opens what each
+    /// link leads to, which on a mount that never answers never returns. MayLink: a link, or the file system doesn't say.</summary>
+    public static unsafe (List<(string Name, bool MayLink, bool Folder)> Entries, int Error) List(string path, bool first)
+    {
+        var entries = new List<(string, bool, bool)>();
+        var dir = opendir(path);
+        if (dir == 0) return (entries, Marshal.GetLastPInvokeError());
+        try
+        {
+            while (!first || entries.Count == 0)
+            {
+                var e = (byte*)readdir(dir);
+                if (e == null) return (entries, Marshal.GetLastPInvokeError());
+                if (Marshal.PtrToStringUTF8((nint)(e + 19)) is { } name and not ("." or ".."))   // struct dirent: d_type at 18, d_name at 19
+                    entries.Add((name, e[18] is 10 or 0, e[18] == 4));   // DT_LNK, DT_UNKNOWN, DT_DIR
+            }
+            return (entries, 0);
+        }
+        finally { _ = closedir(dir); }
+    }
+
     /// <summary>The errno of reading <paramref name="path"/>'s access ACL (lgetxattr of system.posix_acl_access, a symlink
     /// not followed), 0 when it has one: <see cref="NoData"/> when it has none, <see cref="NotSupported"/> when its file
     /// system keeps none.</summary>
@@ -590,6 +611,9 @@ static partial class Libc
 
     [DllImport("libc", SetLastError = true)] static extern nint realpath([MarshalAs(UnmanagedType.LPUTF8Str)] string path, nint resolved);
     [DllImport("libc")] static extern void free(nint p);
+    [DllImport("libc", SetLastError = true)] static extern nint opendir([MarshalAs(UnmanagedType.LPUTF8Str)] string path);
+    [DllImport("libc", SetLastError = true)] static extern nint readdir(nint dir);
+    [DllImport("libc")] static extern int closedir(nint dir);
     [DllImport("libc", EntryPoint = "renameat2", SetLastError = true)] static extern int Linux_renameat2(int fromDir, [MarshalAs(UnmanagedType.LPUTF8Str)] string from, int toDir, [MarshalAs(UnmanagedType.LPUTF8Str)] string to, uint flags);
     [DllImport("libc", SetLastError = true)] static extern int link([MarshalAs(UnmanagedType.LPUTF8Str)] string from, [MarshalAs(UnmanagedType.LPUTF8Str)] string to);
     [DllImport("libc", SetLastError = true)] static extern int unlink([MarshalAs(UnmanagedType.LPUTF8Str)] string path);

@@ -428,19 +428,30 @@ struct Range final : IUnknown {
     ULONG STDMETHODCALLTYPE Release() override {
         ULONG n = --refs;
         if (!n) {
-            Snap gpu = snap();
-            {
+            // the runtime's teardown calls this: nothing throws out. A range that can't be queued stays taken, its heap live
+            try {
+                Snap gpu = snap();
                 std::lock_guard l(g_pmx);
+                const bool was_live = g_dred && g_live.erase(this);
+                const uint64_t frame = g_frames.load(std::memory_order_relaxed), tick = GetTickCount64();
+                // still counted in the heap's use while it waits: a heap with a waiting range is never released
+                g_pending.push_back({p, h, at, size, frame, tick, std::move(gpu)});
+                h->last_free = frame, h->last_tick = tick;
                 --h->live, h->live_bytes -= size;
                 if (!res) --h->evicted;
-                // still counted in the heap's use while it waits: a heap with a waiting range is never released
-                g_pending.push_back({p, h, at, size, h->last_free = g_frames.load(std::memory_order_relaxed), h->last_tick = GetTickCount64(), std::move(gpu)});
                 if (rezero(*p)) ++g_zpending;
-                if (!g_reuse_frames) reap();
-                if (g_dred && g_live.erase(this)) {
+                if (was_live) {
+                    if (g_freed.size() >= 256) g_freed.pop_front();
                     g_freed.push_back(info);
-                    if (g_freed.size() > 256) g_freed.pop_front();
                 }
+                if (!g_reuse_frames) reap();
+            } catch (...) {
+                if (g_dred) try {
+                        std::lock_guard l(g_pmx);
+                        g_live.erase(this);  // never left naming a deleted range
+                    } catch (...) {
+                    }
+                threw("a placed resource's release");
             }
             g_pcv.notify_one();
             delete this;
@@ -502,7 +513,7 @@ static void pool_thread() {
     try {
         std::thread(pool_main).detach();
     } catch (...) {
-        logf("traversal: no pool thread, every create stays committed");
+        ours("the traversal pool's start", [] { logf("traversal: no pool thread, every create stays committed"); });
     }
 }
 // At a game queue while nothing is placed: the pool's device, its heaps made ahead on the pool thread; a queue on
@@ -550,11 +561,28 @@ static PFN_Ecl ecl_of(void** vt) {
     }
     return same == 1 ? o : nullptr;
 }
+// Every recorded vtable's original when they are all one function (one D3D12Core), else null.
+static PFN_Ecl ecl_sole() {
+    const int n = g_neclvt.load(std::memory_order_acquire);
+    PFN_Ecl o = nullptr;
+    for (int i = 0; i < n; ++i)
+        if (const PFN_Ecl e = g_eclvt[i].orig.load(std::memory_order_relaxed); !o) o = e;
+        else if (e != o) return nullptr;
+    return o;
+}
 // An untracked queue's (ours, any other): a call into hk_ecl comes from a recorded vtable or a copy of one.
 static PFN_Ecl ecl_orig(ID3D12CommandQueue* q) {
     if (const PFN_Ecl o = ecl_of(*(void***)q)) return o;
-    logf("traversal: ExecuteCommandLists of queue %p (vtable %p) has no original of ours: stopping", (void*)q, (void*)*(void***)q);
-    __fastfail(FAST_FAIL_INVALID_ARG);  // never a wrong original
+    if (const PFN_Ecl o = ecl_sole()) {
+        static std::atomic<bool> said;
+        if (!said.exchange(true))
+            ours("ExecuteCommandLists", [&] {
+                logf("traversal: ExecuteCommandLists of queue %p (vtable %p) matched no recorded vtable: the one original every recorded vtable has", (void*)q, (void*)*(void***)q);
+            });
+        return o;
+    }
+    ours("ExecuteCommandLists", [&] { logf("traversal: ExecuteCommandLists of queue %p (vtable %p) has no original of ours: stopping", (void*)q, (void*)*(void***)q); });
+    __fastfail(FAST_FAIL_INVALID_ARG);  // two recorded originals could be it: never a wrong one
     return nullptr;
 }
 static void STDMETHODCALLTYPE hk_ecl(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* l);
@@ -605,7 +633,7 @@ static void STDMETHODCALLTYPE hk_ecl(ID3D12CommandQueue* q, UINT n, ID3D12Comman
             if (t->unconfirmed.exchange(false) && t->blind) t->blind = false, --g_blind, now = true;
         }
         static std::atomic<bool> said;
-        if (now && !said.exchange(true)) logf("traversal: game queue %p's submits reach our hook through another's: fenced", (void*)q);
+        if (now && !said.exchange(true)) ours("ExecuteCommandLists", [&] { logf("traversal: game queue %p's submits reach our hook through another's: fenced", (void*)q); });
     }
     // held across the submit: reserve, submit and signal in one order (reserved 5 and 6 on two threads, 6 signalled, a
     // free recording 6, then 5 signalled would take the fence back below the record)
@@ -617,7 +645,8 @@ static void STDMETHODCALLTYPE hk_ecl(ID3D12CommandQueue* q, UINT n, ID3D12Comman
     if (HRESULT hr = q->Signal(t->f, v); FAILED(hr)) {
         if (!t->retry && hr != DXGI_ERROR_DEVICE_REMOVED) q->AddRef(), t->retry = q, t->backoff = 10, t->retry_at = GetTickCount64() + 10, g_retries.fetch_add(1);
         static std::atomic<bool> said;
-        if (!said.exchange(true)) logf("traversal: our fence's signal on game queue %p failed (0x%08x): signalled again by the pool thread", (void*)q, (unsigned)hr);
+        if (!said.exchange(true))  // under t->mx: a throw here would leave it locked
+            ours("ExecuteCommandLists", [&] { logf("traversal: our fence's signal on game queue %p failed (0x%08x): signalled again by the pool thread", (void*)q, (unsigned)hr); });
     } else if (t->retry)
         t->retry->Release(), t->retry = nullptr, g_retries.fetch_sub(1);  // the game holds the queue: not its last reference
     t->mx.unlock();
@@ -699,16 +728,17 @@ template <class F> static HRESULT game_queue(ID3D12Device* dev, const D3D12_COMM
     if (g_copy_high && d && pp && d->Type == D3D12_COMMAND_LIST_TYPE_COPY && d->Priority == D3D12_COMMAND_QUEUE_PRIORITY_NORMAL) {
         D3D12_COMMAND_QUEUE_DESC hi = *d;
         hi.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
-        if (SUCCEEDED(hr = create(&hi))) logf("traversal: a COPY queue of device %p made at HIGH priority (traversal_copy_high)", (void*)dev);
+        if (SUCCEEDED(hr = create(&hi))) ours("CreateCommandQueue", [&] { logf("traversal: a COPY queue of device %p made at HIGH priority (traversal_copy_high)", (void*)dev); });
         else if (!g_high_refused.exchange(true))
-            logf("traversal: a COPY queue at HIGH priority refused (0x%08x), made at NORMAL", (unsigned)hr);
+            ours("CreateCommandQueue", [&] { logf("traversal: a COPY queue at HIGH priority refused (0x%08x), made at NORMAL", (unsigned)hr); });
         if (FAILED(hr)) hr = create(d);
     } else
         hr = create(d);
     if (SUCCEEDED(hr) && pp && *pp) {
         g_queue_dev = dev;
-        if (g_heap_bytes) track(dev, (IUnknown*)*pp);  // suballocate on at the start
-        if (g_on.load(std::memory_order_relaxed) && !g_bound.load()) adopt(dev);
+        // suballocate on at the start. A queue not tracked can't be fenced: nothing placed or reused from then on
+        if (g_heap_bytes && !ours("CreateCommandQueue", [&] { track(dev, (IUnknown*)*pp); })) g_blind.fetch_add(1);
+        if (g_on.load(std::memory_order_relaxed) && !g_bound.load()) ours("CreateCommandQueue", [&] { adopt(dev); });
     }
     return hr;
 }
@@ -784,7 +814,10 @@ static Grow grow(Pool& p, bool sync) {
     if (FAILED(hr)) return logf("traversal: a %s heap failed (0x%08x)%s", p.name, (unsigned)hr, ++g_heap_fails == 3 ? ", no more heaps" : ""), G_FAILED;
     static int ids;
     const int id = ++ids;
-    h->SetName(std::format(L"SCSKiller traversal {} heap {}", widen(p.name), id).c_str());  // the name DRED's allocation list shows
+    try {
+        h->SetName(std::format(L"SCSKiller traversal {} heap {}", widen(p.name), id).c_str());  // the name DRED's allocation list shows
+    } catch (...) {
+    }
     ID3D12Resource* alias = nullptr;
     void* cpu = nullptr;
     if (rezero(p)) {  // made on the pool thread only: a create that finds a zeroed pool without room stays committed
@@ -801,7 +834,7 @@ static Grow grow(Pool& p, bool sync) {
     }
     size_t count;
     uint64_t pool_mb;
-    {
+    try {
         std::lock_guard l(g_pmx);
         p.heaps.push_back({h, {}, 0, id, 0, 0});
         p.heaps.back().alias = alias, p.heaps.back().cpu = (uint8_t*)cpu, p.heaps.back().bytes = size;
@@ -809,6 +842,15 @@ static Grow grow(Pool& p, bool sync) {
         p.free_bytes += size, g_pool_bytes += size;
         g_pool_peak = std::max(g_pool_peak, g_pool_bytes);
         count = p.heaps.size(), pool_mb = g_pool_bytes >> 20;
+    } catch (...) {
+        {
+            std::lock_guard l(g_pmx);
+            if (!p.heaps.empty() && p.heaps.back().h == h) p.heaps.pop_back();
+        }
+        if (alias) alias->Release();
+        h->Release();
+        ++g_heap_fails;
+        throw;
     }
     if (sync) g_sync_grows.fetch_add(1, std::memory_order_relaxed);
     logf("traversal: %s heap %zu (id %d, %llu MB) made in %.1f ms%s, pool %llu MB, %s usage %llu of %llu MB, qpc %lld", p.name, count, id, size >> 20, (t1.QuadPart - t0.QuadPart) * 1000.0 / g_freq,
@@ -972,20 +1014,28 @@ static bool place(ID3D12Device* dev, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP
     e = r->QueryInterface(riid, pp);
     r->Release();
     if (FAILED(e)) return g_last_hr = e, no(W_ERROR);
-    {
+    try {
         std::lock_guard l(g_pmx);
         ++pool.placed;
+    } catch (...) {  // a count only: *pp is the game's already, the committed create must not run over it
     }
     g_ever = true, hr = e;
     g_placed.fetch_add(1, std::memory_order_relaxed), g_frame_placed.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
+// A throw out of place() leaves at worst a range or resource leaked, never one handed out twice: the game's create runs.
+static bool place_safe(ID3D12Device* dev, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf, const D3D12_RESOURCE_DESC* d,
+                       D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv, REFIID riid, void** pp, HRESULT& hr) noexcept {
+    bool ok = false;
+    ours("a resource create", [&] { ok = place(dev, hp, hf, d, st, cv, riid, pp, hr); });
+    return ok;
+}
 static HRESULT STDMETHODCALLTYPE hk_cr(ID3D12Device* dev, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf, const D3D12_RESOURCE_DESC* d,
                                        D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv, REFIID riid, void** pp) {
     return timed(CR, [&] {
         HRESULT hr;
-        return place(dev, hp, hf, d, st, cv, riid, pp, hr) ? hr : o_cr(dev, hp, hf, d, st, cv, riid, pp);
+        return place_safe(dev, hp, hf, d, st, cv, riid, pp, hr) ? hr : o_cr(dev, hp, hf, d, st, cv, riid, pp);
     });
 }
 static HRESULT STDMETHODCALLTYPE hk_cr1(ID3D12Device4* dev, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf, const D3D12_RESOURCE_DESC* d,
@@ -993,7 +1043,7 @@ static HRESULT STDMETHODCALLTYPE hk_cr1(ID3D12Device4* dev, const D3D12_HEAP_PRO
     return timed(CR1, [&] {
         HRESULT hr;
         if (ps && g_on && pp) no(W_SESSION);
-        return !ps && place(dev, hp, hf, d, st, cv, riid, pp, hr) ? hr : o_cr1(dev, hp, hf, d, st, cv, ps, riid, pp);
+        return !ps && place_safe(dev, hp, hf, d, st, cv, riid, pp, hr) ? hr : o_cr1(dev, hp, hf, d, st, cv, ps, riid, pp);
     });
 }
 static HRESULT STDMETHODCALLTYPE hk_cr2(ID3D12Device8* dev, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf, const D3D12_RESOURCE_DESC1* d1,
@@ -1003,7 +1053,7 @@ static HRESULT STDMETHODCALLTYPE hk_cr2(ID3D12Device8* dev, const D3D12_HEAP_PRO
         // D3D12_RESOURCE_DESC1 is D3D12_RESOURCE_DESC and then the sampler feedback mip region, only feedback textures set
         const bool plain = d1 && !d1->SamplerFeedbackMipRegion.Width && !d1->SamplerFeedbackMipRegion.Height && !d1->SamplerFeedbackMipRegion.Depth;
         if (ps && g_on && pp) no(W_SESSION);
-        return !ps && plain && place(dev, hp, hf, (const D3D12_RESOURCE_DESC*)d1, st, cv, riid, pp, hr) ? hr : o_cr2(dev, hp, hf, d1, st, cv, ps, riid, pp);
+        return !ps && plain && place_safe(dev, hp, hf, (const D3D12_RESOURCE_DESC*)d1, st, cv, riid, pp, hr) ? hr : o_cr2(dev, hp, hf, d1, st, cv, ps, riid, pp);
     });
 }
 static HRESULT STDMETHODCALLTYPE hk_cr3(ID3D12Device10* dev, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf, const D3D12_RESOURCE_DESC1* d,
@@ -1210,15 +1260,49 @@ struct OwnTime {
         return r;
     }
 };
+// work(once) calls once(k, p) at most once. A throw of ours before it: fallback() instead. Counts it left off stay off:
+// a heap stays pinned or resident, never evicted under a live range.
+template <class Call, class Work, class Fallback> static HRESULT res_shielded(const char* where, Call&& call, Work&& work, Fallback&& fallback) {
+    int ran = 0;  // 1 the runtime's call started, 2 it returned
+    HRESULT r = S_OK;
+    auto once = [&](UINT k, ID3D12Pageable* const* p) {
+        ran = 1, r = call(k, p), ran = 2;
+        return r;
+    };
+    try {
+        return work(once);
+    } catch (...) {
+        if (ran == 1) throw;
+        threw(where);
+    }
+    return ran ? r : fallback();
+}
+static bool is_placed(ID3D12Pageable* p) {
+    UINT size = 0;
+    return p && SUCCEEDED(p->GetPrivateData(kPlaced, &size, nullptr)) && size;
+}
+// Without allocating: each one but placed resources (a placed one's evict or priority is its heap's, shared), one call each.
+template <class G> static HRESULT each_unplaced(UINT n, ID3D12Pageable* const* o, G&& one) {
+    HRESULT hr = S_OK;
+    for (UINT i = 0; i < n; ++i)
+        if (!is_placed(o[i]))
+            if (const HRESULT e = one(i); FAILED(e)) hr = e;
+    return hr;
+}
 static HRESULT STDMETHODCALLTYPE hk_resident(ID3D12Device* dev, UINT n, ID3D12Pageable* const* o) {
     OwnTime ot;
     return timed(MAKE_RESIDENT, [&] {
-        return res_resident(n, o, false, nullptr, 0, [&](UINT k, ID3D12Pageable* const* p) { return ot.runtime([&] { return o_resident(dev, k, p); }); });
+        auto call = [&](UINT k, ID3D12Pageable* const* p) { return ot.runtime([&] { return o_resident(dev, k, p); }); };
+        return res_shielded("MakeResident", call, [&](auto& once) { return res_resident(n, o, false, nullptr, 0, once); }, [&] { return call(n, o); });
     });
 }
 static HRESULT STDMETHODCALLTYPE hk_evict(ID3D12Device* dev, UINT n, ID3D12Pageable* const* o) {
     OwnTime ot;
-    return timed(EVICT, [&] { return res_evict(n, o, [&](UINT k, ID3D12Pageable* const* p) { return ot.runtime([&] { return o_evict(dev, k, p); }); }); });
+    return timed(EVICT, [&] {
+        auto call = [&](UINT k, ID3D12Pageable* const* p) { return ot.runtime([&] { return o_evict(dev, k, p); }); };
+        return res_shielded("Evict", call, [&](auto& once) { return res_evict(n, o, once); },
+                            [&] { return o ? each_unplaced(n, o, [&](UINT i) { return call(1, &o[i]); }) : call(n, o); });
+    });
 }
 // 865: a placed resource's residency priority is its heap's, set by the heap, never by the resource (INVALID_CALL removes
 // the device): placed resources left out, with their priorities; none left of a non-empty call, S_OK.
@@ -1226,19 +1310,26 @@ static HRESULT STDMETHODCALLTYPE hk_priority(ID3D12Device1* dev, UINT n, ID3D12P
     if (!g_ever.load(std::memory_order_relaxed) || !o || !pr || !any_placed(n, o)) return o_priority(dev, n, o, pr);
     std::vector<ID3D12Pageable*> keep;
     std::vector<D3D12_RESIDENCY_PRIORITY> kp;
+    try {
+        keep.reserve(n), kp.reserve(n);
+    } catch (...) {
+        threw("SetResidencyPriority");
+        return each_unplaced(n, o, [&](UINT i) { return o_priority(dev, 1, &o[i], &pr[i]); });
+    }
     for (UINT i = 0; i < n; ++i)
-        if (UINT size = 0; !o[i] || FAILED(o[i]->GetPrivateData(kPlaced, &size, nullptr)) || !size) keep.push_back(o[i]), kp.push_back(pr[i]);
+        if (!is_placed(o[i])) keep.push_back(o[i]), kp.push_back(pr[i]);
     if (keep.size() == n) return o_priority(dev, n, o, pr);
     g_filtered.fetch_add(n - keep.size(), std::memory_order_relaxed);
     static std::atomic<bool> said;
-    if (!said.exchange(true)) logf("traversal: SetResidencyPriority named placed resources: left out (865)");
+    if (!said.exchange(true)) ours("SetResidencyPriority", [] { logf("traversal: SetResidencyPriority named placed resources: left out (865)"); });
     return keep.empty() ? S_OK : o_priority(dev, (UINT)keep.size(), keep.data(), kp.data());
 }
 static HRESULT STDMETHODCALLTYPE hk_enqueue(ID3D12Device3* dev, D3D12_RESIDENCY_FLAGS fl, UINT n, ID3D12Pageable* const* o, ID3D12Fence* f, UINT64 v) {
     OwnTime ot;
     return timed(ENQUEUE_RESIDENT, [&] {
         // never a CPU signal of the game's fence: always the runtime's call
-        return res_resident(n, o, true, f, v, [&](UINT k, ID3D12Pageable* const* p) { return ot.runtime([&] { return o_enqueue(dev, fl, k, p, f, v); }); });
+        auto call = [&](UINT k, ID3D12Pageable* const* p) { return ot.runtime([&] { return o_enqueue(dev, fl, k, p, f, v); }); };
+        return res_shielded("EnqueueMakeResident", call, [&](auto& once) { return res_resident(n, o, true, f, v, once); }, [&] { return call(n, o); });
     });
 }
 
@@ -1379,6 +1470,8 @@ struct Zeroer {
     std::vector<Pending> flight;  // copies sent, given back once the fence is at value
     bool failed = false;          // ranges to zero from then on stay in use: never handed out unzeroed
     ~Zeroer() {
+        // copies still in flight read src: also when the pool thread ends on a throw
+        if (f && !flight.empty() && f->GetCompletedValue() < value) f->SetEventOnCompletion(value, nullptr);
         for (IUnknown* u : {(IUnknown*)src, (IUnknown*)f, (IUnknown*)cl, (IUnknown*)ca, (IUnknown*)q})
             if (u) u->Release();
     }
@@ -1491,10 +1584,21 @@ static void idle_release() {
     }
 }
 
+static void pool_run();
+// A throw out of the pool's work ends the thread with nothing placed from then on: what is placed stays, its frees unreused.
 static void pool_main() {
+    try {
+        pool_run();
+    } catch (...) {
+        g_on = false;
+        threw("the traversal pool thread");
+        ours("the traversal pool thread", [] { logf("traversal: the pool thread stopped (no memory): nothing placed from now on"); });
+    }
+}
+static void pool_run() {
     ID3D12Device* dev = g_dev;
     struct Drop {
-        ~Drop() { retry_signals(true); }
+        ~Drop() { ours("the traversal pool thread", [] { retry_signals(true); }); }  // runs while unwinding too
     } drop_retries;  // at every return: a removal, a move
     IDXGIAdapter3* a = nullptr;
     if (IDXGIFactory4* f; SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&f)))) f->EnumAdapterByLuid(dev->GetAdapterLuid(), IID_PPV_ARGS(&a)), f->Release();
@@ -1611,7 +1715,7 @@ static std::string thread_name(DWORD tid) {
     if (auto it = names.find(tid); it != names.end()) return it->second;
     std::string s = std::to_string(tid);
     using PFN_Desc = HRESULT(WINAPI*)(HANDLE, PWSTR*);  // Windows 10 1607 and later
-    static auto desc = (PFN_Desc)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription");
+    const auto desc = (PFN_Desc)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription");
     if (HANDLE h = desc ? OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid) : nullptr) {
         PWSTR w = nullptr;
         if (SUCCEEDED(desc(h, &w)) && w && *w) s = utf8(w) + " " + s;

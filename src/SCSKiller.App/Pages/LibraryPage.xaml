@@ -86,6 +86,7 @@
                 </local:WrapPanel>
             </Grid>
             <InfoBar Severity="Error" IsOpen="{x:Bind Vm.HasError, Mode=OneWay}" Visibility="{x:Bind Vm.HasError, Mode=OneWay}" Message="{x:Bind Vm.Error, Mode=OneWay}" IsClosable="False" />
+            <InfoBar Severity="Warning" IsOpen="{x:Bind Vm.HasDeadLibraries, Mode=OneWay}" Visibility="{x:Bind Vm.HasDeadLibraries, Mode=OneWay}" Message="{x:Bind Vm.DeadLibraries, Mode=OneWay}" CloseButtonClick="OnCloseDeadLibraries" />
             <InfoBar Severity="Informational" IsOpen="{x:Bind Vm.HasGpuNotice, Mode=OneWay}" Visibility="{x:Bind Vm.HasGpuNotice, Mode=OneWay}"
                      Message="{x:Bind Vm.GpuNotice, Mode=OneWay}" CloseButtonClick="OnDismissGpuNotice" />
         </StackPanel>

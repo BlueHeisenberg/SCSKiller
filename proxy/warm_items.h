@@ -9,7 +9,8 @@ constexpr wchar_t kItemsFile[] = L"scskiller_items.bin";
 constexpr wchar_t kCarryFile[] = L"scskiller_carry.bin";
 constexpr uint64_t kItemsMagic = 0x31534D4554494B53;  // "SKITEMS1"
 struct ItemsHeader {
-    uint64_t magic, pid, first, n12, total;  // pid: the child's, so no earlier child's file is taken; the states of items [0, n12) follow, one byte each
+    uint64_t magic, pid, first, n12, total;  // pid: the child's, so no earlier child's file is taken; the states of items [0, n12) follow, one byte each,
+                                             // then one that is 1 while the process creates its front (scskiller_front.db)
 };
 // 0 not taken, 1 created, 2 failed, 3 unfinished (left for the retry), 4 not created (in flight at a removal or fault),
 // 5 skipped, 6 in flight

@@ -398,8 +398,10 @@ public static partial class D3DSCache
     {
         try
         {
+#if SCSK_TEST_HOOKS
             if (Environment.GetEnvironmentVariable("SCSKILLER_TEST_DISK_FREE") is { Length: > 0 } test)
                 return long.TryParse(File.ReadAllText(test).Trim(), out var n) ? n : null;
+#endif
             if (OperatingSystem.IsWindows()) return new DriveInfo(Volume(path)!).AvailableFreeSpace;
             // statvfs of the nearest folder that exists, links followed
             var dir = Path.GetFullPath(path);
@@ -1083,7 +1085,9 @@ public static partial class D3DSCache
     /// run's stand-in, 1 on, anything else off.</summary>
     public static bool CleanedAutomatically()
     {
+#if SCSK_TEST_HOOKS
         if (Environment.GetEnvironmentVariable("SCSKILLER_TEST_D3DSCACHE_CLEANUP") is { Length: > 0 } test) return test == "1";
+#endif
         if (!OperatingSystem.IsWindows()) return false;
         try
         {
@@ -1232,7 +1236,9 @@ public static partial class D3DSCache
     // at most 5 s so a stray value can't hold a fold
     static void TestPause()
     {
+#if SCSK_TEST_HOOKS
         if (int.TryParse(Environment.GetEnvironmentVariable("SCSKILLER_TEST_FOLD_PAUSE_MS"), out var ms) && ms > 0) Thread.Sleep(Math.Min(ms, 5000));
+#endif
     }
 
     /// <summary>Another handle on the file (the game's runtime, a warm): no exclusive open.</summary>

@@ -11,6 +11,17 @@ namespace SCSKiller.Core.Games;
 sealed partial class ProtonScript
 {
     readonly string _proton, _text, _all;
+    Func<bool>? _d3d8;
+
+    /// <summary>app.log, for a script line this doesn't know: each Proton's line once.</summary>
+    public static Action<string>? Log { get; set; }
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> Logged = new();
+
+    /// <summary>The settings a game uses only on one API: a line computed in a way this doesn't know holds only such a game.</summary>
+    static readonly Dictionary<string, (string Api, Func<ProtonScript, bool> Uses)> OneApi = new(StringComparer.Ordinal)
+    {
+        ["use_dxvk_d3d8"] = ("Direct3D 8", s => s._d3d8?.Invoke() ?? true),
+    };
 
     ProtonScript(string proton, string text, string all) => (_proton, _text, _all) = (proton, text, all);
 
@@ -41,9 +52,12 @@ sealed partial class ProtonScript
     /// config_info's name for it where that names the same folder otherwise. A compile's run computes Proton's defaults for
     /// the settings config_info records: its launcher drops the variables that change them. <paramref name="umu"/>: another
     /// launcher runs the game through umu, and a prefix it set up with no Steam folder runs with none. <paramref name="sandboxed"/>:
-    /// the run is in the launcher's Flatpak, which names its own Steam folder: config_info's is taken as it is.</summary>
-    public string? Refreshes(string compatData, string version, ref string steam, bool umu = false, bool sandboxed = false)
+    /// the run is in the launcher's Flatpak, which names its own Steam folder: config_info's is taken as it is.
+    /// <paramref name="d3d8"/>: whether the game may run on Direct3D 8 (null: it may), asked only for a use_dxvk_d3d8 the
+    /// script computes in a way this doesn't know.</summary>
+    public string? Refreshes(string compatData, string version, ref string steam, bool umu = false, bool sandboxed = false, Func<bool>? d3d8 = null)
     {
+        _d3d8 = d3d8;
         try { return Refresh(compatData, version, ref steam, umu, sandboxed); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return $"its prefix's files couldn't be read: {e.Message}"; }
     }
@@ -99,7 +113,7 @@ sealed partial class ProtonScript
         {
             if (i >= had.Length || i >= lines.Count) return "its prefix's config_info isn't what its Proton writes: start it once from Steam";
             var (source, value, kind) = lines[i];
-            if (had[i] == value || had[i] == "/run/host" + value) continue;
+            if (value == null || had[i] == value || had[i] == "/run/host" + value) continue;
             // umu run with no STEAM_COMPAT_CLIENT_INSTALL_PATH (Faugus): a compile's run names none either
             if (umu && kind == Kind.Steam && had[i].Length == 0 && steam.Length > 0)
             {
@@ -129,12 +143,13 @@ sealed partial class ProtonScript
     enum Kind { File, Steam, Setting }
 
     /// <summary>setup_prefix's prefix_info lines as a compile's run computes them, each with the script's text for it; null,
-    /// with that text in <paramref name="unknown"/>, for a line computed in a way this doesn't know.</summary>
-    List<(string Source, string Value, Kind Kind)>? PrefixInfo(string version, string steam, out string? unknown)
+    /// with that text in <paramref name="unknown"/>, for a line computed in a way this doesn't know. A null value: a setting of
+    /// one API (<see cref="OneApi"/>) computed in a way this doesn't know, which the game doesn't use.</summary>
+    List<(string Source, string? Value, Kind Kind)>? PrefixInfo(string version, string steam, out string? unknown)
     {
         unknown = "prefix_info";
         if (PrefixInfoAt().Match(_text) is not { Success: true } at) return null;
-        var lines = new List<(string, string, Kind)>();
+        var lines = new List<(string, string?, Kind)>();
         var element = new List<Token>();
         var depth = 0;
         foreach (var t in Tokens(_text, at.Index + at.Length))
@@ -145,12 +160,24 @@ sealed partial class ProtonScript
                 if (element.Count > 0)
                 {
                     var source = _text[element[0].Start..element[^1].End];
+                    var setting = element is [{ Text: "str" }, { Text: "(" }, { Kind: TokenKind.Name } name, { Text: ")" }] ? name.Text : null;
                     if (Value(element, version, steam) is not { } line)
                     {
-                        unknown = source;
-                        return null;
+                        (string Api, Func<ProtonScript, bool> Uses)? api = setting != null && OneApi.TryGetValue(setting, out var one) ? one : null;
+                        // a rerun this lets through can only flip that API's DLL in the prefix, which the game never loads
+                        var held = api is not { } only || only.Uses(this);
+                        if (setting != null) LogLine(setting, held ? "a compile waits until SCSKiller knows it" : $"only a {api!.Value.Api} game waits for it, and this game isn't one");
+                        if (held)
+                        {
+                            unknown = source;
+                            return null;
+                        }
+                        lines.Add((setting!, null, Kind.Setting));
+                        element.Clear();
+                        if (t.Text == ")") return lines;
+                        continue;
                     }
-                    lines.Add((element is [{ Text: "str" }, { Text: "(" }, { Kind: TokenKind.Name } name, { Text: ")" }] ? name.Text : source, line.Value, line.Kind));
+                    lines.Add((setting ?? source, line.Value, line.Kind));
                     element.Clear();
                 }
                 if (t.Text == ")") return lines;
@@ -192,7 +219,7 @@ sealed partial class ProtonScript
     }
 
     /// <summary>The settings config_info records, by their assignment's tokens, as a compile's run computes them: no wined3d,
-    /// no dxgi=b, no disablenvapi or forcenvapi, no dxvkd3d8 in its compatibility config or environment.</summary>
+    /// no dxgi=b, no disablenvapi or forcenvapi, no dxvkd3d8 or nod8vk in its compatibility config or environment.</summary>
     static readonly Dictionary<string, Func<ProtonScript, string?>> Settings = new(StringComparer.Ordinal)
     {
         ["\"wined3d\" in g_session . compat_config"] = _ => "False",
@@ -201,6 +228,7 @@ sealed partial class ProtonScript
         ["( ( \"disablenvapi\" not in g_session . compat_config or \"forcenvapi\" in g_session . compat_config ) and g_proton . host_pe_arch != \"aarch64-windows\" )"] =
             s => RuntimeInformation.OSArchitecture == Architecture.X64 ? s.Nvapi() : null,
         ["\"dxvkd3d8\" in g_session . compat_config"] = _ => "False",
+        ["not use_wined3d and \"nod8vk\" not in g_session . compat_config"] = _ => "True",
     };
 
     /// <summary>use_nvapi for a compile's run. Proton Experimental's and GE-Proton's init_session add disablenvapi when
@@ -217,6 +245,13 @@ sealed partial class ProtonScript
         var settings = Path.Combine(_proton, "user_settings.py");
         return File.Exists(settings) && SteamSource.Small(settings)?.Contains("NVAPI", StringComparison.Ordinal) != false ? null : "False";
     }
+
+    /// <summary>Tests: the value a compile's run gives the prefix_info element <paramref name="element"/> (str(name) or a name);
+    /// null when it can't be told.</summary>
+    internal string? Setting(string element) => Value([.. Tokens(element, 0).Where(t => t.Kind != TokenKind.Line)], "version", "/steam")?.Value;
+
+    /// <summary>Tests: the prefix_info text the script computes in a way this doesn't know, null when every line reads.</summary>
+    internal string? Unknown() => PrefixInfo("version", "/steam", out var unknown) == null ? unknown : null;
 
     static string Canonical(List<Token> tokens) =>
         string.Join(' ', tokens.Select(t => t.Kind == TokenKind.Str ? $"\"{t.Text}\"" : t.Text));
@@ -290,7 +325,21 @@ sealed partial class ProtonScript
     bool Names(string name) => _text.Contains(name, StringComparison.Ordinal);
 
     string Unread(string what) =>
-        $"SCSKiller can't tell whether its Proton in {_proton} would set its prefix up again: its script computes {what} in a way SCSKiller doesn't know";
+        $"SCSKiller can't tell whether its Proton in {_proton} would set its prefix up again: its script computes {Shown(what)} in a way SCSKiller doesn't know";
+
+    /// <summary>app.log names the assignment to <paramref name="name"/> the script has, once per Proton and line.</summary>
+    void LogLine(string name, string outcome)
+    {
+        var line = Assignment(name) is { Count: > 0 } rhs ? Shown(name + " = " + _text[rhs[0].Start..rhs[^1].End]) : Shown(name) + " (no assignment)";
+        if (Logged.TryAdd(_proton + "\n" + line + "\n" + outcome, 0)) Log?.Invoke($"its Proton in {_proton} computes a line SCSKiller doesn't know: {line}. {outcome}");
+    }
+
+    /// <summary>A script's text as a log or a reason shows it: control characters as spaces, runs of spaces as one, at most 200 characters.</summary>
+    internal static string Shown(string text)
+    {
+        var s = SpaceRuns().Replace(new string(text.Select(c => char.IsControl(c) ? ' ' : c).ToArray()), " ").Trim();
+        return s.Length <= 200 ? s : s[..200];
+    }
 
     /// <summary>Python's readline().strip() of the file; null when there is none.</summary>
     static string? FirstLine(string path) =>
@@ -414,4 +463,7 @@ sealed partial class ProtonScript
 
     [GeneratedRegex(@"\n[ \t]{0,4}def |\nclass ")]
     private static partial Regex NextDef();
+
+    [GeneratedRegex(@" {2,}")]
+    private static partial Regex SpaceRuns();
 }

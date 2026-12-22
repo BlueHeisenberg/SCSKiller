@@ -6,6 +6,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "wine_stub.h"
 
 // A folder on a local volume. Wine's GetVolumePathNameW fails on a \\?\unix\ path (ERROR_INVALID_NAME): under Wine that
 // is the Linux app's own folder, taken as local.
@@ -65,10 +66,12 @@ inline bool stamped_recorder_dir(const std::wstring& dir, std::wstring& out) {
 // in a game: an environment a launcher or another program passes down can't move where a game's admission reads. Set
 // there but unusable: "", never the real one.
 inline std::wstring recorder_dir(const std::wstring& dir) {
+#ifdef SCSK_TEST_HOOKS
     if (GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost")) {
         wchar_t v[MAX_PATH];
         if (DWORD n = GetEnvironmentVariableW(L"SCSKILLER_TEST_RECORDER_DIR", v, MAX_PATH)) return n < MAX_PATH ? v : L"";
     }
+#endif
     if (dir.empty()) return L"";
     std::wstring stamped;
     if (stamped_recorder_dir(dir, stamped)) return stamped;
@@ -123,8 +126,27 @@ inline std::wstring id_key(FILE_ID_INFO id, bool wine) {
     return key_hex(&id, sizeof id);
 }
 
-// Windows' ntdll never exports it (Vendors.Wine.Running).
-inline bool under_wine() { return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr; }
+inline bool under_wine() { return wine_ntdll(); }
+
+// rec holds recorder.key, by its attributes alone: the key is never opened here.
+inline bool key_in(const std::wstring& rec) {
+    const DWORD a = rec.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(long_path(rec + L"\\recorder.key").c_str());
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// recorder_dir's folder for <dir> as far as it can be had under the loader lock (kernel32 file and environment calls, nothing
+// that loads a DLL): %LOCALAPPDATA% is the environment's here. "" when there is none.
+inline std::wstring key_folder(const std::wstring& dir) {
+    std::wstring rec;
+    wchar_t v[MAX_PATH];
+#ifdef SCSK_TEST_HOOKS
+    if (const DWORD n = GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost") ? GetEnvironmentVariableW(L"SCSKILLER_TEST_RECORDER_DIR", v, MAX_PATH) : 0)
+        return n < MAX_PATH ? v : L"";
+#endif
+    if (!stamped_recorder_dir(dir, rec) && !under_wine())
+        if (const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", v, MAX_PATH); n && n < MAX_PATH) rec = std::wstring(v) + L"\\SCSKiller";
+    return rec;
+}
 
 // A file's or folder's key: SHA-1 in hex of its file identity (FILE_ID_INFO, 24 bytes: the same through any link, junction
 // or 8.3 name, where a packaged app's process names its exe by the package's WindowsApps link; id_key), else of its final
@@ -207,9 +229,13 @@ inline bool made_up_id(const FILE_ID_INFO& dir, const FILE_ID_INFO& exe) {
 // tests: a process exporting SCSKiller_WarmHost (selftest) with SCSKILLER_TEST_MADE_UP_ID set sees every folder's identity as
 // that game's process does, never a game
 inline bool test_made_up(FILE_ID_INFO& id) {
+#ifdef SCSK_TEST_HOOKS
     if (!GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost") || !GetEnvironmentVariableW(L"SCSKILLER_TEST_MADE_UP_ID", nullptr, 0)) return false;
     id = {0, {{6, 0, 0, 0, 0, 0, 0, 0, 6}}};
     return true;
+#else
+    return (void)id, false;
+#endif
 }
 
 // The folder's file_key as this process reads it (test_made_up's in tests).

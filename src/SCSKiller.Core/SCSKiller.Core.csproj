@@ -25,9 +25,7 @@
 
   <ItemGroup>
     <!-- CUE4Parse without game keys: build/cue4parse/build.ps1 -->
-    <PackageReference Include="SCSKiller.CUE4Parse" Version="1.2.2.202609-scsk.1" />
-    <!-- CUE4Parse pulls 9.0.0, which has GHSA-73j8-2gch-69rq -->
-    <PackageReference Include="Microsoft.Bcl.Memory" Version="10.0.12" />
+    <PackageReference Include="SCSKiller.CUE4Parse" Version="1.2.2.202612-scsk.1" />
     <!-- Ed25519 for the signed update feed (App/Updates.cs): the BCL has none; the same package the origin signs tokens with -->
     <PackageReference Include="NSec.Cryptography" Version="26.4.0" />
     <PackageReference Include="ValvePak" Version="6.0.0.182" />

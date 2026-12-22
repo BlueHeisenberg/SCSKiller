@@ -15,6 +15,7 @@ sealed class PlanBuilder
     readonly Recording? recording;
     readonly VendorCaps caps;
     bool Nvidia => caps.Profile.StartsWith("nvidia");
+    bool NvidiaForm => recording?.NvidiaForm ?? Nvidia;   // the root signatures' alone: what the driver takes stays Nvidia's
     readonly string outDir;
     readonly IProgress<string>? log;
     readonly CancellationToken ct;
@@ -38,6 +39,11 @@ sealed class PlanBuilder
     readonly RulesFile rules;
     readonly PlanRule rule;
     readonly uint maxSrvs; // the game's MAX_SRVS when its shaders need more than the rule's (0 = the rule's)
+    const int MinTableRoots = 20;   // recorded root signatures from which on they decide on NVIDIA's extension table
+    readonly Dictionary<string, bool> tables = [];   // a root signature -> whether it has NVIDIA's extension table
+    bool HasTable(string rs, byte[] blob) =>
+        tables.TryGetValue(rs, out var has) ? has : tables[rs] = RootSig.Parse(blob).Slots.Any(x => x is { Type: 1, Space: 1001 });
+
     bool nvExtension; // RootSig.NvExtensionEverywhere, confirmed by the recording's own root signatures or, without them, by a rule naming the game
 
     // the recording
@@ -56,6 +62,7 @@ sealed class PlanBuilder
     readonly Dictionary<string, HashSet<string>> settings = [];   // a recorded root signature without its samplers' parameters -> the sampler sets it comes with
     readonly Dictionary<string, byte[]> samplerSets = [];          // ...each by its hex
     List<string>? keptSets;   // the settings the plan compiles (Recording.Filtering), its own first; null: every one
+    int otherForm;   // of builtOk, those in the other vendor form
     int builtOk, builtN, ownOk, ownN; // own: recorded PSOs whose shaders carry a root signature, and those created with it
 
     // decided from the recording and the caps
@@ -93,6 +100,42 @@ sealed class PlanBuilder
 
     /// <summary>A step's count as it runs (<see cref="Planner.Steps"/>): what it counts, done, total (0 = not known yet).</summary>
     public Action<string, long, long>? Steps { get; init; }
+
+    /// <summary>The downloaded records a step of an earlier build threw on, each with why: this build reads none of them.</summary>
+    public Dictionary<string, string> LeftOut { get; init; } = [];
+    bool startOver;
+
+    /// <summary>LeftOut grew: the caller builds again.</summary>
+    internal sealed class StartOverException : Exception;
+
+    /// <summary>Runs a step over one record. A throw out of one only the downloads have adds it to <see cref="LeftOut"/>, and
+    /// <see cref="StartOver"/> drops this build whole, with whatever the step had done halfway. This PC's own records throw.</summary>
+    void Each(Rec r, Action<Rec> step)
+    {
+        try
+        {
+#if SCSK_TEST_HOOKS
+            if (HookedRecord(r)) throw new InvalidOperationException("test hook: this record's step throws");
+#endif
+            step(r);
+        }
+        catch (Exception e) when (Planner.DataFault(e) && recording?.OnlyDownloaded?.Invoke(r.Key) == true)
+        {
+            LeftOut.TryAdd(r.Key, $"{e.GetType().Name}: {e.Message}");
+            startOver = true;
+        }
+    }
+
+    void StartOver() { if (startOver) throw new StartOverException(); }
+
+#if SCSK_TEST_HOOKS
+    // SCSKILLER_TEST_PLAN_RECORD=<record key>: its per-record step throws, and a record naming no shader isn't dropped before it
+    static readonly string? TestRecord = Environment.GetEnvironmentVariable("SCSKILLER_TEST_PLAN_RECORD");
+    static bool HookedRecord(Rec r) => TestRecord is { Length: 40 } && r.Key == TestRecord;
+
+    // SCSKILLER_TEST_PLAN_THROW=<record key> (a plan whose recording has it), always or io (an IOException): thrown outside every per-record step
+    static readonly string? TestThrow = Environment.GetEnvironmentVariable("SCSKILLER_TEST_PLAN_THROW");
+#endif
 
     /// <param name="maximum">with a per-stage cache: also every stage set whose units the cover already has, on its first
     /// resolved state (every pre-linked pair, as a whole-pipeline plan has them); the units stay the same</param>
@@ -293,10 +336,18 @@ sealed class PlanBuilder
     void ReadRecording()
     {
         long read = 0;
+#if SCSK_TEST_HOOKS
+        if (TestThrow == "always") throw new InvalidOperationException("test hook: every plan throws");
+        if (TestThrow == "io") throw new IOException("test hook: the PC fails");
+#endif
         if (recording != null && File.Exists(recording.DbPath))   // a Steam-only recording (VulkanSources) has no db
             foreach (var r in recBlobs.Read(recording.DbPath))   // every record but 'B', which recBlobs keeps
             {
                 Steps?.Invoke("recording entries read", ++read, 0);
+#if SCSK_TEST_HOOKS
+                if (TestThrow is { Length: 40 } && r.Key == TestThrow) throw new InvalidOperationException("test hook: a plan with this record throws");
+#endif
+                if (LeftOut.Count > 0 && LeftOut.ContainsKey(r.Key)) continue;
                 if (r.Tag is 'G' or 'C' or 'S') recs.Add(r);
                 else if (!rayTracing && Planner.LeftOutWithoutRt(r)) continue;
                 else if (IsStateObject(r.Tag)) stateObjects.Add(r);
@@ -306,8 +357,15 @@ sealed class PlanBuilder
                     try { draws11.Add(ParseDraw11(r.Payload)); }
                     catch (Exception e) when (e is InvalidDataException or ArgumentException or OverflowException or IndexOutOfRangeException) { }   // a record from a newer proxy
             }
+#if SCSK_TEST_HOOKS
+        static bool NamesNoShader(Rec r) => PsoDb.NamesNoShader(r) && !HookedRecord(r);
+#endif
+        if (recs.RemoveAll(NamesNoShader) is > 0 and var noStages) log?.Report($"recorded: {noStages} pipelines naming no shader left out");
         // a root signature the readers can't follow (a shared recording's) goes with the records naming it, not the game
-        var named = recs.Select(r => Parse(r).Rs).Concat(stateObjects.SelectMany(r => ParseStateObject(r).RootSignatures)).ToHashSet();
+        var named = new HashSet<string>();
+        foreach (var r in recs) Each(r, x => named.Add(Parse(x).Rs));
+        foreach (var r in stateObjects) Each(r, x => named.UnionWith(ParseStateObject(x).RootSignatures));
+        StartOver();
         var bad = named.Where(h => recBlobs.TryGetValue(h, out var b) && !Carved.Dxbc.RootSignatureValid(b)).ToHashSet();
         if (bad.Count > 0)
         {
@@ -318,8 +376,28 @@ sealed class PlanBuilder
         // the game's own recorded root signatures decide: Returnal binds space 1001 in its ray tracing libraries only (0 of 9,652 raster ones carry it),
         // without them only a rule naming the game (Gears of War: E-Day) keeps it: the shader test alone also fires on games that bind it in ray tracing only
         var injecting = LayerInjects(game, engine);
+        bool Votes(Rec r, Pso p)
+        {
+            var votes = false;
+            Each(r, _ => votes = !layered.Contains(r.Key) && p.Stages.Values.All(bc.ContainsKey) && !Foreign(p));
+            return votes;
+        }
         bool Foreign(Pso p) => !injecting && recBlobs.TryGetValue(p.Rs, out var blob) && RenoDx(p.Rs, blob, Infos(p.Stages));
-        if (nvExtension) nvExtension = recs.Select(r => (r, p: Parse(r))).Where(x => !layered.Contains(x.r.Key) && x.p.Stages.Values.All(bc.ContainsKey) && !Foreign(x.p)).Select(x => x.p.Rs).Distinct()
+        if (caps.Profile.StartsWith("nvidia") && rule.RootSignature?.Stock is { NvExtension: true } stock)
+        {
+            // a root signature with the table though none of its shaders uses an NVIDIA extension: only a game that puts it in every one has it, and no AMD recording can
+            var voted = recs.Select(r => (r, p: Parse(r))).Where(x => Votes(x.r, x.p) && recBlobs.ContainsKey(x.p.Rs))
+                .Select(x => (x.p.Rs, Own: recording?.OnlyDownloaded?.Invoke(x.r.Key) != true, Used: Infos(x.p.Stages).Values.Any(s => (s.Counts.Flags & Unreal.ShaderContainer.UeFlags.NvIntrinsics) != 0))).ToHashSet();
+            int Roots(bool own, bool used, bool table) => voted.Where(x => (x.Own || !own) && x.Used == used && HasTable(x.Rs, recBlobs[x.Rs]) == table).Select(x => x.Rs).Distinct().Count();
+            var shown = Roots(own: false, used: false, table: true);
+            var ownWithout = Roots(own: true, used: false, table: false) >= MinTableRoots && Roots(own: true, used: false, table: true) == 0;
+            // the table on a shader that uses an extension shows this PC's own recording was made on NVIDIA: it goes before the shared ones
+            var proven = ownWithout && Roots(own: true, used: true, table: true) > 0;
+            nvExtension = !proven && (shown >= MinTableRoots || stock.NvExtensionEverywhere);
+            if (nvExtension != stock.NvExtensionEverywhere)
+                log?.Report(FormattableString.Invariant($"{game.Name}: the recording decides on NVIDIA's extension table: {(nvExtension ? "used" : "not used")}, {shown:N0} root signatures have it without a shader that needs it"));
+        }
+        else if (nvExtension) nvExtension = recs.Select(r => (r, p: Parse(r))).Where(x => Votes(x.r, x.p)).Select(x => x.p.Rs).Distinct()
                 .Select(h => recBlobs.TryGetValue(h, out var blob) ? blob : null).OfType<byte[]>().ToList() is { Count: > 0 } recorded
                 ? 2 * recorded.Count(blob => RootSig.Parse(blob).Slots.Any(x => x is { Type: 1, Space: 1001 })) > recorded.Count
                 : rule.RootSignature?.Stock?.NvExtensionEverywhere == true;
@@ -328,9 +406,22 @@ sealed class PlanBuilder
         foreach (var r in recs)
         {
             Steps?.Invoke("recorded pipelines checked", ++checkedRecs, recs.Count);
+            Each(r, Check);
+        }
+        StartOver();
+        // the rule's own, with NVIDIA's extension table where this plan has it not, or the other way round: a player on another vendor's GPU, or too few to decide on it
+        bool OtherTable(SortedDictionary<Stage, ShaderInfo> st, byte[] its, byte[] blob, bool nv)
+        {
+            if (rule.RootSignature?.Stock is not { NvExtension: true }) return false;
+            bool Fits(IReadOnlyDictionary<Stage, ShaderInfo> s, bool table) => new[] { true, false }.Any(t => RootSig.Serialize(RootSig.Build(rule, s, t, maxSrvs, table, nv), its).AsSpan().SequenceEqual(blob));
+            return Fits(st, !nvExtension)
+                || Fits(st.ToDictionary(x => x.Key, x => x.Value with { Counts = x.Value.Counts with { Flags = x.Value.Counts.Flags & ~Unreal.ShaderContainer.UeFlags.NvIntrinsics } }), false);
+        }
+        void Check(Rec r)
+        {
             var pso = Parse(r);
             // a layer's output (what the driver got, 'W'): replayed as recorded, never a template nor a rule check
-            if (layered.Contains(r.Key) || !pso.Stages.Values.All(bc.ContainsKey)) { have.Add(pso.Tuple); continue; } // not a library shader (e.g. an overlay's): no template
+            if (layered.Contains(r.Key) || !pso.Stages.Values.All(bc.ContainsKey)) { have.Add(pso.Tuple); return; } // not a library shader (e.g. an overlay's): no template
             var st = Infos(pso.Stages);
             if (pso.Stages.Values.Select(h => bc[h].RootSignature).FirstOrDefault(h => h != null) is { } own)
             {
@@ -345,7 +436,7 @@ sealed class PlanBuilder
                 foreach (var h in pso.Stages.Values)
                     if (recordedShaders.Add(h)) recordedFaces.Add(Face(bc[h]));
                 foreach (var p in pso.Stages.Values.Where(platOfSha.ContainsKey).Select(h => platOfSha[h].Split(" wave")[0])) plats[p] = plats.GetValueOrDefault(p) + 1;
-                continue;
+                return;
             }
             if (rsBlob != null && !addon)
             {
@@ -359,10 +450,12 @@ sealed class PlanBuilder
                 {
                     // a GPU without mesh shaders gets no mesh and amplification deny flags, and a shared recording mixes both
                     // (Townfall's: 9,426 of 23,937 recorded root signatures)
-                    if (RootSig.Serialize(RootSig.Build(rule, st, MeshTier(pso.Stages), maxSrvs, nvExtension, Nvidia), its).AsSpan().SequenceEqual(rsBlob)
-                        || MeshTier(pso.Stages) && RootSig.Serialize(RootSig.Build(rule, st, false, maxSrvs, nvExtension, Nvidia), its).AsSpan().SequenceEqual(rsBlob))
+                    var inForm = RootSig.Serialize(RootSig.Build(rule, st, MeshTier(pso.Stages), maxSrvs, nvExtension, NvidiaForm), its).AsSpan().SequenceEqual(rsBlob)
+                        || MeshTier(pso.Stages) && RootSig.Serialize(RootSig.Build(rule, st, false, maxSrvs, nvExtension, NvidiaForm), its).AsSpan().SequenceEqual(rsBlob);
+                    if (inForm || OtherTable(st, its, rsBlob, NvidiaForm) || recording?.NvidiaForm is { } form && RootSig.Serialize(RootSig.Build(rule, st, false, maxSrvs, nvExtension, !form), its).AsSpan().SequenceEqual(rsBlob))
                     {
                         builtOk++;
+                        if (!inForm) otherForm++;
                         ruleSamplers ??= its;
                     }
                     samplers ??= its;
@@ -394,7 +487,10 @@ sealed class PlanBuilder
         }
         if (unbuilt > 0) log?.Report($"recorded: the rule's rebuild of {unbuilt} root signatures doesn't serialize with their static samplers: counted as not rebuilt (they replay as recorded)");
         var views = new Dictionary<string, Dictionary<string, int>>();
-        foreach (var r in recs.Where(r => r.Tag is 'G' or 'S'))   // a 'G' has none
+        foreach (var r in recs.Where(r => r.Tag is 'G' or 'S')) Each(r, View);   // a 'G' has none
+        StartOver();
+        void View(Rec r)
+        {
             if (ParseState(r) is { } st)
                 foreach (var h in st.Stages.Values.Where(h => bc.TryGetValue(h, out var s) && s.ViewId))
                 {
@@ -402,6 +498,7 @@ sealed class PlanBuilder
                     var n = views.TryGetValue(h, out var c) ? c : views[h] = [];
                     n[k] = n.GetValueOrDefault(k) + 1;
                 }
+        }
         foreach (var (h, c) in views) recordedViews[h] = c.MaxBy(x => x.Value).Key is { Length: > 0 } k ? Convert.FromHexString(k) : null;
         void Add(string shape, (string, string, bool) t) { if (!templates.TryGetValue(shape, out var l)) templates[shape] = l = []; l.Add(t); }
     }
@@ -508,7 +605,7 @@ sealed class PlanBuilder
             if (nvs is { } n) log?.Report($"NVAPI: synthesized {what} PSOs get shader-extension slot {n.Slot} space {n.Space} (options {n.Options})");
         var ownOnly = embeddedRs > 0 && ownN == builtN; // every recorded PSO the rule was checked on carries its own: the rule plans nothing
         if (dx12) log?.Report($"{game.Name}: recorded: {recs.Count} PSOs{(stateObjects.Count > 0 ? $" + {stateObjects.Count} ray tracing state objects (replayed as recorded)" : "")}, platform {plat}; "
-            + (ownOnly ? "" : $"root sigs rebuilt from shader counts: {builtOk}/{builtN} exact -> " + (build ? "building" : ruleFallback ? "learned lookup, the rule for the rest" : "learned lookup")) + (maxSrvs > 0 ? $" (SRV tables of {maxSrvs}, not Unreal {engine.Version}'s {rule.RootSignature!.Stock?.MaxSrvs}: {(maxSrvs == 128 ? "the bindless fork's" : "its shaders bind more")})" : "")
+            + (ownOnly ? "" : $"root sigs rebuilt from shader counts: {builtOk}/{builtN} exact -> " + (build ? "building" : ruleFallback ? "learned lookup, the rule for the rest" : "learned lookup") + (otherForm > 0 ? $", {otherForm} of the exact ones in the other GPU vendor's form" : "")) + (maxSrvs > 0 ? $" (SRV tables of {maxSrvs}, not Unreal {engine.Version}'s {rule.RootSignature!.Stock?.MaxSrvs}: {(maxSrvs == 128 ? "the bindless fork's" : "its shaders bind more")})" : "")
             + (embeddedRs > 0 ? $"{(ownOnly ? "" : "; ")}{embeddedRs} shaders carry their own root signature{(ownN > 0 ? $", {ownOk}/{ownN} recorded PSOs created with it" : "")}" : "") + (synth ? ", synthesized templates allowed" : "")
             + (nvExtension ? "; NVIDIA extension table (u0 space 1001) in every root signature: its shaders bind it without Unreal's extension flag" : ""));
 
@@ -583,7 +680,7 @@ sealed class PlanBuilder
             fallbackSets++;
         }
         RootSig.Desc desc;
-        try { desc = RootSig.Build(rule, Infos(stages), MeshTier(stages), maxSrvs, nvExtension, Nvidia); }
+        try { desc = RootSig.Build(rule, Infos(stages), MeshTier(stages), maxSrvs, nvExtension, NvidiaForm); }
         catch (RootSig.SerializeException e) when (rule.RootSignature?.Re != null)   // a stage set another rule doesn't describe is a broken rule: no plan
         {
             unbuilt ??= e.Message;
@@ -666,7 +763,7 @@ sealed class PlanBuilder
 
     /// <summary>Compiles run through a copy of the game's layer, whose add-on injects into the rule's root signatures as into the game's.</summary>
     internal static bool LayerInjects(Game game, EngineInfo engine) =>
-        Games.ReShade.Detect(game, engine) is { Layered: true, ShaderMod.Kind: Games.AddonKind.LayoutInjecting };
+        Planner.FromFiles(() => Games.ReShade.Detect(game, engine)) is { Layered: true, ShaderMod.Kind: Games.AddonKind.LayoutInjecting };
 
     /// <summary>The share of a recording's root signatures the rule must rebuild exactly to plan, in a learned lookup, the stage
     /// sets the recording has none for: a guess that is right that often beats leaving them out. 0.5 until measured.</summary>
@@ -876,7 +973,8 @@ sealed class PlanBuilder
     void PerStage(UnitPolicy policy)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        var facts = ExactLayouts.Build(recs, recBlobs, policy, bc, budget.Tick);
+        var facts = ExactLayouts.Build(recs, recBlobs, policy, bc, budget.Tick, Each);
+        StartOver();
         var cover = UnitCover.Seeded(facts, h => bc.ContainsKey(h) || recBlobs.ContainsKey(h)); // a shared recording's PSO with a shader neither has doesn't replay
         var recorded = cover.Covered.ToHashSet();
 
@@ -1593,7 +1691,9 @@ sealed class PlanBuilder
         var rtRule = rules.RtFor(engine);
         if (rtRule?.Rt?.Select?.Contains("red3HitGroups") == true) { Red3HitGroups(libs.Count); return; }
         if (rtRule?.Rt?.Select?.Contains("soulsHitGroups") == true) { SoulsHitGroups(libs.Count); return; }
-        var learned = stateObjects.Select(RtCollections.Read).OfType<RtCollections.Recorded>().ToList();
+        var learned = new List<RtCollections.Recorded>();
+        foreach (var r in stateObjects) Each(r, x => { if (RtCollections.Read(x) is { } c) learned.Add(c); });
+        StartOver();
         // RenoDX's constants in a root signature (Foreign's PSOs): never a rule check, replayed as recorded (Phantom Blade Zero's
         // community entry: 7,749 of 17,545 collections, each a recorded one's local root signature plus b13 space 50)
         var renoDx = learned.RemoveAll(c => bc.TryGetValue(c.Library, out var lib) && new[] { c.Global, c.Local }.Any(h =>
@@ -1936,7 +2036,7 @@ sealed class PlanBuilder
                 stats.GetValueOrDefault("rs_uncovered"), rtLibs - rtUnbuilt, inlineOnly || engine.NoRtPipelines || !rayTracing ? 0 : rtLibs - rtCovered - rtUnbuilt,
                 StageSets: seen.Count + stats.GetValueOrDefault("reader_left_out") + stats.GetValueOrDefault("unread_library") + stats.GetValueOrDefault("cross_product") + unpaired - stats.GetValueOrDefault("rs_unserializable") - stats.GetValueOrDefault(ViShadingRate) - stats.GetValueOrDefault(PsRowsUnlinked) - stats.GetValueOrDefault(PsStencilRef), LeftOut: new[] { CryNoFormat, "reader_left_out", "unread_library", "no_rs", "no_template", "no_gs_template", "rs_uncovered", "own_rs_uncovered", "rs_unknown", "stream_output" }.Sum(stats.GetValueOrDefault),
                 MiddlewareSharedItems: packShared, RtStateObjects: replayable.Count, RtInline: rtInline,
-                RsRule: RootSig.RuleFor(engine)?.Id, BuiltOk: builtOk, BuiltN: builtN, D3D11Draws: items11.Count, Variants: synthCopies.Count + itemCopies.Count + replays.Count - pipelines,
+                RsRule: RootSig.RuleFor(engine)?.Id, BuiltOk: builtOk, BuiltN: builtN, OtherForm: otherForm > 0 ? otherForm : null, D3D11Draws: items11.Count, Variants: synthCopies.Count + itemCopies.Count + replays.Count - pipelines,
                 CacheBudgetLeftOut: cacheLeftOut, RecordedOnly: !pairs, MaxShaderModel: maxSm?.ToString(), RuleFallback: RuleFallback(builtOk, builtN) ? ruleFallback ? fallbackSets : 0 : null,
                 Unread: stats.GetValueOrDefault("unread_library"), UnreadLibraries: unread.Count + unread11),
             Path.Combine(outDir, "plan.bin"));
@@ -1969,7 +2069,7 @@ sealed class PlanBuilder
         return plan;
     }
 
-    bool MeshTier(SortedDictionary<int, string> stages) => platOfSha.GetValueOrDefault(stages.Values.First())?.Split(' ')[0] == "PCD3D_SM6"; // and its wave<N> platforms
+    bool MeshTier(SortedDictionary<int, string> stages) => stages.Values.FirstOrDefault() is { } h && platOfSha.GetValueOrDefault(h)?.Split(' ')[0] == "PCD3D_SM6"; // and its wave<N> platforms
     SortedDictionary<Stage, ShaderInfo> Infos(SortedDictionary<int, string> stages) => new(stages.ToDictionary(s => (Stage)s.Key, s => bc[s.Value]));
     string PsOut(SortedDictionary<int, string> stages) => stages.TryGetValue((int)Stage.Pixel, out var ps) ? Planner.Sig(bc[ps].Outputs, false) : "";
     (uint[], uint) Targets(SortedDictionary<int, string> stages) => stages.TryGetValue((int)Stage.Pixel, out var ps) ? Planner.Targets(bc[ps]) : ([], 0);

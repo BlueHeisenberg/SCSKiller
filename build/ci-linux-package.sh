@@ -16,8 +16,9 @@
 set -euo pipefail
 die() { echo "ci-linux-package: $*" >&2; exit 1; }
 
-# the SDK that builds the package, and the .NET runtime the package must carry
-sdk_version=10.0.403 runtime_version=10.0.14
+# the SDK that builds the package, and the .NET runtime the package must carry: publish.ps1 reads the runtime here for the
+# Windows package, build.yml's two setup-dotnet steps name the SDK too
+sdk_version=10.0.405 runtime_version=10.0.16
 # a folder per SDK: a second SDK beside the first would win global.json's roll-forward on every other branch
 dotnet_dir=${CI_LINUX_DOTNET:-/root/.dotnet-$sdk_version}
 lock=${CI_LINUX_LOCK:-/var/lock/scskiller-linux-build} lock_wait=${CI_LINUX_LOCK_WAIT:-3600}
@@ -43,6 +44,7 @@ if [[ -z $layer_only ]]; then
     export PATH=$dotnet_dir:$PATH DOTNET_ROOT=$dotnet_dir DOTNET=$dotnet_dir/dotnet
     got=$(cd "$src" && dotnet --version 2>&1) || true
     [[ $got == "$sdk_version" ]] || die "dotnet --version prints '$got', not $sdk_version ($dotnet_dir)"
+    echo "ci-linux-package: .NET SDK $got ($dotnet_dir)"
 fi
 
 if [[ -z ${CI_LINUX_LOCKED-} ]]; then

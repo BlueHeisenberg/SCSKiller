@@ -122,6 +122,108 @@ public sealed partial class ScsKiller
         return true;
     }
 
+    private static partial (Microsoft.Win32.SafeHandles.SafeFileHandle Pin, string Final)? PinFolder(string dir)
+    {
+        if (Vendors.Wine.Running) return null;   // Wine's sharing holds only within its server, and it unlinks by path
+        // no delete sharing, with an access that takes part in it (listing): while it's held nothing renames or replaces the
+        // folder, nor one above it
+        var h = Open(dir, 0x81 /* FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES */, 3 /* FILE_SHARE_READ | WRITE */, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */);
+        if (h == null) return null;
+        if (GameFiles.FinalPath(h) is not { } final)
+        {
+            h.Dispose();
+            throw new IOException($"{dir} can't be resolved");
+        }
+        return (h, final);
+    }
+
+    // FILE_ID_INFO: the volume serial and the 128-bit file id
+    private static partial string? PinnedId(Microsoft.Win32.SafeHandles.SafeFileHandle pin)
+    {
+        var id = new byte[24];
+        return GetFileInformationByHandleEx(pin, 0x12 /* FileIdInfo */, id, id.Length) ? Convert.ToHexString(id) : null;
+    }
+
+    private static partial byte[]? ReadPinned((Microsoft.Win32.SafeHandles.SafeFileHandle Pin, string Final) folder, string path, int max)
+    {
+        using var h = Open(path, 0x80000000 /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, 0);
+        if (h == null || !string.Equals(Path.GetDirectoryName(GameFiles.FinalPath(h)), folder.Final, StringComparison.Ordinal)) return null;
+        return ReadAll(h, max);
+    }
+
+    static byte[]? ReadAll(Microsoft.Win32.SafeHandles.SafeFileHandle h, int max)
+    {
+        var length = RandomAccess.GetLength(h);
+        if (length > max) return null;
+        var bytes = new byte[length];
+        for (int n, at = 0; at < bytes.Length; at += n)
+            if ((n = RandomAccess.Read(h, bytes.AsSpan(at), at)) == 0) return null;
+        return bytes;
+    }
+
+    private static partial void ReplacePinned((Microsoft.Win32.SafeHandles.SafeFileHandle Pin, string Final) folder, string name, byte[] was, byte[] text)
+    {
+        var path = Path.Combine(folder.Final, name);
+        // shared for delete alone: nothing writes it meanwhile, and the POSIX rename below may replace it while it's open
+        var old = Open(path, 0x00010000 /* DELETE */ | 0x80000000 /* GENERIC_READ */, 4 /* FILE_SHARE_DELETE */, 0) ?? throw new IOException($"{path} is gone");
+        using var temp = CreateFileW($"{path}.{Guid.NewGuid():N}", 0x40000000 /* GENERIC_WRITE */ | 0x00010000 /* DELETE */, 0, 0, 1 /* CREATE_NEW */, 0x00200000 /* FILE_FLAG_OPEN_REPARSE_POINT */, 0);
+        try
+        {
+            if (temp.IsInvalid) throw new IOException($"couldn't write beside {path}", Marshal.GetHRForLastWin32Error());
+            try
+            {
+                if (!string.Equals(Path.GetDirectoryName(GameFiles.FinalPath(old)), folder.Final, StringComparison.Ordinal) || ReadAll(old, 1 << 16) is not { } now || !now.AsSpan().SequenceEqual(was))
+                    throw new IOException($"{path} changed meanwhile: left as it is");
+                if (!string.Equals(Path.GetDirectoryName(GameFiles.FinalPath(temp)), folder.Final, StringComparison.Ordinal)) throw new IOException($"{path}'s temp file isn't in {folder.Final}");
+                RandomAccess.Write(temp, text, 0);
+                if (RenameOver(temp, path, 0x1 | 0x2 /* FILE_RENAME_FLAG_REPLACE_IF_EXISTS | POSIX_SEMANTICS */, ex: true)) return;
+                // a file system without POSIX renames (FAT32, exFAT) replaces only a file no handle holds
+                old.Dispose();
+                if (!RenameOver(temp, path, 1, ex: false)) throw new IOException($"couldn't replace {path}", Marshal.GetHRForLastWin32Error());
+            }
+            catch
+            {
+                byte delete = 1;
+                if (!temp.IsInvalid) SetFileInformationByHandle(temp, 4 /* FileDispositionInfo */, ref delete, 1);
+                throw;
+            }
+        }
+        finally { old.Dispose(); }
+    }
+
+    // FILE_RENAME_INFO: ReplaceIfExists (FileRenameInfo) or Flags (FileRenameInfoEx), no RootDirectory, the name's length in bytes, the name
+    static bool RenameOver(Microsoft.Win32.SafeHandles.SafeFileHandle h, string target, uint flags, bool ex)
+    {
+        target = target.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + target[2..] : @"\\?\" + target;
+        var info = new byte[2 * IntPtr.Size + 4 + (target.Length + 1) * 2];
+        BitConverter.TryWriteBytes(info.AsSpan(0, 4), flags);
+        BitConverter.TryWriteBytes(info.AsSpan(2 * IntPtr.Size), target.Length * 2);
+        System.Text.Encoding.Unicode.GetBytes(target, info.AsSpan(2 * IntPtr.Size + 4));
+        return SetFileInformationByHandle(h, ex ? 22 /* FileRenameInfoEx */ : 3 /* FileRenameInfo */, ref info[0], info.Length);
+    }
+
+    // a file or folder that is no reparse point and has one name; null when it isn't there
+    static Microsoft.Win32.SafeHandles.SafeFileHandle? Open(string path, uint access, uint share, uint flags)
+    {
+        var h = CreateFileW(path, access, share, 0, 3 /* OPEN_EXISTING */, flags | 0x00200000 /* FILE_FLAG_OPEN_REPARSE_POINT */, 0);
+        if (h.IsInvalid)
+        {
+            var (error, hr) = (Marshal.GetLastWin32Error(), Marshal.GetHRForLastWin32Error());
+            h.Dispose();
+            if (error is 2 or 3) return null;   // not there
+            throw new IOException($"couldn't open {path}", hr);
+        }
+        var (tag, standard) = (new byte[8], new byte[24]);
+        if (!GetFileInformationByHandleEx(h, 9 /* FileAttributeTagInfo */, tag, tag.Length) || !GetFileInformationByHandleEx(h, 1 /* FileStandardInfo */, standard, standard.Length)
+            || (BitConverter.ToUInt32(tag, 0) & 0x400) != 0   // any reparse point: a link's target may be outside the folder
+            || (flags & 0x02000000) == 0 && BitConverter.ToUInt32(standard, 16) != 1)   // a file's NumberOfLinks: a hard link's other name
+        {
+            h.Dispose();
+            throw new IOException($"{path} is a link: left as it is");
+        }
+        return h;
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle file, int infoClass, byte[] info, int size);
 

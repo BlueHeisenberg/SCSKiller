@@ -24,12 +24,13 @@ namespace SCSKiller.Core.Warming;
 /// <paramref name="Unsupported"/> (progress and done, the process's own): <see cref="WarmResult.Unsupported"/>.
 /// <paramref name="Known"/> (retry and done, counted like DriverSkipped): <see cref="WarmResult.Known"/>. <paramref name="Culprits"/>
 /// (retry, done and error): the record keys of the process's own items skipped for hanging or faulting the driver (--known-keys
-/// on this driver from then on).</summary>
+/// on this driver from then on). <paramref name="Front"/> (retry): the process ended while it created the recording's first
+/// pipelines (proxy.cpp g_front), before any item.</summary>
 public sealed record WarmEvent(string Event, long Done, long Total, long Failed, double Rate, double Seconds, bool Stopped, string? Message,
     long From = 0, int RtThreads = 0, long FailedItem = -1, string? Reason = null, IReadOnlyList<string>? Crashed = null, IReadOnlyList<long>? Isolate = null,
     string? Stage = null, int Workers = 0, int Threads = 0, long DriverSkipped = 0, IReadOnlyList<long>? Skip = null, long Invalid = 0,
     long Unsupported = 0, bool NoFlush = false, long Work = 0, long PassedOver = -1, long Cached = 0, long Known = 0, IReadOnlyList<string>? Culprits = null,
-    long PrivateMB = 0, long FreeMB = 0, long Unbuilt = 0, long Written = 0)
+    long PrivateMB = 0, long FreeMB = 0, long Unbuilt = 0, long Written = 0, bool Front = false)
 {
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -483,7 +484,13 @@ sealed class WarmRun : IWarmRun
     static readonly TimeSpan CacheSampleInterval = TimeSpan.FromSeconds(5), ReportEvery = TimeSpan.FromMilliseconds(250), OutputHeldAfter = TimeSpan.FromSeconds(30);
     // The proxy gives up on an item after 60 s (a state object 60 s + 250 ms per collection it links) and counts it skipped,
     // so a live D3D warm moves at least that often. ponytail: fixed, a state object linking over 2,000 collections may exceed it
+#if SCSK_TEST_HOOKS
     static readonly TimeSpan StalledAfter = TimeSpan.FromSeconds(int.TryParse(Environment.GetEnvironmentVariable("SCSKILLER_TEST_STALLED_S"), out var s) ? s : 600);
+    static readonly bool TestRestartAt = System.Environment.GetEnvironmentVariable("SCSKILLER_TEST_WARM_MEM_RESTART_AT") != null;
+#else
+    static readonly TimeSpan StalledAfter = TimeSpan.FromSeconds(600);
+    const bool TestRestartAt = false;
+#endif
     // Known state objects skipped in one compile before the retries lower the ray tracing threads too (a crash storm).
     const int MaxKnownSkips = 8;
     const string StuckVariable = "SCSKILLER_WARM_STUCK_S";
@@ -539,6 +546,8 @@ sealed class WarmRun : IWarmRun
         var stuckS = int.TryParse(env?.GetValueOrDefault(StuckVariable) ?? System.Environment.GetEnvironmentVariable(StuckVariable), out var s0) && s0 > 0 ? s0 : 60;
         long Whole(long done) => passes?.Overall(pass, done) ?? done;
         var processes = 0;
+        var (noFront, frontStops) = (false, 0);   // a process of this run ended in its front, or two stopped there to free memory
+        var withoutFront = false;   // ...and one ran without it since
         IWarmProcess Launch(long start, int rtThreads, List<long> skip, IReadOnlyList<long> isolate)
         {
             processes++;
@@ -555,6 +564,7 @@ sealed class WarmRun : IWarmRun
             if (o.MemoryMB > 0 && !o.Vulkan) { args.Add("--memory-restart"); args.Add(hardOnly ? "2" : "1"); }   // the D3D12 proxy's, the Linux Vulkan warmer takes no such option
             if (rtThreads > 0) { args.Add("--rt-threads"); args.Add(rtThreads.ToString()); }
             if (skip.Count > 0) { args.Add("--skip"); args.Add(string.Join(',', skip)); }
+            if (noFront) { args.Add("--front"); args.Add("0"); withoutFront = true; }
             if (stagePath != null) { args.Add("--stage-path"); args.Add(stagePath); }
             args.AddRange(extra ?? []);
             if (vendor.Caps.PackageKeyed && !o.Vulkan && Games.XboxSource.AppUserModelId(game) is { } app) { args.Add("--package"); args.Add(app); }
@@ -592,7 +602,11 @@ sealed class WarmRun : IWarmRun
                 IWarmProcess p;
                 lock (_lock) p = _p;
                 try { p.Kill(); }
-                finally { _host.Dispose(); }
+                finally   // a kill that failed leaves it running: only its exit says it's gone
+                {
+                    await p.Exited;
+                    _host.Dispose();
+                }
                 throw;
             }
         });
@@ -703,8 +717,9 @@ sealed class WarmRun : IWarmRun
                     }
                     continue;
                 }
+                if (done is { Event: "retry", Front: true }) noFront |= done.Reason != "memory" || ++frontStops > 1;
                 var am = Array.IndexOf(extra ?? [], "--aftermath");
-                if (am >= 0 && !_stopping && _ended == null && (error != null || done is { Event: "retry", Reason: "died", Isolate: null, Skip: null }) && (last?.Done ?? from) <= from)
+                if (am >= 0 && !_stopping && _ended == null && (error != null || done is { Event: "retry", Reason: "died", Isolate: null, Skip: null, Front: false }) && (last?.Done ?? from) <= from)
                 {
                     log?.Report($"{game.Name}: the compile stopped while starting NVIDIA Aftermath ({error ?? "the warm process died"}): compiling without it");
                     lock (_lock)
@@ -719,6 +734,19 @@ sealed class WarmRun : IWarmRun
                 }
                 if (done is not { Event: "retry" } r || error != null) break;
                 (carried, carriedSkips, carriedKnown, lastCarried) = (carried + r.Failed, carriedSkips + r.DriverSkipped, carriedKnown + r.Known, true);
+                // no item was tried: nothing is blamed and no bound counts it, as it can't happen twice. A memory stop goes the usual way
+                if (r.Front && r.Reason != "memory")
+                {
+                    (passed, passedOver) = (passed + r.From - from, passedOver + Math.Max(0, r.PassedOver));
+                    log?.Report(FormattableString.Invariant($"{game.Name}: compile: its process ended creating the recording's first pipelines ({r.Reason}), going on from item {Whole(r.From):N0} without them, so the driver may not find what this compile creates from here on"));
+                    lock (_lock)
+                    {
+                        if (_stopping) break;
+                        (n, one) = (n - 1, single);
+                        _p = Launch(r.From, rt, skip, r.Isolate ?? []);
+                    }
+                    continue;
+                }
                 var skipped = skip.Count;
                 if (r.FailedItem >= 0) skip.Add(r.FailedItem);
                 skip.AddRange(r.Skip ?? []);
@@ -779,7 +807,7 @@ sealed class WarmRun : IWarmRun
                             + (stuck ? $", item {Whole(r.From):N0} skipped for this compile: it made no progress on one thread either" : one ? ", the next process on one thread" : "")
                             + (aloneFirst ? $", the {r.Isolate!.Count:N0} pipelines in flight first, each alone" : "")
                             + (little && !hardOnly ? $", the next process on {band} workers for its first 1,000 items" : "")
-                            + (hardOnly && System.Environment.GetEnvironmentVariable("SCSKILLER_TEST_WARM_MEM_RESTART_AT") == null ? ", the next restart only at 60% of RAM" : ""));   // the hook restarts whatever the bound (proxy.cpp)
+                            + (hardOnly && !TestRestartAt ? ", the next restart only at 60% of RAM" : ""));   // the hook restarts whatever the bound (proxy.cpp)
                     }
                     note = removed ? (r.Reason == "died" ? "continuing after the compile process stopped" : "recovering from a GPU driver crash") + (crashed.Count > 0 ? $", {crashed.Count:N0} skipped so far" : "")
                         : hung ? "retrying the pipelines that hung the GPU driver, each alone"
@@ -847,7 +875,7 @@ sealed class WarmRun : IWarmRun
                 AftermathDropped: dropped, CacheKeysAdded: added.Count > 0 ? added : null, Full: outcome == WarmOutcome.Completed ? full : null,
                 Invalid: last?.Invalid ?? 0, Unsupported: last?.Unsupported ?? 0, D3DSCacheNoFlush: done is { Event: "done", NoFlush: true }, Cached: cached,
                 Known: Math.Min(known, skips), Culprits: culprits.Count > 0 ? culprits : null, Unnamed: unnamed || _ended != null || unclean, Unclean: (unclean && _ended == null || _ended == Warmer.StalledError) && !_stopping, DiedAt: diedAt, DiedUnnamed: unnamed,   // each Linux Vulkan process replays the whole archive: the last one's count is the run's
-                Stderr: outcome == WarmOutcome.Failed && !stderr.IsEmpty ? [.. stderr.TakeLast(20)] : null);
+                Stderr: outcome == WarmOutcome.Failed && !stderr.IsEmpty ? [.. stderr.TakeLast(20)] : null, WithoutFront: withoutFront);
         }
     }
 
@@ -869,7 +897,7 @@ sealed class WarmRun : IWarmRun
                     HandleInheritability.None, leaveOpen: true);
                 using var v = map.CreateViewAccessor(0, file.Length, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
                 var (magic, first, n12) = (v.ReadUInt64(0), v.ReadInt64(16), v.ReadInt64(24));
-                if (magic != 0x31534D4554494B53 || first != start || n12 < first || file.Length != header + n12) continue;
+                if (magic != 0x31534D4554494B53 || first != start || n12 < first || file.Length < header + n12) continue;   // the front's byte follows the states
                 long from = first, failed = 0, skipped = 0;
                 var notCreated = new List<long>();
                 for (byte s; from < n12 && (s = v.ReadByte(header + from)) is 1 or 2 or 5; from++)
@@ -1168,23 +1196,31 @@ static partial class ProcessTree
 
 /// <summary>Finds the native binaries (scskiller_warm.exe, the proxy d3d12.dll): next to the app (native\ first),
 /// else, for dev builds, the nearest proxy\build\Release above the app folder. Off Windows, where nothing builds them, a
-/// dev box names their folder first in SCSKILLER_NATIVE_DIR.</summary>
+/// dev box names their folder first in SCSKILLER_NATIVE_DIR, never in a release build.</summary>
 public static class NativeTools
 {
+#if SCSK_TEST_HOOKS
     public const string DirVariable = "SCSKILLER_NATIVE_DIR";
+#endif
 
     public static string? Find(string fileName)
     {
+#if SCSK_TEST_HOOKS
         if (!OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable(DirVariable) is { Length: > 0 } dev && Path.Combine(dev, fileName) is var built && File.Exists(built))
             return Path.GetFullPath(built);
-        var app = AppContext.BaseDirectory;   // the published CLI lives in cli\ next to the app's native\
-        foreach (var p in new[] { Path.Combine(app, "native", fileName), Path.Combine(app, fileName), Path.GetFullPath(Path.Combine(app, "..", "native", fileName)) })
+#endif
+        var app = AppContext.BaseDirectory;
+        // the published CLI lives in cli\ beside the app's SCSKiller.exe and native\: no other process looks above its own folder
+        var cli = OperatingSystem.IsWindows() && AppStore.InCliFolder(app) && File.Exists(Path.Combine(app, "..", "SCSKiller.exe"));
+        foreach (var p in new[] { Path.Combine(app, "native", fileName), Path.Combine(app, fileName) }.Concat(cli ? new[] { Path.GetFullPath(Path.Combine(app, "..", "native", fileName)) } : Array.Empty<string>()))
             if (File.Exists(p)) return p;
+#if SCSK_TEST_HOOKS
         for (var d = new DirectoryInfo(app); d != null; d = d.Parent)
         {
             var p = Path.Combine(d.FullName, "proxy", "build", "Release", fileName);
             if (File.Exists(p)) return p;
         }
+#endif
         return null;
     }
 }

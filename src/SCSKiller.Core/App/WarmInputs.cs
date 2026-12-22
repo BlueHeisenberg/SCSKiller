@@ -47,14 +47,17 @@ public static class WarmInputs
             var blobs = new HashSet<string>();
             // NVIDIA keys on the NVAPI state a record is created with (selftest nvext). The replay's: the last 'N' per record
             // in the recordings' union, which drops an 'N' an earlier recording has and one about a PSO or state object the first has an 'N' for
-            // (Community.Union, proxy.cpp g_nvext), then the union's option fixes, as Planner.Materialize writes them
+            // (Community.Union, proxy.cpp g_nvext), with the slots that count (ThreadSlots), then the union's option fixes, as Planner.Materialize writes them
             var nv = new Dictionary<string, NvState>();
             var union = new HashSet<string>();
             if (nvidia)
             {
                 var own = recordings.Count > 0 && File.Exists(recordings[0]) ? Community.OwnNv(PsoDb.Read(recordings[0])) : [];
-                var recs = recordings.Where(File.Exists).SelectMany((f, i) => PsoDb.Read(f).Where(r => i == 0 || !(Community.NvTarget(r) is { } t && own.Contains(t))))
-                    .Where(r => r.Tag != 'B' && (r.Tag != 'N' || union.Add(r.Key))).ToList();
+                var slots = recordings.Count > 0 ? ThreadSlots.Of(recordings[0], [.. recordings.Skip(1)], nvidia) : null;
+                bool Fresh(Rec r) => r.Tag != 'B' && (r.Tag != 'N' || union.Add(r.Key));
+                IEnumerable<Rec> Mine(string f) => PsoDb.Read(f).Where(Fresh);
+                IEnumerable<Rec> Theirs(string f) => PsoDb.Read(f).Where(r => !(Community.NvTarget(r) is { } t && own.Contains(t))).Select(Community.KnownOptions).Where(Fresh);
+                var recs = recordings.Where(File.Exists).SelectMany(f => f == recordings[0] ? slots?.Own(Mine(f)) ?? Mine(f) : slots?.Shared(Theirs(f)) ?? Theirs(f)).ToList();
                 foreach (var r in recs.Concat(RtCollections.OptionFixes(recs)))
                     if (r.Tag == 'N' && r.Payload.Length == NvState.Size) { var n = NvState.Parse(r); nv[n.Target] = n; }
             }
@@ -74,7 +77,7 @@ public static class WarmInputs
             foreach (var db in recordings.Where(File.Exists))
                 foreach (var r in PsoDb.Read(db))
                     if (r.Tag == 'B') { if (r.Payload.Length >= 20) blobs.Add(Hex(r.Payload.AsSpan(0, 20))); }
-                    else if (r.Tag is not ('N' or 'L' or 'W') && (rayTracing || !Planner.LeftOutWithoutRt(r)) && !(d3d11Only && Planner.LeftOutOnD3D11(r)) && seen.Add(r.Key))
+                    else if (r.Tag is not ('N' or 'L' or 'W') && (rayTracing || !Planner.LeftOutWithoutRt(r)) && !(d3d11Only && Planner.LeftOutOnD3D11(r)) && !NamesNoShader(r) && seen.Add(r.Key))
                     {
                         if (!nvidia && IsStateObject(r.Tag) && (HasLaunchAlias(r) || Depends(r).Any(launch.Contains)))
                         {
@@ -110,7 +113,7 @@ public static class WarmInputs
         }
     }
 
-    static string StateOf(Dictionary<string, NvState> nv, Rec r) => nv.TryGetValue(r.Key, out var n) && !n.Bare ? $"{n.Slot},{n.Space},{n.Options}" : "none";
+    static string StateOf(Dictionary<string, NvState> nv, Rec r) => nv.TryGetValue(r.Key, out var last) && last.AsSet is var n && !n.Bare ? $"{n.Slot},{n.Space},{n.Options}" : "none";
 
     static string Unit(int stage, string shader, string rs, string state) => Hex(SHA1.HashData(System.Text.Encoding.UTF8.GetBytes($"stage{stage}|{shader}|{rs}|{state}")));
 
@@ -210,6 +213,14 @@ public static class WarmInputs
 
     /// <summary>The keys of the records an input stands for: a state object identity's or a stage's records, else its own key.</summary>
     public static IEnumerable<string> Records(string input) => input.Contains('|') ? input.Split('~')[0].Split('|').Skip(1) : [Key(input)];
+
+    /// <summary><paramref name="keys"/> (a key file's) with the key of each of <paramref name="body"/>'s pipelines that they hold
+    /// by one it had for the same state, as key files from earlier versions do.</summary>
+    public static IReadOnlySet<string>? WithEarlier(IReadOnlySet<string>? keys, IReadOnlyList<Rec> body)
+    {
+        if (keys == null || NvState.EarlierKeys(body, keys) is not { Count: > 0 } earlier) return keys;
+        return Planner.PlanInputs(body).Select(x => x.Key).Where(earlier.ContainsKey).Concat(keys).ToHashSet();
+    }
 
     /// <summary>The planned pipelines that have a recorded stage (NVIDIA): a warm that compiled one compiled the stage.</summary>
     public static IEnumerable<string> CompiledBy(string input) => input.Split('~').Skip(1);

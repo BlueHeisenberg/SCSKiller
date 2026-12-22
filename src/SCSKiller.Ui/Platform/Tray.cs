@@ -19,6 +19,9 @@ public partial class App
     /// AMD writes during the run: only the in-flight items are lost. The tray's Quit waits instead.</summary>
     static readonly TimeSpan SessionEndWait = TimeSpan.FromSeconds(10);
 
+    // the updater would be ended with the session, halfway through replacing the app
+    const string SessionEnded = "the session ended, or a signal ended SCSKiller.";
+
     static Tray? tray;
     static readonly QuitFlow quit = new();
 
@@ -65,6 +68,7 @@ public partial class App
             Flush = async () =>
             {
                 SetExitReason("quit signal");
+                Updater.Waits(SessionEnded);
                 if (core is ScsKiller { Log: AppLog log }) await log.FlushAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
             },
             End = () =>
@@ -126,6 +130,7 @@ public partial class App
     static void SessionEnd(nint hwnd)
     {
         QuitFlow.WaitStopped(Host.Core, SessionEndWait);
+        Updater.Waits(SessionEnded);
         if (Host.Core is ScsKiller { Log: AppLog log }) log.FlushAsync(TimeSpan.FromSeconds(1)).Wait();
         if (OperatingSystem.IsWindows()) ShutdownBlockReasonDestroy(hwnd);
     }

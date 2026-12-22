@@ -102,7 +102,7 @@ public sealed class EaSource(IEnumerable<string>? installDirs = null, Func<strin
                 try
                 {
                     using var key = root!.OpenSubKey(sub);
-                    if (key?.GetValue("InstallLocation") is string { Length: > 0 } at && Directory.Exists(at)) dirs.Add(at);
+                    if (key?.GetValue("InstallLocation") is string { Length: > 0 } at && leftOut?.Invoke(at) != true && Directory.Exists(at)) dirs.Add(at);
                 }
                 catch (Exception e) when (e is not OperationCanceledException) { GameFiles.Skip("EA app", sub, e); }
         }

@@ -25,6 +25,8 @@ public static partial class GameFiles
         return h.IsInvalid ? null : FinalPath(h);
     }
 
+    internal static partial IReadOnlyList<(string Name, bool MayLink, bool Folder)> Entries(string dir, bool first) => Listed(dir, first);
+
     public static partial (byte[]? Id, string? Final)? Identity(string path)
     {
         using var h = CreateFileW(path, 0x80 /* FILE_READ_ATTRIBUTES */, 7, 0, 3, 0x02000000, 0);

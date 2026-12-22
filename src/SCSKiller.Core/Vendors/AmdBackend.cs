@@ -20,7 +20,7 @@ public sealed class AmdBackend : IGpuVendorBackend, IRefreshableGpu
 {
     const string DisplayClass = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
 
-    readonly Func<string, (string? Adrenalin, string? DriverStore)> _registry;
+    readonly Func<GpuInfo, (string? Adrenalin, string? DriverStore)> _registry;
     string? _umd, _read;   // DXGI's version and the version read at the last complete read
     bool _hadAdrenalin, _hadStore;   // the registry values that read found
     string? _adrenalin;              // the last release the registry gave
@@ -28,9 +28,9 @@ public sealed class AmdBackend : IGpuVendorBackend, IRefreshableGpu
     /// <summary>The form without the registry's store version: the release, if known, and DXGI's version.</summary>
     public string FallbackVersion(string umd) => FormatVersion(_adrenalin, umd);
 
-    public AmdBackend(GpuInfo dxgi) : this(dxgi, DriverVersions) { }
+    public AmdBackend(GpuInfo dxgi) : this(dxgi, a => DriverVersions(a.Name, a.DriverVersion)) { }
 
-    internal AmdBackend(GpuInfo dxgi, Func<string, (string? Adrenalin, string? DriverStore)> registry)
+    internal AmdBackend(GpuInfo dxgi, Func<GpuInfo, (string? Adrenalin, string? DriverStore)> registry)
     {
         (_registry, Gpu) = (registry, dxgi);
         Refresh(dxgi);
@@ -45,7 +45,7 @@ public sealed class AmdBackend : IGpuVendorBackend, IRefreshableGpu
     /// </list></summary>
     public bool Refresh(GpuInfo adapter)
     {
-        var (adrenalin, store) = _registry(adapter.Name);
+        var (adrenalin, store) = _registry(adapter);
         _adrenalin = adrenalin ?? _adrenalin;
         if (_read != null && ((_hadAdrenalin && adrenalin == null) || (_hadStore && store == null)))
         {
@@ -107,13 +107,18 @@ public sealed class AmdBackend : IGpuVendorBackend, IRefreshableGpu
 
     /// <summary>The Adrenalin release ("26.8.1") and driver store version ("32.0.31041.1004") of the AMD display adapter
     /// named <paramref name="adapterName"/> (DXGI description = the class key's DriverDesc; the first AMD adapter if none
-    /// matches); null for what isn't found.</summary>
-    public static (string? Adrenalin, string? DriverStore) DriverVersions(string adapterName)
+    /// matches); null for what isn't found. <paramref name="umd"/>: DXGI's user-mode version, which picks the adapter's own
+    /// subkey over one left behind by an earlier install under the same name.</summary>
+    public static (string? Adrenalin, string? DriverStore) DriverVersions(string adapterName, string? umd = null) =>
+        DriverVersions(OpenDisplayClass, adapterName, umd);
+
+    internal static (string? Adrenalin, string? DriverStore) DriverVersions(Func<RegistryKey?> displayClass, string adapterName, string? umd)
     {
         string? release = null, store = null;
         try
         {
-            using (var best = AdapterKey(adapterName))
+            using (var cls = displayClass())
+            using (var best = AdapterKey(cls, adapterName, umd))
             {
                 store = (best?.GetValue("DriverVersion") as string)?.Trim() is { Length: > 0 } d ? d : null;
                 if (best?.GetValue("RadeonSoftwareVersion") is string { Length: > 0 } v) return (v.Trim(), store);
@@ -130,22 +135,37 @@ public sealed class AmdBackend : IGpuVendorBackend, IRefreshableGpu
         return (release?.Split('-')[0] is { Length: > 0 } r ? r.Trim() : null, store);
     }
 
-    /// <summary>The class key's subkey of the AMD adapter whose DriverDesc is <paramref name="adapterName"/>, else of the first AMD
-    /// adapter; null when none. SCSKILLER_TEST_DISPLAY_CLASS: a test run's stand-in for the class key, an HKCU subkey.</summary>
-    static RegistryKey? AdapterKey(string adapterName)
+    /// <summary>SCSKILLER_TEST_DISPLAY_CLASS: a test run's stand-in for the class key, an HKCU subkey.</summary>
+#if SCSK_TEST_HOOKS
+    static RegistryKey? OpenDisplayClass() => Environment.GetEnvironmentVariable("SCSKILLER_TEST_DISPLAY_CLASS") is { Length: > 0 } test
+        ? Registry.CurrentUser.OpenSubKey(test) : Registry.LocalMachine.OpenSubKey(DisplayClass);
+#else
+    static RegistryKey? OpenDisplayClass() => Registry.LocalMachine.OpenSubKey(DisplayClass);
+#endif
+
+    /// <summary>The class key's subkey of the AMD adapter whose DriverDesc is <paramref name="adapterName"/> and whose
+    /// DriverVersion is <paramref name="umd"/>, else the first one with that DriverDesc, else the first AMD adapter's; null
+    /// when none. Windows keeps subkeys no device owns any more, with their old versions.</summary>
+    static RegistryKey? AdapterKey(RegistryKey? cls, string adapterName, string? umd)
     {
-        using var cls = Environment.GetEnvironmentVariable("SCSKILLER_TEST_DISPLAY_CLASS") is { Length: > 0 } test
-            ? Registry.CurrentUser.OpenSubKey(test) : Registry.LocalMachine.OpenSubKey(DisplayClass);
         RegistryKey? best = null;
+        int bestRank = 0;   // 1 AMD, 2 named, 3 named with DXGI's version
         foreach (var name in cls?.GetSubKeyNames() ?? [])
         {
             if (name.Length != 4 || !name.All(char.IsAsciiDigit)) continue;   // 0000, 0001, ... ("Properties" is locked)
             RegistryKey? k;
             try { k = cls!.OpenSubKey(name); } catch (System.Security.SecurityException) { continue; }
             if (k == null) continue;
-            bool amd = (k.GetValue("MatchingDeviceId") as string)?.Contains("VEN_1002", StringComparison.OrdinalIgnoreCase) == true;
-            bool named = string.Equals((k.GetValue("DriverDesc") as string)?.Trim(), adapterName.Trim(), StringComparison.OrdinalIgnoreCase);
-            if (amd && (named || best == null)) { best?.Dispose(); best = k; if (named) break; }
+            int rank;
+            try
+            {
+                bool amd = (k.GetValue("MatchingDeviceId") as string)?.Contains("VEN_1002", StringComparison.OrdinalIgnoreCase) == true;
+                bool named = string.Equals((k.GetValue("DriverDesc") as string)?.Trim(), adapterName.Trim(), StringComparison.OrdinalIgnoreCase);
+                rank = !amd ? 0 : !named ? 1
+                    : umd is { Length: > 0 } && string.Equals((k.GetValue("DriverVersion") as string)?.Trim(), umd, StringComparison.OrdinalIgnoreCase) ? 3 : 2;
+            }
+            catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { rank = 0; }
+            if (rank > bestRank) { best?.Dispose(); (best, bestRank) = (k, rank); if (rank == 3 || (rank == 2 && umd is not { Length: > 0 })) break; }
             else k.Dispose();
         }
         return best;
@@ -159,7 +179,8 @@ public sealed class AmdBackend : IGpuVendorBackend, IRefreshableGpu
     {
         try
         {
-            using var k = AdapterKey(adapterName);
+            using var cls = OpenDisplayClass();
+            using var k = AdapterKey(cls, adapterName, null);
             using var umd = k?.OpenSubKey("UMD");
             return umd?.GetValue("ShaderCache") switch
             {

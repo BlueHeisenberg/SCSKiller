@@ -412,7 +412,7 @@ public sealed partial class ScsKiller
     void InstallVulkan(Game g, GameRecord rec, string manifest)
     {
         if (_removedFromAll) throw new RemovedFromAllException();
-        if (!RecorderInstallAllowed(Store.DataDir, AppStore.Moved, Environment.GetEnvironmentVariable("SCSKILLER_TEST_RECORDER")))
+        if (!RecorderInstallAllowed(Store.DataDir, AppStore.Moved, TestRecorder))
             throw new InvalidOperationException(MovedDataRefusal);
         RefuseAntiCheat(g, rec);
         if (!GameFolderWrite(g)) throw new InvalidOperationException($"{g.Name} is running");
@@ -573,6 +573,7 @@ public sealed partial class ScsKiller
                         continue;
                     }
                     var dir = rec.RecorderExe is { } exe ? Path.GetDirectoryName(exe) : null;
+                    if (SteamManifests.Silent(dir)) continue;
                     if (dir == null || !Directory.Exists(dir))
                     {
                         var why = dir == null ? "its record names no game folder" : Gone(dir) ? $"its game folder {dir} is gone" : $"its game folder {dir} can't be reached";
@@ -594,7 +595,7 @@ public sealed partial class ScsKiller
         foreach (var g in check)
             try
             {
-                if (VacCheck(g)) TakeOutNow(g, "VAC found");
+                if (VacCheck(g)) TakeOutVac(g);
                 else if (FullCheck(g) is not AntiCheat.None and var found) AntiCheatFound(g, found ?? AntiCheat.Other, unfinished: found == null);
             }
             catch (Exception e) { RecorderLog($"{g.Name}: checking the Vulkan recorder's game for anti-cheat failed: {e.Message}"); }

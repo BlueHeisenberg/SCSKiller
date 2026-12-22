@@ -138,6 +138,25 @@
       }
     },
     {
+      "id": "ue-tfd",
+      "requires": ["rs.stock.v1"],
+      "match": {"family": "Unreal", "from": "5.2", "to": "5.2", "fork": "GAME_TheFirstDescendant"},
+      "rootSignature": {
+        "stock": {
+          "stages": ["PS", "VS", "GS", "MS", "AS"],
+          "maxSrvs": 64,
+          "maxSamplers": 32,
+          "uavStages": ["PS", "CS"],
+          "tablesWhenUsed": true,
+          "rootConstants": true,
+          "ags": true,
+          "diagnostic": true,
+          "heapFlags": true
+        },
+        "staticSamplers": {"register": 0, "space": 1000}
+      }
+    },
+    {
       "id": "ue-5.4",
       "requires": ["rs.stock.v1"],
       "match": {"family": "Unreal", "from": "5.4", "to": "5.4"},
@@ -197,7 +216,7 @@
     },
     {
       "id": "ue-5.8",
-      "requires": ["rs.stock.v1"],
+      "requires": ["rs.stock.v1", "rs.stock.v3"],
       "match": {"family": "Unreal", "from": "5.8", "to": "6.0"},
       "rootSignature": {
         "stock": {
@@ -211,6 +230,27 @@
           "diagnostic": true,
           "heapFlags": true,
           "nvExtension": true
+        },
+        "staticSamplers": {"register": 0, "space": 1000}
+      }
+    },
+    {
+      "id": "ue-5.8-nv-table",
+      "requires": ["rs.stock.v1", "rs.stock.v3", "rs.desc.v2"],
+      "match": {"family": "Unreal", "from": "5.8", "to": "6.0", "games": ["steam:4910040"]},
+      "rootSignature": {
+        "stock": {
+          "stages": ["PS", "VS", "GS", "MS", "AS"],
+          "maxSrvs": 64,
+          "maxSamplers": 32,
+          "uavStages": ["PS", "CS", "VS", "MS", "AS"],
+          "tablesWhenUsed": true,
+          "rootConstants": true,
+          "ags": true,
+          "diagnostic": true,
+          "heapFlags": true,
+          "nvExtension": true,
+          "nvExtensionEverywhere": true
         },
         "staticSamplers": {"register": 0, "space": 1000}
       }
@@ -448,11 +488,11 @@
     },
     {
       "id": "re-re8",
-      "requires": ["rs.re.v1", "rs.re.v2"],
+      "requires": ["rs.re.v1", "rs.re.v2", "rs.re.v3"],
       "match": {"family": "RE Engine", "fork": "re8"},
       "rootSignature": {
         "re": {"cbvBase": 4, "cbvSizes": [3, 10], "srvSizes": [2, 4, 8, 16, 32, 64, 128], "uavSizes": [2, 4, 8, 16], "computeUavs": 8,
-          "denyMesh": false, "cbvUavAbove": true, "bindlessSpaces": 8}
+          "denyMesh": false, "cbvUavAbove": true, "bindlessSpaces": 8, "otherCbvBase": 0}
       },
       "verified": true
     },

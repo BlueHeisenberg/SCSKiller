@@ -5,7 +5,8 @@ namespace SCSKiller.Core.App;
 /// <summary>What complete warms created since the last full one (<see cref="File"/> in the game's folder), so that a
 /// recompile on the same driver, exe and plan settings, its cache intact, replays only the rest (ScsKiller.FullReplayReason).
 /// An item is a pipeline, a state object or a plan item ('G' 'C' 'S' 'R' 'A' 'P'), keyed by the key of its last 'N' record
-/// when it has one (the NVAPI state is in NVIDIA's key; Planner.PlanInputs keys it so), else by its own. D3D11 items
+/// when it has one that counts (NvState.LastKeys: the NVAPI state is in NVIDIA's key, Planner.PlanInputs keys it so), else by
+/// its own. D3D11 items
 /// ('1' '2' '3') go on record only where the caller of <see cref="Created"/> says so (ScsKiller.D3D11OnRecord).</summary>
 public static class CompiledItems
 {
@@ -17,38 +18,33 @@ public static class CompiledItems
 
     static bool IsD3D11(char tag) => tag is '1' or '2' or '3';
 
-    /// <summary>Each record's key -> the key of its last 'N' across <paramref name="records"/>, in the order the proxy reads
-    /// them (scskiller.db, then scskiller_gen.db: its g_nvext keeps the last).</summary>
-    static Dictionary<string, string> LastNv(IEnumerable<Rec> records)
-    {
-        var nv = new Dictionary<string, string>();
-        foreach (var r in records)
-            if (r.Tag == 'N' && r.Payload.Length == NvState.Size) nv[NvState.Parse(r).Target] = r.Key;
-        return nv;
-    }
-
     /// <summary>The items of a warm's work dbs it created: all but those a <see cref="Recordings.FailedFile"/> names, and
     /// those before scskiller_warm's item <paramref name="from"/> (its --start: a resumed warm's last part) or from item
     /// <paramref name="to"/> on (a stopped warm's first unfinished one). <paramref name="psosOnly"/>: no state objects and no
-    /// D3D11 items. <paramref name="d3d11"/>: the D3D11 items too.</summary>
+    /// D3D11 items. <paramref name="d3d11"/>: the D3D11 items too.
+    /// <paramref name="nvidia"/>, here and below: the GPU's driver keys on the NVAPI state (<see cref="NvState.LastKeys"/>).</summary>
     public static HashSet<string> Created(IReadOnlyList<string> dbs, IEnumerable<string> failed, long from = 0, long to = long.MaxValue, bool psosOnly = false,
-        bool d3d11 = false)
+        bool d3d11 = false, bool nvidia = true)
     {
         var notCreated = new HashSet<string>(StringComparer.Ordinal);
         foreach (var f in failed.Where(System.IO.File.Exists))
             foreach (var k in System.IO.File.ReadAllBytes(f).Chunk(20).Where(c => c.Length == 20)) notCreated.Add(Convert.ToHexStringLower(k));
         var existing = dbs.Where(System.IO.File.Exists).ToList();
-        var nv = LastNv(existing.SelectMany(db => Read(db).Where(r => r.Tag == 'N')));
-        // the proxy's item numbers: each record key once in file order, then the plan items ('P'), then D3D11's; a db ends at
-        // a zero tag for it (a zero-filled tail)
+        var nv = NvState.LastKeys(existing.SelectMany(db => Read(db)), nvidia);
+        // the proxy's item numbers: each record key once in file order, then the plan items ('P'), then those behind a
+        // LateMark, then D3D11's; a db ends at a zero tag for it (a zero-filled tail)
         var (recs, plans, items11) = (new HashSet<string>(StringComparer.Ordinal), 0L, 0L);
+        var late = new HashSet<string>(StringComparer.Ordinal);
+        var behind = false;
         var items = new List<(string Key, long At, char Kind)>();
         foreach (var r in existing.SelectMany(db => Read(db).TakeWhile(r => r.Tag != '\0').Where(r => r.Tag != 'B')))
             if (r.Tag is 'N' or 'W' or 'D') continue;
+            else if (r.Tag == LateMark) behind = true;
             else if (IsD3D11(r.Tag)) { if (d3d11 && !psosOnly) items.Add((r.Key, items11, '1')); items11++; }
             else if (r.Tag == 'P') items.Add((r.Key, plans++, 'P'));
+            else if (behind) { if (!recs.Contains(r.Key) && late.Add(r.Key)) items.Add((r.Key, late.Count - 1, 'K')); }
             else if (recs.Add(r.Key) && IsItem(r.Tag) && !(psosOnly && IsStateObject(r.Tag))) items.Add((r.Key, recs.Count - 1, 'G'));
-        return items.Where(x => (x.At + x.Kind switch { 'P' => recs.Count, '1' => recs.Count + plans, _ => 0 }) is var at && at >= from && at < to && !notCreated.Contains(x.Key))
+        return items.Where(x => (x.At + x.Kind switch { 'P' => recs.Count, 'K' => recs.Count + plans, '1' => recs.Count + plans + late.Count, _ => 0 }) is var at && at >= from && at < to && !notCreated.Contains(x.Key))
             .Select(x => nv.GetValueOrDefault(x.Key, x.Key)).ToHashSet();
     }
 
@@ -75,24 +71,62 @@ public static class CompiledItems
     /// holds, but those a kept item needs: the base and collections of a state object (the warm creates them first) and a
     /// plan item's template. Everything else stays. Returns how many items were left out. <paramref name="held"/> gets the
     /// keys of <paramref name="compiled"/> the dbs hold, left out or not. A compiled item whose record key <paramref name="again"/>
-    /// holds stays, its key added to <paramref name="redone"/>.</summary>
+    /// holds stays, the keys it is on record by added to <paramref name="redone"/>.
+    /// <paramref name="moved"/> gets the key of each item on record by earlier ones (<see cref="NvState.EarlierKeys"/>) -> those, for the
+    /// caller to <see cref="Move"/>: the 'N' that tells an earlier one may be gone from the next download.
+    /// <paramref name="oldSlots"/> gets the keys an item is on record by only from before its slot stopped counting
+    /// (<paramref name="slotKeys"/>, <see cref="ThreadSlots.Keys"/>), held too: the item is compiled again, so they can go.</summary>
     public static long? LeaveOut(IReadOnlyList<string> dbs, IReadOnlySet<string> compiled, ISet<string>? held = null, IReadOnlySet<string>? again = null,
-        ISet<string>? redone = null, IProgress<string>? log = null, Func<string, long?>? freeBytes = null) =>
-        LeaveOut(dbs, Compiled(compiled, held, again, redone), log, freeBytes);
-
-    static Func<Rec, string, bool> Compiled(IReadOnlySet<string> compiled, ISet<string>? held, IReadOnlySet<string>? again, ISet<string>? redone) => (r, key) =>
+        ISet<string>? redone = null, IProgress<string>? log = null, Func<string, long?>? freeBytes = null, IDictionary<string, List<string>>? moved = null, bool nvidia = true,
+        ILookup<string, string>? slotKeys = null, ISet<string>? oldSlots = null)
     {
-        var done = compiled.Contains(key);
-        if (done) held?.Add(key);
-        if (done && again?.Contains(r.Key) == true) { redone?.Add(key); return false; }
-        return done;
-    };
+        var nv = NvRecords(dbs);
+        return LeaveOut(dbs, nv, Compiled(nv, compiled, held, again, redone, moved, nvidia, slotKeys, oldSlots), log, freeBytes, nvidia);
+    }
+
+    /// <summary>Puts each item on record by its key in place of its earlier ones, which would else count as in no plan once their
+    /// 'N' is gone.</summary>
+    public static void Move(HashSet<string> compiled, IDictionary<string, List<string>> moved)
+    {
+        compiled.ExceptWith(moved.Values.SelectMany(k => k));
+        compiled.UnionWith(moved.Keys);
+    }
+
+    static List<Rec> NvRecords(IEnumerable<string> dbs) => [.. dbs.Where(System.IO.File.Exists).SelectMany(db => Read(db).Where(r => r.Tag == 'N'))];
+
+    static Func<Rec, string, bool> Compiled(IEnumerable<Rec> records, IReadOnlySet<string> compiled, ISet<string>? held, IReadOnlySet<string>? again, ISet<string>? redone, IDictionary<string, List<string>>? moved, bool nvidia,
+        ILookup<string, string>? slotKeys, ISet<string>? oldSlots)
+    {
+        var earlier = NvState.EarlierKeys(records, compiled, nvidia);
+        return (r, key) =>
+        {
+            var by = OnRecord(compiled, earlier, key);
+            held?.UnionWith(by);
+            foreach (var k in OldSlots(compiled, slotKeys, r.Key).Except(by))
+            {
+                held?.Add(k);
+                oldSlots?.Add(k);
+            }
+            if (by.Count == 0) return false;
+            if (again?.Contains(r.Key) == true) { redone?.UnionWith(by); return false; }
+            if (moved != null && earlier.TryGetValue(key, out var had)) moved[key] = had;
+            return true;
+        };
+    }
+
+    static IEnumerable<string> OldSlots(IReadOnlySet<string> compiled, ILookup<string, string>? slotKeys, string record) => slotKeys?[record].Where(compiled.Contains) ?? [];
+
+    /// <summary>The keys <paramref name="compiled"/> holds an item by: its <paramref name="key"/> and those it had for the same
+    /// state (<see cref="NvState.EarlierKeys"/>).</summary>
+    static List<string> OnRecord(IReadOnlySet<string> compiled, Dictionary<string, List<string>> earlier, string key) =>
+        [.. compiled.Contains(key) ? [key] : Array.Empty<string>(), .. earlier.TryGetValue(key, out var had) ? had : []];
 
     /// <summary>The records <see cref="LeaveOut(IReadOnlyList{string}, IReadOnlySet{string}, ISet{string}?, IReadOnlySet{string}?, ISet{string}?)"/>
     /// takes out of work dbs holding <paramref name="records"/>, in the proxy's order, and how many items that is.</summary>
-    internal static (HashSet<string> Dropped, long Items) LeftOut(IReadOnlyList<Rec> records, IReadOnlySet<string> compiled, ISet<string> held, IReadOnlySet<string> again, ISet<string> redone)
+    internal static (HashSet<string> Dropped, long Items) LeftOut(IReadOnlyList<Rec> records, IReadOnlySet<string> compiled, ISet<string> held, IReadOnlySet<string> again, ISet<string> redone,
+        IDictionary<string, List<string>> moved, bool nvidia, ILookup<string, string>? slotKeys, ISet<string> oldSlots)
     {
-        var (dropped, items) = Dropped(records, records, Compiled(compiled, held, again, redone));
+        var (dropped, items) = Dropped(records, records, Compiled(records, compiled, held, again, redone, moved, nvidia, slotKeys, oldSlots), nvidia);
         return (dropped, items);
     }
 
@@ -101,8 +135,8 @@ public static class CompiledItems
     /// keys of <paramref name="compiled"/> they would hold, and of those how many <paramref name="again"/> compiles again.
     /// <paramref name="has"/>: a blob of the plan's the install holds, as Planner.Materialize drops what names none. Null for a
     /// plan with ray tracing collections to synthesize: their keys come from the libraries' bytes, so only the work dbs tell.
-    /// Otherwise it may hold more than the work dbs do, never less.</summary>
-    public static (int Held, int Redone)? WouldHold(IEnumerable<Rec> recording, string planFile, IReadOnlySet<string> compiled, IReadOnlySet<string> again, Func<string, bool> has)
+    /// Otherwise it may hold more than the work dbs do, never less. <paramref name="slotKeys"/>: as <see cref="LeaveOut(IReadOnlyList{string}, IReadOnlySet{string}, ISet{string}?, IReadOnlySet{string}?, ISet{string}?)"/>'s.</summary>
+    public static (int Held, int Redone)? WouldHold(IEnumerable<Rec> recording, string planFile, IReadOnlySet<string> compiled, IReadOnlySet<string> again, Func<string, bool> has, bool nvidia = true, ILookup<string, string>? slotKeys = null)
     {
         var plan = Planning.Planner.PlanBody(planFile).Select(r => r.Tag == 'M' ? Planning.MiddlewarePacks.Unwrap(r).Entry : r).ToList();
         if (plan.Any(r => r.Tag is 'Y' or 'H')) return null;
@@ -115,7 +149,7 @@ public static class CompiledItems
         bool Whole(Rec r) => Planning.Rehydrate.References([r]).IsSubsetOf(blobs);
         // a template stays while a kept item uses it, whatever its own stages lack
         var templates = records.Where(r => r.Tag == 'P' && Whole(r)).Select(r => ParseItem(r.Payload).Template).ToHashSet();
-        var nv = LastNv(records);
+        var (nv, earlier) = (NvState.LastKeys(records, nvidia), NvState.EarlierKeys(records, compiled, nvidia));
         var (held, redone) = (new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
         var kept = new HashSet<string>(StringComparer.Ordinal);   // in file order: a state object goes with what it builds on
         foreach (var r in records.Where(r => IsItem(r.Tag)))
@@ -123,9 +157,11 @@ public static class CompiledItems
             {
                 kept.Add(own);
                 var key = nv.GetValueOrDefault(own, own);
-                if (!compiled.Contains(key)) continue;
-                held.Add(key);
-                if (again.Contains(own)) redone.Add(key);
+                var by = OnRecord(compiled, earlier, key);
+                held.UnionWith(OldSlots(compiled, slotKeys, own));
+                if (by.Count == 0) continue;
+                held.UnionWith(by);
+                if (again.Contains(own)) redone.UnionWith(by);
             }
         return (held.Count, redone.Count);
     }
@@ -155,17 +191,17 @@ public static class CompiledItems
             }
             catch (Exception e) when (e is ArgumentException or IndexOutOfRangeException or OverflowException) { return true; }   // kept as LeaveOut keeps one it can't parse
         }
-        return LeaveOut(dbs, (r, _) => !Traces(r), log, null);
+        return LeaveOut(dbs, [], (r, _) => !Traces(r), log, null);
     }
 
-    /// <summary>Rewrites the work dbs without the items <paramref name="drop"/> (the record, its key as <see cref="LastNv"/>
+    /// <summary>Rewrites the work dbs without the items <paramref name="drop"/> (the record, its key as <see cref="NvState.LastKeys"/>
     /// maps it) picks, but those a kept item needs. Every db's copy is written before one replaces its db. Null when the drive
     /// has no room for a copy (its db's length and a margin of a tenth, at least 1 GB, by <paramref name="freeBytes"/>, or a
     /// write that finds the disk full): the dbs stay as they were and the caller replays every item.</summary>
-    static long? LeaveOut(IReadOnlyList<string> dbs, Func<Rec, string, bool> drop, IProgress<string>? log, Func<string, long?>? freeBytes)
+    static long? LeaveOut(IReadOnlyList<string> dbs, List<Rec> nvRecords, Func<Rec, string, bool> drop, IProgress<string>? log, Func<string, long?>? freeBytes, bool nvidia = true)
     {
         var existing = dbs.Where(System.IO.File.Exists).ToList();
-        var (dropped, count) = Dropped(existing.SelectMany(db => Read(db).Where(r => r.Tag == 'N')), existing.SelectMany(db => Read(db)), drop);
+        var (dropped, count) = Dropped(nvRecords, existing.SelectMany(db => Read(db)), drop, nvidia);
         if (dropped.Count == 0) return 0;
         var tmps = new List<string>();
         try
@@ -199,10 +235,10 @@ public static class CompiledItems
         finally { foreach (var tmp in tmps) System.IO.File.Delete(tmp); }
     }
 
-    static (HashSet<string> Dropped, long Items) Dropped(IEnumerable<Rec> nvRecords, IEnumerable<Rec> records, Func<Rec, string, bool> drop)
+    static (HashSet<string> Dropped, long Items) Dropped(IEnumerable<Rec> nvRecords, IEnumerable<Rec> records, Func<Rec, string, bool> drop, bool nvidia)
     {
         var items = new List<(string Key, bool Compiled, List<string> Needs)>();
-        var nv = LastNv(nvRecords);
+        var nv = NvState.LastKeys(nvRecords, nvidia);
         foreach (var r in records)
             if (IsItem(r.Tag) && Needs(r) is var needs)
             {

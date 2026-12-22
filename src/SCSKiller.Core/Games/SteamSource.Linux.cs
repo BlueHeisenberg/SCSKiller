@@ -18,9 +18,20 @@ public sealed partial class SteamSource
     /// when it has a library, else ~/.local/share/Steam. The recorder's admission finds it the same (admit_posix.h steam_root).</summary>
     internal static string Root(string home) =>
         Libc.RealPath(Path.Combine(home, ".steam", "root"))
-        ?? new[] { Path.Combine(home, ".var", "app", "com.valvesoftware.Steam", ".local", "share", "Steam"), Path.Combine(home, "snap", "steam", "common", ".local", "share", "Steam") }
-            .FirstOrDefault(p => Directory.Exists(Path.Combine(p, "steamapps")))
+        ?? Sandboxed(home).FirstOrDefault(p => Directory.Exists(Path.Combine(p, "steamapps")))
         ?? Path.Combine(home, ".local", "share", "Steam");
+
+    private static partial bool RootGone() => HomeRootGone(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+
+    static bool HomeRootGone(string home)
+    {
+        string[] steams = [Path.Combine(home, ".local", "share", "Steam"), .. Sandboxed(home)];
+        return LeadsNowhere(Path.Combine(home, ".steam", "root")) || steams.Any(p => LeadsNowhere(p) || LeadsNowhere(Path.Combine(p, "steamapps")))
+            || steams.Append(Path.Combine(home, ".steam")).Any(p => !Absent(p)) && Absent(Path.Combine(Root(home), "steamapps"));
+    }
+
+    static string[] Sandboxed(string home) =>
+        [Path.Combine(home, ".var", "app", "com.valvesoftware.Steam", ".local", "share", "Steam"), Path.Combine(home, "snap", "steam", "common", ".local", "share", "Steam")];
 
     /// <summary>The native Steam's folder: <see cref="Root(string)"/> without the Flatpak and Snap Steams.</summary>
     internal static string NativeRoot(string home) =>

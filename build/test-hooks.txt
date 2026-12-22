@@ -1,0 +1,65 @@
+# Environment names in native files, for build/check-test-hooks.ps1.
+# release: what a versioned build's native files read (measured on a 1.4.11 publish). A new release switch goes here.
+# hook: a test hook without the SCSKILLER_TEST_ prefix (fault injection, fake state objects), named so a failure says so.
+# managed: a string literal in a managed file only inside #if SCSK_TEST_HOOKS (ScsKiller.cs, Updates.cs, GameCaches.cs, QuitFlow.cs)
+# allow: a SCSKILLER_TEST_ name a release may keep, as 'allow <name>  # <why>'.
+allow SCSKILLER_TEST_RECORDER  # the moved-data-folder refusal names it, and its release behaviour is an open decision (ScsKiller.cs MovedDataRefusal)
+# app: an upper-case name the app or CLI carries in a release, as 'app <name>  # <why>'. SCSKILLER_API, SCSKILLER_NATIVE_DIR
+# and SCSKILLER_FAKE_FRAMES are test-hook only and can't be on any list.
+app SCSKILLER_DATA_DIR  # moves the data folder (AppStore.Moved), and the copy on it installs no recorder
+app SCSKILLER_ALLOW_LIVE_DATA  # lets a build that isn't installed or portable open the real data folder (AppStore.RefusesLiveData)
+app SCSKILLER_SHOTS  # picks the screenshot set of --screenshots, which runs on design data only
+app SCSKILLER_REPLAY_DEVICE  # the app sets it for the Vulkan replayer: the adapter to replay on (VulkanPlan.DeviceVariable)
+app SCSKILLER_WARM_BAND_WORKERS  # the app sets it for the warm: its worker band (Warmer)
+app SCSKILLER_WARM_STUCK_S  # the warm's stuck timeout, read from the environment and passed on to the warm (Warmer.StuckVariable)
+app SCSKILLER_WARM_JOB  # the app hands a Proton warm its job token (WarmJob.Variable, Linux)
+app SCSKILLER_WARM_NO_FLUSH_HOOK  # keeps D3DSCache flushes on during a compile, a support switch (Warmer)
+managed SCSKILLER_TEST_APPDATA
+managed SCSKILLER_TEST_SCOPE
+managed SCSKILLER_TEST_DEVICE_LOSSES
+managed SCSKILLER_TEST_DISK_FREE
+managed SCSKILLER_TEST_FOLD_SWAP
+managed SCSKILLER_TEST_SAC
+managed SCSKILLER_TEST_WORKER_THROW
+managed SCSKILLER_TEST_QUIT_WAIT_S
+release SCSKILLER_D3D11_DEBUG
+release SCSKILLER_D3D12_DEBUG
+release SCSKILLER_DEDUPE
+release SCSKILLER_DEDUPE_MAX
+release SCSKILLER_MODE
+release SCSKILLER_THREADS
+release SCSKILLER_WARM_BAND_WORKERS
+release SCSKILLER_WARM_MEM_RESTART
+release SCSKILLER_WARM_RT_PARK_MB
+release SCSKILLER_WARM_STUCK_S
+release SCSKILLER_WARM_TIMES
+release SCSKILLER_REPLAY_CREATED
+release SCSKILLER_REPLAY_DEVICE
+release SCSKILLER_REPLAY_FAULTY
+release SCSKILLER_REPLAY_STOP
+release SCSKILLER_REPLAY_TIMEOUT_S
+release SCSKILLER_WARM_EXIT_S
+release SCSKILLER_WARM_GPU
+release SCSKILLER_WARM_START_S
+hook SCSKILLER_TEST_WARM_FRONT_DIE
+hook SCSKILLER_WARM_FAULT
+hook SCSKILLER_WARM_FAULT_SHADER
+hook SCSKILLER_WARM_RELEASE_HANG
+hook SCSKILLER_WARM_REMOVE
+hook SCSKILLER_WARM_SO_KB
+hook SCSKILLER_WARM_SO_MS
+hook SCSKILLER_WARM_ROUNDTRIP
+hook SCSKILLER_REPLAY_CRASH
+hook SCSKILLER_REPLAY_HANG
+hook SCSKILLER_REPLAY_WAIT
+hook SCSKILLER_REPLAY_WAIT_ONCE
+# windows: shipped native files built from sources with SCSK_TEST_HOOKS literals (proxy.cpp, warm.cpp, admit*.h,
+# recorder_key.h, third_party/fossilize/scskiller.patch), which an internal version must read HOOKS in
+windows native\d3d12.dll
+windows native\scskiller_ags.dll
+windows native\scskiller_warm.exe
+windows native\segheap\scskiller_warm.exe
+windows native\d3d9.dll
+windows native\x86\d3d9.dll
+windows native\VkLayer_scskiller.dll
+windows native\fossilize-replay.exe

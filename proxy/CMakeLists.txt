@@ -24,6 +24,10 @@ set(SCSK_VERSION_MAJOR ${CMAKE_MATCH_1})
 set(SCSK_VERSION_MINOR ${CMAKE_MATCH_2})
 set(SCSK_VERSION_PATCH ${CMAKE_MATCH_3})
 configure_file(version.h.in version.h @ONLY)
+# Fault injection and the other test hooks: never in a tagged release, whose version publish.ps1 sets
+if(SCSK_VERSION MATCHES "^0[.]0[.]0-internal([.][0-9]+)?$")
+  add_compile_definitions(SCSK_TEST_HOOKS)
+endif()
 
 if(WIN32)
 
@@ -48,10 +52,6 @@ set_target_properties(scskiller PROPERTIES OUTPUT_NAME d3d12)
 # what only admission at the first device uses (the recorder folder).
 target_link_options(scskiller PRIVATE /MAP /DELAYLOAD:d3d11.dll /DELAYLOAD:d3dcompiler_47.dll /DELAYLOAD:dxgi.dll /DELAYLOAD:shell32.dll /DELAYLOAD:ole32.dll)
 target_link_libraries(scskiller delayimp)
-# Fault injection for the tests: never in a tagged release, whose version publish.ps1 sets
-if(SCSK_VERSION MATCHES "^0[.]0[.]0-internal")
-  target_compile_definitions(scskiller PRIVATE SCSK_TEST_HOOKS)
-endif()
 
 # scskiller_ags.dll: the same recorder in front of AMD's AGS, installed as the game's amd_ags_x64.dll where AGS makes the
 # device (the app's GameFiles.AgsMakesTheDevice). The game's own AGS is renamed amd_ags_x64_scskiller.dll: Wrap_AgsCreateDevice is
@@ -136,10 +136,6 @@ target_include_directories(vkprobe_proxy PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 add_executable(scskiller_warm warm.cpp version.rc)
 # The same exe on the segment heap (warm.manifest), in segheap\ under the same file name: the warmer runs it on NVIDIA
 add_executable(scskiller_warm_segheap warm.cpp version.rc warm.manifest)
-if(SCSK_VERSION MATCHES "^0[.]0[.]0-internal")  # their test hooks, as the proxy's
-  target_compile_definitions(scskiller_warm PRIVATE SCSK_TEST_HOOKS)
-  target_compile_definitions(scskiller_warm_segheap PRIVATE SCSK_TEST_HOOKS)
-endif()
 set_target_properties(scskiller_warm_segheap PROPERTIES OUTPUT_NAME scskiller_warm
   RUNTIME_OUTPUT_DIRECTORY_RELEASE ${CMAKE_CURRENT_BINARY_DIR}/Release/segheap RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_CURRENT_BINARY_DIR}/Debug/segheap
   # both exes export the warm-host marker, so each writes a scskiller_warm.exp/.lib; keep them apart for parallel builds
@@ -333,9 +329,6 @@ if(NOT WIN32)
     target_link_options(${t} PRIVATE -static-libstdc++ -static-libgcc)
   endforeach()
   add_dependencies(scskiller_warm fossilize-replay)
-  if(SCSK_VERSION MATCHES "^0[.]0[.]0-internal")
-    target_compile_definitions(fossilize-replay PRIVATE SCSK_TEST_HOOKS)  # SCSKILLER_REPLAY_CRASH and the others
-  endif()
   return()
 endif()
 # as Fossilize's cli/CMakeLists.txt builds it, without SPIR-V validation (FOSSILIZE_REPLAYER_SPIRV_VAL off)
@@ -362,10 +355,6 @@ target_link_options(VkLayer_scskiller PRIVATE /DELAYLOAD:shell32.dll /DELAYLOAD:
 target_link_libraries(VkLayer_scskiller PRIVATE delayimp)
 set_target_properties(VkLayer_scskiller PROPERTIES CXX_STANDARD 14)
 
-if(SCSK_VERSION MATCHES "^0[.]0[.]0-internal")
-  target_compile_definitions(fossilize-replay PRIVATE SCSK_TEST_HOOKS)  # SCSKILLER_REPLAY_CRASH, for selftest vkwarm
-  target_compile_definitions(selftest PRIVATE SCSK_TEST_HOOKS)
-endif()
 add_dependencies(selftest scskiller_warm)
 foreach(t scskiller_warm scskiller_warm_segheap)
   target_link_libraries(${t} fossilize bcrypt)  # ExternalReplayer and its control block; BCrypt: the failed keys' SHA-1

@@ -73,6 +73,7 @@
                 </WrapPanel>
             </Grid>
             <c:InfoBar Severity="Error" IsVisible="{Binding HasError}" Message="{Binding Error}" IsClosable="False" />
+            <c:InfoBar Severity="Warning" IsVisible="{Binding HasDeadLibraries}" Message="{Binding DeadLibraries}" CloseButtonClick="OnCloseDeadLibraries" />
             <c:InfoBar Severity="Informational" IsVisible="{Binding HasGpuNotice}" Message="{Binding GpuNotice}" CloseButtonClick="OnDismissGpuNotice" />
         </StackPanel>
 

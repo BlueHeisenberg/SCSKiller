@@ -65,7 +65,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     {
         notes = "";
         if (Locate(game) is not { } where) return null;
-        var (paks, baseGame, fork, project, guessed, upTo, newer) = where;
+        var (paks, baseGame, fork, project, guessed, upTo, newer, ue6) = where;
         (projects[game.InstallDir], roots[game.InstallDir]) = (project, Root(paks));
         var eg = fork ?? baseGame;
         var s = Survey(paks, eg, project, null);
@@ -77,7 +77,8 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             using (var check = new KeyCheck(paks, s.Encrypted, eg)) key = keys.Get(game, check.Opens, out keyNote);
             if (key.Count > 0) s = Survey(paks, eg, project, key);
         }
-        if (newer == null && s.Registry > 24) newer = PastNewest; // FAssetRegistryVersion past 5.8's (24)
+        // FAssetRegistryVersion past 5.8's (24), except on UE 6.0's toc 11 and 12, whose registry is past 24 and which plans as 5.8
+        if (newer == null && s.Registry > 24 && !ue6) newer = PastNewest;
         if (newer != null && Log is { } newerLog && logged.TryAdd($"{game.Id}|newer", 0))
             newerLog.Report(FormattableString.Invariant($"{game.Name}: Unreal {newer}: container version {TocOf(paks)}, asset registry version {s.Registry?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unread"}"));
         if (newer == null && fork == null && upTo > baseGame) baseGame = Refine(baseGame, upTo, s.Registry, s.LibraryToc, paks, key, game.ExePath, ref guessed);
@@ -85,8 +86,8 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         if (newer == null && fork == null && RegistryEngine(s.Registry) is { } r && r != baseGame) guessed = true; // the registry names another version
         ReleaseMemory();
         var encrypted = newer == null && key.Count == 0 && s.Libraries.Count == 0 && s.Encrypted.Count > 0;
-        var keyMissing = newer == null && !encrypted && key.Count == 0 && s.Locked;
-        var keyOptional = newer == null && !encrypted && key.Count == 0 && s.Encrypted.Count > 0 && !s.Locked;
+        var keyMissing = newer == null && !encrypted && key.Count == 0 && (s.Locked || s.Hidden);   // Hidden fails closed: those chunk ids may name shaders
+        var keyOptional = newer == null && !encrypted && key.Count == 0 && s.Encrypted.Count > 0 && !keyMissing;
         var platforms = s.Libraries.Count > 0 ? s.Libraries : s.Globals; // no libraries: the shaders are inside the packages
         var unsupported = newer != null ? $"Unreal {newer} isn't supported yet"
             : encrypted ? $"encrypted game files (needs the game's AES key{(UnrealKeys.Protector(game.ExePath) is { } by ? $", and its exe is protected ({by}), so SCSKiller can't read the key from it" : "")})"
@@ -129,7 +130,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     public (bool Stored, IReadOnlyList<string> Refused) SetKey(Game game, string key)
     {
         if (Locate(game) is not { } where) return (false, ["the game's files aren't found"]);
-        var (paks, baseGame, fork, project, _, _, _) = where;
+        var (paks, baseGame, fork, project, _, _, _, _) = where;
         var s = Survey(paks, fork ?? baseGame, project, null);
         if (s.Encrypted.Count == 0) return (false, ["the game's files aren't encrypted"]);
         // a submitted Theia or .utoc key opens the containers the other keys are checked on
@@ -174,8 +175,9 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     static string ProjectOf(string paks) => Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(paks)))!; // <Project>\Content\Paks
 
     /// <summary>Guessed: the version is <see cref="DetectEngine"/>'s guess and no fork names it. UpTo: the latest version the
-    /// containers or packages allow (<see cref="Refine"/>). Newer: a version past <see cref="Newest"/>, as shown.</summary>
-    (string Paks, EGame Base, EGame? Fork, string Project, bool Guessed, EGame UpTo, string? Newer)? Locate(Game game)
+    /// containers or packages allow (<see cref="Refine"/>). Newer: a version past <see cref="Newest"/>, as shown. Ue6: the
+    /// containers alone set the version and are at .utoc version 11 or 12 (UE 6.0, planned as 5.8).</summary>
+    (string Paks, EGame Base, EGame? Fork, string Project, bool Guessed, EGame UpTo, string? Newer, bool Ue6)? Locate(Game game)
     {
         if (PaksDir(game.InstallDir) is not { } paks) return null;
         ContainerKeys.Offer(paks, keys.Stored(game));
@@ -183,9 +185,9 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         foreach (var container in PakDirs(paks).SelectMany(d => GameFiles.EnumerateFiles(d)).Where(p => Path.GetExtension(p).ToLowerInvariant() is ".pak" or ".utoc" or ".ucas"))
             try { Shared(container).Dispose(); }
             catch (UnauthorizedAccessException) { } // denied for good: skipped by the reads as before
-        var baseGame = DetectEngine(game, paks, out var upTo, out var fromContainers, out var guessed, out var newer);
+        var baseGame = DetectEngine(game, paks, out var upTo, out var fromContainers, out var guessed, out var newer, out var toc);
         var fork = newer == null ? DetectFork(baseGame, upTo, Path.GetFileName(game.InstallDir.TrimEnd('\\', '/')), Path.GetFileNameWithoutExtension(game.ExePath), fromContainers, game.Name) : null;
-        return (paks, fork is { } f ? (EGame)((uint)f & 0xFFFF0000) : baseGame, fork, ProjectOf(paks), guessed && fork == null, upTo, newer);
+        return (paks, fork is { } f ? (EGame)((uint)f & 0xFFFF0000) : baseGame, fork, ProjectOf(paks), guessed && fork == null, upTo, newer, newer == null && fromContainers && toc is 11 or 12);
     }
 
     /// <summary>Whether a key opens any of a game's encrypted containers, each opened once, when first asked (the exe scan
@@ -309,7 +311,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     {
         AbstractAesVfsReader r = path.EndsWith(".utoc", StringComparison.OrdinalIgnoreCase)
             ? Toc(path, versions)
-            : ContainerKeys.Protected(path) ? new PakFileReader(ContainerKeys.Archive(path, versions)) : new PakFileReader(path, versions);
+            : CtrParsed(path, versions, v => ContainerKeys.Protected(path) ? new PakFileReader(ContainerKeys.Archive(path, v)) : new PakFileReader(path, v));
         if (versions.Game != EGame.GAME_MarvelRivals || r is not IoStoreReader) r.CustomEncryption = Decryption(versions.Game);
         return r;
     }
@@ -329,9 +331,41 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
                 toc = new byte[f.Length];
                 f.ReadExactly(toc);
             }
-        IoStoreReader Open(FAesKey? key) => new(new FByteArchive(utoc, toc, versions),
-            cas => ContainerKeys.Protected(cas) ? ContainerKeys.Archive(cas, versions) : new FStreamArchive(cas, Shared(cas), versions), tocKey: key);
-        return !ContainerKeys.IsEmbark(versions.Game) ? Open(null) : tocKey != null ? Open(tocKey) : ContainerKeys.Embark(utoc, Open);
+        IoStoreReader Open(VersionContainer v, FAesKey? key) => new(new FByteArchive(utoc, toc, v),
+            cas => ContainerKeys.Protected(cas) ? ContainerKeys.Archive(cas, v) : new FStreamArchive(cas, Shared(cas), v), tocKey: key);
+        // the game's own version: v is UE6 while a CTR header parses
+        return CtrParsed(utoc, versions, v => !ContainerKeys.IsEmbark(versions.Game) ? Open(v, null) : tocKey != null ? Open(v, tocKey) : ContainerKeys.Embark(utoc, k => Open(v, k)));
+    }
+
+    /// <summary>CUE4Parse reads the AES-CTR fields (the .utoc IV count, the v15 .pak encryption method and IVs) only at UE6: a
+    /// container whose own bytes say AES-CTR is parsed so, then read as <paramref name="versions"/> (mount points, indexes). Its
+    /// blocks decrypt by the parsed method, whatever the game version.</summary>
+    static T CtrParsed<T>(string path, VersionContainer versions, Func<VersionContainer, T> open)
+    {
+        if (versions.Game >= EGame.GAME_UE6_0 || !Ctr(path)) return open(versions);
+        var parse = new VersionContainer(EGame.GAME_UE6_0);
+        var r = open(parse);
+        parse.Game = versions.Game;
+        parse.Ver = default;   // as new VersionContainer(game): the Game setter keeps UE6's package version
+        return r;
+    }
+
+    // FIoStoreTocHeader: version at 16, EIoEncryptionMethod at 81 (AES_CTR 2). FPakInfo v15 (262 bytes at the end): magic at
+    // 17, version at 21, the method at 225 after the pakchunk index.
+    static bool Ctr(string path)
+    {
+        try
+        {
+            if (path.EndsWith(".utoc", StringComparison.OrdinalIgnoreCase))
+                return TocHeader(path) is var h && h.AsSpan(0, 16).SequenceEqual("-==--==--==--==-"u8) && h[16] >= 10 && h[81] == 2;
+            using var f = Shared(path);
+            if (f.Length < 262) return false;
+            var b = new byte[262];
+            f.Position = f.Length - b.Length;
+            f.ReadExactly(b);
+            return BitConverter.ToUInt32(b, 17) == 0x5A6F12E1 && BitConverter.ToInt32(b, 21) >= 15 && b[225] == 2;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 
     static FileStream Shared(string path) => new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -367,9 +401,9 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     /// at its largest pak index). With <paramref name="key"/>, encrypted containers it opens are read too (an encrypted .utoc
     /// through CUE4Parse). Registry: the project's asset registry format version (<see cref="RegistryVersion"/>); LibraryToc:
     /// the smallest unencrypted .utoc that names a shader library. Locked: an encrypted container is known to hold shaders the
-    /// game's AES key opens (<see cref="LockedShaders"/>, or a readable index's encrypted libraries). An encrypted .pak index
-    /// tells nothing.</summary>
-    static (List<string> Libraries, List<string> Globals, List<string> Encrypted, Dictionary<string, string> Configs, int? Registry, string? LibraryToc, bool Locked) Survey(string paks, EGame game, string project, IReadOnlyList<UnrealKey>? keys)
+    /// game's AES key opens (<see cref="LockedShaders"/>, or a readable index's encrypted libraries). Hidden: one whose chunk ids are
+    /// encrypted too, so whether it holds shaders is unknown without the key. An encrypted .pak index tells nothing.</summary>
+    static (List<string> Libraries, List<string> Globals, List<string> Encrypted, Dictionary<string, string> Configs, int? Registry, string? LibraryToc, bool Locked, bool Hidden) Survey(string paks, EGame game, string project, IReadOnlyList<UnrealKey>? keys)
     {
         InitCodecs(); // config files may be compressed
         var versions = new VersionContainer(game);
@@ -379,7 +413,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         var configs = new Dictionary<string, (long Order, string Text)>(StringComparer.OrdinalIgnoreCase);
         (long Order, int Version)? registry = null;
         string? libraryToc = null;
-        var locked = false;
+        bool locked = false, hidden = false;
         foreach (var path in PakDirs(paks).SelectMany(d => GameFiles.EnumerateFiles(d)).Where(f => f.EndsWith(".pak", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".utoc", StringComparison.OrdinalIgnoreCase)))
         {
             var toc = path.EndsWith(".utoc", StringComparison.OrdinalIgnoreCase);
@@ -394,13 +428,13 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
                     if (platforms.Count > had && (libraryToc == null || new FileInfo(path).Length < new FileInfo(libraryToc).Length)) libraryToc = path;
                     continue;
                 }
-                if ((flags & 2) != 0 && keys is not { Count: > 0 }) { encrypted.Add(path); locked |= LockedShaders(path, game); continue; }
+                if ((flags & 2) != 0 && keys is not { Count: > 0 }) { encrypted.Add(path); var l = LockedShaders(path, game); (locked, hidden) = (locked || l == true, hidden || l == null); continue; }
             }
             AbstractAesVfsReader r;
             try { r = OpenContainer(path, versions); }
             catch (Exception e) // a container format CUE4Parse doesn't know: the full mount skips it too
             {
-                if (toc && (ContainerKeys.Protected(path) || ContainerKeys.IsEmbark(game)) || e.Message == StrippedKey) encrypted.Add(path); // needs a key the user hasn't given, or a fork's key is gone
+                if (toc || e.Message == StrippedKey) encrypted.Add(path); // an encrypted .utoc gets here, or a .pak whose fork's key is gone
                 continue;
             }
             var files = 0;
@@ -410,7 +444,11 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
                 if (r.IsEncrypted && key == null) { encrypted.Add(path); continue; }
                 r.AesKey = key; // also a readable index's encrypted entries
                 try { r.Mount(StringComparer.OrdinalIgnoreCase); }
-                catch (Exception) { continue; } // an index CUE4Parse can't read
+                catch (Exception) // an index CUE4Parse can't read
+                {
+                    if (r.IsEncrypted) encrypted.Add(path);
+                    continue;
+                }
                 files = r.FileCount;
                 foreach (var (name, file) in r.Files)
                     if ((file.Extension == "ushaderbytecode" || IsGlobalCache(file)) && file.IsEncrypted && r.AesKey == null)
@@ -429,18 +467,20 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
             if (files > 1000) GC.Collect(); // drop that file list before the next one (Tiny Tina's: 259 -> 97 MB peak)
         }
         return (platforms.Distinct().Order(StringComparer.Ordinal).ToList(), globals.Distinct().Order(StringComparer.Ordinal).ToList(), encrypted.Distinct().Order(StringComparer.Ordinal).ToList(),
-            configs.ToDictionary(c => c.Key, c => c.Value.Text, StringComparer.OrdinalIgnoreCase), registry?.Version, libraryToc, locked);
+            configs.ToDictionary(c => c.Key, c => c.Value.Text, StringComparer.OrdinalIgnoreCase), registry?.Version, libraryToc, locked, hidden);
     }
 
-    /// <summary>An encrypted UE5 .utoc whose chunk ids (never encrypted) include shader code, under the game's own key (key
-    /// GUID zero). A container with a key of its own (Fortnite's per-item ones) isn't opened by the game's AES key.</summary>
-    static bool LockedShaders(string utoc, EGame game)
+    /// <summary>An encrypted UE5 .utoc whose chunk ids include shader code, under the game's own key (key GUID zero). A container
+    /// with a key of its own (Fortnite's per-item ones) isn't opened by the game's AES key. Null when its chunk ids are encrypted
+    /// too, so they tell nothing without the key.</summary>
+    static bool? LockedShaders(string utoc, EGame game)
     {
         if (game < EGame.GAME_UE5_0 || ContainerKeys.IsEmbark(game)) return false;   // UE4 keeps its shader libraries in .pak, never in IoStore. Embark encrypts the chunk ids
         try
         {
             var h = TocHeader(utoc);
             if (h.AsSpan(64, 16).ContainsAnyExcept((byte)0) || !Sane(utoc)) return false;   // FIoStoreTocHeader.EncryptionKeyGuid
+            if (h[16] >= 12 && h[81] is not (0 or 1)) return null;   // EncryptedTocSections: an encrypted container's TOC sections are, unless its method is None or AES
             var ids = new byte[BitConverter.ToUInt32(h, 24) * 12];   // TocEntryCount FIoChunkIds after the header, the type last
             var at = (int)BitConverter.ToUInt32(h, 20);
             if (ContainerKeys.Protected(utoc))
@@ -1991,8 +2031,8 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         }
     }
 
-    /// <summary>A DefaultFileProvider that opens a container needing a Theia or .utoc key as <see cref="OpenContainer"/> does
-    /// (not concurrent).</summary>
+    /// <summary>A DefaultFileProvider that opens an AES-CTR container as <see cref="CtrParsed"/> does, as the base registers a
+    /// file (random-access archives, not concurrent).</summary>
     sealed class Provider(DirectoryInfo dir, DirectoryInfo[] extra, VersionContainer versions)
         : DefaultFileProvider(dir, extra, SearchOption.TopDirectoryOnly, versions, StringComparer.OrdinalIgnoreCase)
     {
@@ -2000,12 +2040,19 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         {
             try { if (file.EndsWith(".utoc", StringComparison.OrdinalIgnoreCase) && !Sane(file)) return; }   // as Survey: CUE4Parse sizes its arrays by the header
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; }
-            if (!ContainerKeys.Protected(file) && !(ContainerKeys.IsEmbark(Versions.Game) && file.EndsWith(".utoc", StringComparison.OrdinalIgnoreCase)))
+            var keyed = ContainerKeys.Protected(file) || ContainerKeys.IsEmbark(Versions.Game) && file.EndsWith(".utoc", StringComparison.OrdinalIgnoreCase);
+            if (!keyed && (Versions.Game >= EGame.GAME_UE6_0 || !Ctr(file)))
             {
                 base.RegisterVfs(file);
                 return;
             }
-            try { PostLoadReader(OpenContainer(file, Versions), isConcurrent: false); }
+            try
+            {
+                if (keyed) PostLoadReader(OpenContainer(file, Versions), isConcurrent: false);
+                else PostLoadReader(CtrParsed<AbstractAesVfsReader>(file, Versions, v => file.EndsWith(".utoc", StringComparison.OrdinalIgnoreCase)
+                    ? new IoStoreReader(new FRandomAccessFileStreamArchive(file, v), cas => new FRandomAccessFileStreamArchive(cas, v))
+                    : new PakFileReader(new FRandomAccessFileStreamArchive(file, v))), isConcurrent: false);
+            }
             catch (Exception) { } // as the base: a container it can't open is skipped
         }
     }
@@ -2085,16 +2132,19 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
     /// <summary>What <see cref="Detect"/> shows for a version past <see cref="Newest"/> nothing names.</summary>
     static readonly string PastNewest = $"newer than {NewestVersion}";
 
+    /// <summary>A detection refused as past <see cref="Newest"/> by its file formats, which another build may accept.</summary>
+    internal static bool PastNewestRefusal(EngineInfo? e) => e is { Family: "Unreal" } && e.Version.StartsWith("newer than ", StringComparison.Ordinal);
+
     // Engine version: "++UE4+Release-4.26" style build string in the exe (UTF-16, streamed: exes run to 500 MB; not read
     // for anti-cheat games, whose files we only read paks/ini of; Xbox app games' exes can't be opened at all), else the
     // containers' format versions (approximate), else the packages' UE5 tag, else a guess (guessed): the exe's numeric
     // version for UE5, else 4.27. upTo: the latest version the containers or packages allow. newer: a version past Newest.
-    EGame DetectEngine(Game game, string paks, out EGame upTo, out bool fromContainers, out bool guessed, out string? newer)
+    EGame DetectEngine(Game game, string paks, out EGame upTo, out bool fromContainers, out bool guessed, out string? newer, out int toc)
     {
         var exePath = game.ExePath;
         (upTo, fromContainers, guessed, newer) = (0, false, false, null);
-        var toc = TocOf(paks);
-        if (toc > 11) { (fromContainers, newer) = (true, PastNewest); return Newest; }
+        toc = TocOf(paks);
+        if (toc > 12) { (fromContainers, newer) = (true, PastNewest); return Newest; }
         // a studio branch may keep the UE4 name it started with after moving to UE5: the containers or packages tell then
         if (File.Exists(exePath) && GameFiles.DetectAntiCheat(game) == AntiCheat.None && BuildStringOf(game) is (var major, var minor)
             && !(major == 4 && (toc >= 4 || PackagesAreUe5(paks))))
@@ -2102,7 +2152,7 @@ public sealed partial class UnrealReader(string? dataDir = null) : IEngineReader
         fromContainers = true;
         // EIoStoreTocVersion (IoStore.h, Latest at each release tag): 2 = 4.26, 3 = 4.27 (High on Life), 5 = 5.0-5.3 (the UE5
         // default: 5.1), 6 = 5.4 (REANIMAL, Darwin's Paradox: their shaders use 5.4's root constants), 8 = 5.5-5.8 (Refine
-        // tells which), 9 (AddedSourceHashes), 10 (ContainerEncryptionMethod) and 11 = after 5.8 (Fortnite: 10, then 11 with its UE 6.0 update, planned as 5.8)
+        // tells which), 9 (AddedSourceHashes), 10 (ContainerEncryptionMethod), 11 and 12 = after 5.8 (Fortnite: 10, then 11 with its UE 6.0 update, 12 with encrypted TOC sections, planned as 5.8)
         upTo = toc switch { 4 or 5 => EGame.GAME_UE5_3, 7 or 8 => Newest, _ => 0 };
         if (toc > 0)
             return toc switch { <= 2 => EGame.GAME_UE4_26, 3 => EGame.GAME_UE4_27, <= 5 => EGame.GAME_UE5_1, 6 => EGame.GAME_UE5_4, <= 8 => EGame.GAME_UE5_5, _ => Newest };

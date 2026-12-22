@@ -23,7 +23,7 @@ namespace SCSKiller.Core.Planning;
 /// every source would catch 2 more of FF7's 994 recorded PSOs for +22.8k plan PSOs (+19%, measured); revisit per game.
 /// DirectX 11 games (and games that may run on either) also get every D3D11 shader of the game once: see <see cref="D3D11Cache"/>.</summary>
 /// <summary>A compile of what <paramref name="compiled"/> doesn't hold (Planner.MaterializeTopUp), and what came of it.</summary>
-public sealed class TopUp(IReadOnlySet<string> compiled, IReadOnlySet<string> again)
+public sealed class TopUp(IReadOnlySet<string> compiled, IReadOnlySet<string> again, bool nvidia = true)
 {
     /// <summary>The generated file's records, for what they leave out to go before anything is written; its blobs go through <see cref="See"/>.</summary>
     internal sealed class RecordsOnly(TopUp top) : MemoryStream
@@ -39,10 +39,14 @@ public sealed class TopUp(IReadOnlySet<string> compiled, IReadOnlySet<string> ag
 
     internal IReadOnlySet<string> Compiled => compiled;
     internal IReadOnlySet<string> Again => again;
+    internal bool Nvidia => nvidia;
     internal readonly List<Rec> Generated = [];
     internal readonly HashSet<string> RayQuery = [];
     internal List<Rec> Before = [];
     public readonly HashSet<string> Held = new(StringComparer.Ordinal), Redone = new(StringComparer.Ordinal);
+    public readonly Dictionary<string, List<string>> Moved = new(StringComparer.Ordinal);
+    internal ILookup<string, string>? SlotKeys;
+    public readonly HashSet<string> OldSlots = new(StringComparer.Ordinal);
     public long LeftOut { get; internal set; }
     public long SteamLeftOut { get; internal set; }
     public bool Written { get; internal set; }
@@ -282,7 +286,7 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
     /// hashes, so what both hold is compiled by each.</summary>
     static Plan WithSteam(Plan plan, IReadOnlyList<Vulkan.FozSource> sources, VendorCaps caps, bool rayTracing)
     {
-        var (names, vk) = Vulkan.VulkanPlan.Select(sources, caps, rayTracing);
+        var (names, vk) = FromFiles(() => Vulkan.VulkanPlan.Select(sources, caps, rayTracing));
         if (names.Count == 0) return plan;
         var s = plan.Stats;
         plan = plan with
@@ -413,9 +417,44 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
 
         (Plan Plan, string? Fingerprint) One(RulesFile r, string dir, IProgress<string>? l)
         {
-            var builder = new PlanBuilder(game, engine, index, recording, caps, dir, l, ct, maximum, Packs, Uses(game) ? SharedPacks : null, r, budget, CacheBudget, rayTracing, pairs) { Steps = steps };
-            return (builder.Build(), builder.PackFingerprint);
+            var leftOut = new Dictionary<string, string>();
+            while (true)
+            {
+                var builder = new PlanBuilder(game, engine, index, recording, caps, dir, l, ct, maximum, Packs, Uses(game) ? SharedPacks : null, r, budget, CacheBudget, rayTracing, pairs) { Steps = steps, LeftOut = leftOut };
+                try
+                {
+                    var built = builder.Build();
+                    if (leftOut.Count > 0) l?.Report(FormattableString.Invariant($"warning: {game.Name}: {leftOut.Count:N0} downloaded records the planner can't use left out of the plan (the first, {leftOut.First().Key}: {leftOut.First().Value})"));
+                    return (built, builder.PackFingerprint);
+                }
+                catch (PlanBuilder.StartOverException) { }   // leftOut grew, so this ends
+            }
         }
+    }
+
+    /// <summary>An exception a record may have caused: not a stop, a plan over its budget, a failure of the PC, or a throw out of
+    /// reading its files (<see cref="FromFiles"/>).</summary>
+    internal static bool DataFault(Exception e) => !OfFiles(e) && (e is AggregateException { InnerExceptions.Count: > 0 } a ? a.InnerExceptions.All(DataFault)
+        : e is EndOfStreamException or not (OperationCanceledException or PlanTooBigException or OutOfMemoryException or IOException
+            or UnauthorizedAccessException or TimeoutException or System.ComponentModel.Win32Exception));
+
+    const string FileFault = "scskiller.files";
+
+    static bool OfFiles(Exception e) => e.Data.Contains(FileFault)
+        || (e is AggregateException a ? a.InnerExceptions.Any(OfFiles) : e.InnerException is { } inner && OfFiles(inner));
+
+    /// <summary>A catch filter that never catches: it marks a throw as one of this PC's files, which no download is to blame for.</summary>
+    internal static bool MarkFileFault(Exception e)
+    {
+        e.Data[FileFault] = true;
+        return false;
+    }
+
+    /// <summary><paramref name="read"/>, a read of the game's or this PC's files; its throws pass as they are, marked.</summary>
+    internal static T FromFiles<T>(Func<T> read)
+    {
+        try { return read(); }
+        catch (Exception e) when (MarkFileFault(e)) { throw; }
     }
 
     readonly System.Runtime.CompilerServices.ConditionalWeakTable<Plan, string> seeded = new();
@@ -441,11 +480,11 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
     }
 
     /// <summary>What a plan compiles, one per pipeline: each record but root signatures and NVAPI states, keyed by its 'N'
-    /// record's key when it has one (the NVAPI state is in NVIDIA's cache key: the same PSO without it is another compile).</summary>
+    /// record's key when it has one that counts (<see cref="NvState.LastKeys"/>; the NVAPI state is in NVIDIA's cache key: the same
+    /// PSO without it is another compile).</summary>
     public static IEnumerable<(string Key, Rec Rec)> PlanInputs(IReadOnlyList<Rec> body)
     {
-        var nv = new Dictionary<string, string>();
-        foreach (var r in body.Where(r => r.Tag == 'N')) nv[NvState.Parse(r).Target] = r.Key;
+        var nv = NvState.LastKeys(body);
         return body.Where(r => r.Tag is not ('B' or 'N')).Select(r => (nv.GetValueOrDefault(r.Key, r.Key), r));
     }
 
@@ -464,7 +503,7 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
         Materialize(plan, game, engine, reader, recording, workDir, topUp, ct);
         if (topUp.Written) return true;
         GenRam.Drop(workDir);
-        foreach (var file in new[] { "scskiller.db", "scskiller_gen.db", SkippedFile }) File.Delete(Path.Combine(workDir, file));
+        foreach (var file in new[] { "scskiller.db", "scskiller_gen.db", FrontFile, SkippedFile }) File.Delete(Path.Combine(workDir, file));
         return false;
     }
 
@@ -481,6 +520,7 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
             return;
         }
         Directory.CreateDirectory(workDir);
+        File.Delete(Path.Combine(workDir, FrontFile));
         var mainDb = Path.Combine(workDir, "scskiller.db");
         IEnumerable<Rec> Recorded() => topUp == null ? Read(mainDb) : recording?.Lazy?.Invoke() ?? (recording != null && File.Exists(recording.DbPath) ? Read(recording.DbPath) : []);
         if (topUp != null) { }
@@ -554,6 +594,7 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
         reader.ReadShaders(game, engine, shaders, (h, b) => { lock (gen) { WriteBlob(gen, h, b); written.Add(h); if (rtLibs.Contains(h)) rtBytes[h] = b; Steps.Value?.Invoke("shaders read from the game", ++pulled, shaders.Count); } }, ct); // missing ones: skipped below
         // middleware pack entries: shader bytes from this install's copy of the DLL, entries it lacks a shader of are skipped
         var packed = body.Where(r => r.Tag == 'M').ToList();
+        IReadOnlyList<Rec> late = [];
         if (packed.Count > 0)
         {
             MiddlewarePacks.MaterializeResult m;
@@ -564,6 +605,7 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
                 finally { foreach (var file in new[] { mainDb, Path.Combine(workDir, "scskiller_gen.db"), Path.Combine(workDir, SkippedFile) }) File.Delete(file); }
                 throw;
             }
+            late = m.Entered ?? [];
             Log?.Report($"middleware packs: {m.Written} of {m.Entries} entries written, {m.AlreadyRecorded} already in the recording"
                 + (m.FilledFromDll > 0 ? $" ({m.FilledFromDll} with their shaders from the DLL)" : "")
                 + (m.Skipped > 0 ? $", {m.Skipped} skipped (shader not in this install's {string.Join(", ", m.SkippedByDll.Select(s => $"{s.Key} ({s.Value})"))})" : ""));
@@ -645,20 +687,27 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
         var leftOut = CommunityLeftOut(Recorded().Where(r => IsStateObject(r.Tag)), community, covered.Contains);
         var tail = new List<Rec>();
         bool Moved(Rec r) => community != null && IsStateObject(r.Tag) && community.Contains(r.Key);
+        // the driver rejects one naming no shader (PlanBuilder counts it): never replayed, never skipped
+        bool Unrun(Rec r) => NamesNoShader(r);
         bool Stays(Rec r)
         {
             if (r.Tag is 'B' or 'W') return true;
             // a left-out state object's 'N' would apply to the plan's collection of the same key
             if (r.Tag == 'N' && r.Payload.Length == NvState.Size && leftOut.Contains(NvState.Parse(r).Target)) return false;
-            if (r.Tag == 'L' || Moved(r) || !Keep(r) || IsStateObject(r.Tag) && !ParseStateObject(r).Depends.All(keptKeys.Contains)) return false;
+            if (r.Tag == 'L' || Moved(r) || Unrun(r) || !Keep(r) || IsStateObject(r.Tag) && !ParseStateObject(r).Depends.All(keptKeys.Contains)) return false;
             keptKeys.Add(r.Key);
             return true;
         }
+        // the recording's first pipelines as this compile replays them, whatever an earlier one created already
+        var front = new List<Rec>();
+        var hasFront = OperatingSystem.IsWindows() && plan.VendorProfile.StartsWith("nvidia");
         foreach (var r in Recorded())
         {
             mainCount++;
-            if (Stays(r)) keptCount++;
-            else if (r.Tag is 'L' or 'N') flagCount++;   // not pipelines: never counted as skipped
+            var stays = Stays(r);
+            if (stays && hasFront && front.Count < FrontCount && r.Tag is 'G' or 'C' or 'S') front.Add(r);
+            if (stays) keptCount++;
+            else if (r.Tag is 'L' or 'N' || Unrun(r)) flagCount++;   // not counted as skipped
             else if (Moved(r))
             {
                 movedCount++;
@@ -682,6 +731,8 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
         var keptTemplates = templates.Where(Keep).ToList();
         skipped += mainCount - flagCount - keptCount - movedCount + templates.Count - keptTemplates.Count + items.Count - keptItems.Count;
         foreach (var r in keptTemplates) Write(gen, r.Tag, r.Payload);
+        // too few recorded: the plan's own first ones, never a middleware pack's
+        if (hasFront) front.AddRange(keptTemplates.Where(r => !NamesNoShader(r) && Resolved(r)).Take(FrontCount - front.Count));
         foreach (var r in keptItems) Write(gen, r.Tag, r.Payload);
         var keptPsos = keptTemplates.Concat(keptItems).Select(r => r.Key).ToHashSet();
         foreach (var r in body.Where(r => r.Tag == 'N' && keptPsos.Contains(NvState.Parse(r).Target))) Write(gen, r.Tag, r.Payload); // the NVAPI state they're created with
@@ -702,17 +753,57 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
             if (nv is { } x) { var r = new NvState(new Rec('R', so).Key, x.Slot, x.Space, 2, x.Options).ToRec(); Write(gen, r.Tag, r.Payload); }
         }
         foreach (var r in tail.Where(r => tailKeys.Contains(r.Key))) Write(gen, r.Tag, r.Payload);
+        // created earlier they move the driver's cache keys of what follows them
+        if (late.Count > 0) Write(gen, LateMark, []);
+        foreach (var r in late) Write(gen, r.Tag, r.Payload);
         if (movedCount > 0) Log?.Report($"{game.Name}: {leftOut.Count:N0} community ray tracing state objects left out (the plan's collections compile their libraries), {tailKeys.Count:N0} compiled last");
         File.WriteAllText(Path.Combine(workDir, SkippedFile), $"{skipped} {needsRecording}");
         if (skipped > 0) Log?.Report($"{skipped} PSO{(skipped == 1 ? "" : "s")} skipped: a shader not in this install (not replayed, not counted as failed)"
             + (needsRecording > 0 ? $"; {needsRecording} of them flagged by the community recording: built at run time or by a mod, only a recording on this PC has them" : ""));
-        if (topUp == null) return;
+        // every shader of want from where it is: the recording, the plan, the game's files, its DLLs. What none has stays in want
+        void ReadBlobs(HashSet<string> want, Action<string, byte[]> to)
+        {
+            var recorded = want.Count(inMain.Contains);
+            if (recorded > 0)
+                foreach (var r in Recorded())
+                {
+                    if (r.Tag != 'B' || Hex(r.Payload.AsSpan(0, 20)) is not { } h || !want.Remove(h)) continue;
+                    to(h, r.Payload[20..]);
+                    if (--recorded == 0) break;
+                }
+            foreach (var r in body.Where(r => r.Tag == 'B'))
+                if (Hex(r.Payload.AsSpan(0, 20)) is var h && want.Remove(h)) to(h, r.Payload[20..]);
+            var rest = want.ToHashSet();
+            if (rest.Count > 0) reader.ReadShaders(game, engine, rest, (h, b) => { lock (want) if (want.Remove(h)) to(h, b); }, ct);
+            foreach (var (h, b) in Middleware.Blobs(game, want.ToHashSet()))
+                if (Hex(SHA1.HashData(b)) == h && want.Remove(h)) to(h, b);
+        }
+        var frontNames = Rehydrate.References(front);
+        frontNames.IntersectWith(written);
+        var frontBlobs = new Dictionary<string, byte[]>();
+        void WriteFront()
+        {
+            var whole = front.Where(r => Rehydrate.References([r]).All(frontBlobs.ContainsKey)).ToList();
+            if (whole.Count < front.Count) Log?.Report($"{game.Name}: {front.Count - whole.Count} of the first {front.Count} pipelines miss a shader: not created first");
+            if (whole.Count == 0) return;
+            var keys = whole.Select(r => r.Key).ToHashSet();
+            using var f = File.Create(Path.Combine(workDir, FrontFile));
+            foreach (var (h, b) in frontBlobs) WriteBlob(f, h, b);
+            foreach (var r in body.Concat(nvOfMain).Where(r => r.Tag == 'N' && r.Payload.Length == NvState.Size && keys.Contains(NvState.Parse(r).Target)).Concat(whole)) Write(f, r.Tag, r.Payload);
+        }
+        if (topUp == null)
+        {
+            if (frontNames.Count > 0) ReadBlobs([.. frontNames], (h, b) => frontBlobs[h] = b);
+            WriteFront();
+            return;
+        }
 
         keptKeys.Clear();   // the same walk again
         var main = Recorded().Where(r => r.Tag != 'B' && Stays(r)).ToList();
         var generated = topUp.Generated;
         topUp.Before = [.. main, .. generated];
-        (var dropped, topUp.LeftOut) = App.CompiledItems.LeftOut(topUp.Before, topUp.Compiled, topUp.Held, topUp.Again, topUp.Redone);
+        topUp.SlotKeys = recording?.Slots?.Keys;
+        (var dropped, topUp.LeftOut) = App.CompiledItems.LeftOut(topUp.Before, topUp.Compiled, topUp.Held, topUp.Again, topUp.Redone, topUp.Moved, topUp.Nvidia, topUp.SlotKeys, topUp.OldSlots);
         bool Stay(Rec r) => !dropped.Contains(r.Key);
         var named = Rehydrate.References(topUp.Before.Where(Stay));
         named.IntersectWith(written);
@@ -722,16 +813,14 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
         if (!GenInMemory) Log?.Report("the plan's shaders: all in scskiller_gen.db");
         using (var f = GenInMemory ? new GenRam(workDir, kept, Log) : kept)
         {
-            foreach (var r in Recorded())
-                if (r.Tag == 'B' && named.Remove(Hex(r.Payload.AsSpan(0, 20)))) Write(f, r.Tag, r.Payload);
-            foreach (var r in body.Where(r => r.Tag == 'B'))
-                if (named.Remove(Hex(r.Payload.AsSpan(0, 20)))) Write(f, r.Tag, r.Payload);
-            var rest = named.ToHashSet();
-            if (rest.Count > 0) reader.ReadShaders(game, engine, rest, (h, b) => { lock (named) if (named.Remove(h)) WriteBlob(f, h, b); }, ct);
-            foreach (var (h, b) in Middleware.Blobs(game, named.ToHashSet()))
-                if (Hex(SHA1.HashData(b)) == h && named.Remove(h)) WriteBlob(f, h, b);
+            ReadBlobs([.. named, .. frontNames], (h, b) =>
+            {
+                if (named.Remove(h)) WriteBlob(f, h, b);
+                if (frontNames.Contains(h)) frontBlobs[h] = b;
+            });
             foreach (var r in generated.Where(Stay)) Write(f, r.Tag, r.Payload);
         }
+        WriteFront();
         topUp.Written = named.Count == 0;
         if (topUp.Written) Log?.Report($"{game.Name}: {topUp.LeftOut:N0} pipelines left out before the work files were written");
     }
@@ -739,6 +828,11 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
     /// <summary>Written by Materialize into the work folder: how many PSOs it skipped (a shader not in this
     /// install), then how many of those need a recording on this PC (an 'L' flag), as two numbers.</summary>
     public const string SkippedFile = "skipped.txt";
+
+    /// <summary>The recording's first <see cref="FrontCount"/> pipelines, then the plan's, with their shaders, NVIDIA on Windows only: every compile
+    /// process creates them before its items, since what a process creates first decides the driver's cache keys of the rest.</summary>
+    public const string FrontFile = "scskiller_front.db";
+    const int FrontCount = 8;
 
     /// <summary>The PSOs a materialized work folder skipped (<see cref="SkippedFile"/>); 0 when it doesn't say.</summary>
     public static long SkippedIn(string workDir) => SkippedCount(workDir, 0);
@@ -805,27 +899,58 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
         };
     }
 
-    /// <summary>The recorded pipelines another GPU vendor's game made: the root signature is the engine rule's construction for
-    /// the other vendor (<see cref="ReRule.OtherCbvBase"/>) and not this one's, so the game here never creates them (RE Requiem
-    /// demo: a shared recording of 15,758 pipelines in the layout off NVIDIA). Null when the rule builds the same everywhere.</summary>
-    internal static Func<Rec, bool>? OtherVendors(EngineInfo engine, ShaderIndex index, VendorCaps caps, IEnumerable<Rec> db)
+    /// <summary>The engine's rule builds another root signature on NVIDIA than elsewhere (<see cref="ReRule.OtherCbvBase"/>).</summary>
+    internal static bool HasVendorForms(EngineInfo engine) => RulesFile.Current.RuleFor(engine) is { RootSignature.Re.OtherCbvBase: not null };
+
+    // each vote is a byte-for-byte rebuild, so few are enough
+    const int MinFormVotes = 50;
+
+    /// <summary>The form the game here creates its root signatures in: the one at least 99% of this PC's records made on this
+    /// GPU are in, else the GPU's own. Left out are the pipelines another GPU vendor's game made: in the other form, so the game
+    /// here never creates them (RE Requiem demo: a shared recording of 15,758 pipelines in the layout off NVIDIA). This PC's
+    /// records never are, unless known to be made on another GPU. Null when the rule builds the same everywhere.</summary>
+    /// <param name="db">the recordings' union</param>
+    /// <param name="local">this PC's recording</param>
+    /// <param name="gpu">this GPU in <see cref="App.Recordings.Origins"/></param>
+    internal static VendorForm? VendorFormOf(EngineInfo engine, ShaderIndex index, VendorCaps caps, IEnumerable<Rec> db, string local, string gpu)
     {
-        if (RulesFile.Current.RuleFor(engine) is not { RootSignature.Re.OtherCbvBase: not null } rule) return null;
+        if (!HasVendorForms(engine) || RulesFile.Current.RuleFor(engine) is not { } rule) return null;
         var nvidia = caps.Profile.StartsWith("nvidia");
         var blobs = db.Where(r => r.Tag == 'B' && r.Payload.Length > 20).GroupBy(r => Hex(r.Payload.AsSpan(0, 20))).ToDictionary(g => g.Key, g => g.First().Payload[20..]);
-        return r =>
+        var keep = new HashSet<string>();
+        var (same, other) = (0, 0);
+        if (File.Exists(local))
         {
-            if (r.Tag is not ('G' or 'C' or 'S')) return false;
+            var origins = App.Recordings.Origins(local);
+            var here = origins.GetValueOrDefault(gpu) ?? [];
+            var elsewhere = origins.Where(o => o.Key != gpu).SelectMany(o => o.Value).ToHashSet();
+            foreach (var r in Read(local))
+            {
+                if (r.Tag is not ('G' or 'C' or 'S')) continue;
+                var key = r.Key;
+                if (elsewhere.Contains(key)) continue;
+                keep.Add(key);
+                if (!here.Contains(key) || Form(r) is not { } made) continue;
+                if (made == nvidia) same++;
+                else other++;
+            }
+        }
+        var use = other >= MinFormVotes && other >= 0.99 * (same + other) ? !nvidia : nvidia;
+        return new(use, r => r.Tag is 'G' or 'C' or 'S' && !keep.Contains(r.Key) && Form(r) == !use);
+
+        // NVIDIA's (true) or the other; null: the rule rebuilds it in neither
+        bool? Form(Rec r)
+        {
             var p = Parse(r);
-            if (!blobs.TryGetValue(p.Rs, out var blob) || !p.Stages.Values.All(index.Shaders.ContainsKey)) return false;
+            if (!blobs.TryGetValue(p.Rs, out var blob) || !p.Stages.Values.All(index.Shaders.ContainsKey)) return null;
             var st = p.Stages.ToDictionary(x => (Stage)x.Key, x => index.Shaders[x.Value]);
             bool Built(bool nv)
             {
                 try { return RootSig.Serialize(RootSig.Build(rule, st, true, nvidia: nv), RootSig.Samplers(blob)).AsSpan().SequenceEqual(blob); }
                 catch (RootSig.SerializeException) { return false; }
             }
-            return !Built(nvidia) && Built(!nvidia);
-        };
+            return Built(nvidia) ? nvidia : Built(!nvidia) ? !nvidia : null;
+        }
     }
 
     /// <summary>A pipeline's stages share one root signature: shaders that carry theirs (RTS0) must carry the same.</summary>
@@ -937,6 +1062,10 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
         return list;
     }
 }
+
+/// <summary>The GPU vendor's form a plan's root signatures are built in (<see cref="Planner.VendorFormOf"/>): NVIDIA's or the
+/// other, and the recorded pipelines another vendor's game made.</summary>
+internal sealed record VendorForm(bool Nvidia, Func<Rec, bool> LeftOut);
 
 /// <summary>What one <see cref="Planner.Build"/> may take: the process's managed heap (the index in it) and the wall time.
 /// The planner's loops call <see cref="Tick"/>; over either, it throws <see cref="PlanTooBigException"/> before the plan file

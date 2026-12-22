@@ -268,6 +268,7 @@ public partial class App : Application
         Updater.Start();
         // a launch, not a toast's relaunch: its activation wouldn't survive the restart
         if (!args.Any(a => a.StartsWith(InstanceIdentity.ToastRelaunchArg, StringComparison.Ordinal))) _ = Updater.ApplyAtStartAsync(args);
+        else Updater.Waits("a notification started SCSKiller.");
         if (Updater.HasResume)   // restarted by "Restart to update": the queue goes on once the games are known
             _ = real.ScanAsync(CancellationToken.None).ContinueWith(_ => Host.Ui.TryEnqueue(Updater.ResumeQueue));
         CreateTray(desktop);
@@ -315,7 +316,7 @@ public partial class App : Application
         try
         {
             var core = Host.Core;
-            await quit.StopAsync(core, () => { Main.Hide(); UpdateTip(); });
+            await quit.StopAsync(core, () => { Main.Hide(); UpdateTip(); }, (core as ScsKiller)?.Log);
             stopWatching.Cancel();
             await Task.WhenAny(watcher, Task.Delay(1000));   // let a poll's refresh in flight finish
             if (core is ScsKiller { Log: AppLog log }) await log.FlushAsync(TimeSpan.FromSeconds(1));

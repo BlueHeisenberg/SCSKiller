@@ -21,8 +21,10 @@ public sealed class FakeScsKiller : IScsKiller
     /// creates csv when SCSKILLER_FAKE_FRAMES names one (screenshots of a measured session).</summary>
     static FrameReport? SampleFrames()
     {
+#if SCSK_TEST_HOOKS
         if (Environment.GetEnvironmentVariable("SCSKILLER_FAKE_FRAMES") is { Length: > 0 } dir)
             return FrameLog.Read(Path.Combine(dir, FrameLog.FileName), Path.Combine(dir, "scskiller_creates.csv"));
+#endif
         Hitch[] hitches = [new(TimeSpan.FromSeconds(3), 2_430, HitchCause.Loading), new(TimeSpan.FromSeconds(186), 77, HitchCause.Shader),
             new(TimeSpan.FromSeconds(247), 180, HitchCause.Other), new(TimeSpan.FromSeconds(611), 1_309, HitchCause.Loading),
             new(TimeSpan.FromSeconds(615), 62, HitchCause.Shader), new(TimeSpan.FromSeconds(1_020), 55, HitchCause.Other)];
@@ -304,8 +306,12 @@ public sealed class FakeScsKiller : IScsKiller
     const string AvFailure = "couldn't install: Windows Security or another antivirus removed the recorder file";
 
     /// <summary>SCSKILLER_TEST_READ_FAIL: throws, as a failing driver read would, to test that a background read can't end the app.</summary>
+#if SCSK_TEST_HOOKS
     public long OldDriverBytes() => Environment.GetEnvironmentVariable("SCSKILLER_TEST_READ_FAIL") is { Length: > 0 }
         ? throw new InvalidOperationException("SCSKILLER_TEST_READ_FAIL") : SampleCaches.Bytes(CacheGroupKind.OldDriver);
+#else
+    public long OldDriverBytes() => SampleCaches.Bytes(CacheGroupKind.OldDriver);
+#endif
 
     static CacheInventory SampleCaches { get; } = new(
         [new("DirectX 12 and 11", $@"{SampleLocal}\NVIDIA\DXCache", true, null, false, (long)(105.35 * (1L << 30)))],
@@ -354,6 +360,7 @@ public sealed class FakeScsKiller : IScsKiller
     public void ShowGames() { HideGames = false; GameChanged?.Invoke(Games[0]); }
     public IReadOnlyList<QueueItem> Queue { get { lock (gate) return queue.ToList(); } }
     public event Action<GameState>? GameChanged;
+    public IReadOnlyList<string> DeadLibraries { get; set; } = [];
     public event Action<QueueItem>? QueueChanged;
 
     public async Task<IReadOnlyList<GameState>> ScanAsync(CancellationToken ct, bool userRequested = false)

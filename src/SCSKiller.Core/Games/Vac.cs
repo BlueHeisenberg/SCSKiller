@@ -22,7 +22,7 @@ public static class Vac
     static readonly TimeSpan RetryFailed = TimeSpan.FromSeconds(30);
 
     static readonly object Gate = new();
-    static (string Path, string Stamp, Dictionary<uint, SteamApp>? Apps, string? Error, Stopwatch Age)? _cache;
+    static (string Path, string Stamp, Dictionary<uint, SteamApp>? Apps, bool Whole, bool Kept, string? Error, Stopwatch Age)? _cache;
 
     /// <param name="Vac">true = Steam marks it VAC, false = Steam's info says it isn't, null = no usable info</param>
     /// <param name="LaunchExes">the file names of the exes its launch options start, every branch's</param>
@@ -84,7 +84,7 @@ public static class Vac
     {
         var names = StringComparison.OrdinalIgnoreCase;
         var s = Path.DirectorySeparatorChar;
-        bool Holds(string dir, string p) => p.Equals(dir, names) || p.StartsWith(Path.TrimEndingDirectorySeparator(dir) + s, names);
+        bool Holds(string dir, string p) => p.Equals(dir, names) || p.StartsWith(dir.TrimEnd(s) + s, names);
         // every library must be known: one libraryfolders.vdf doesn't list could hold a Steam game's folder linked here
         if (!SteamSource.Values(File.ReadAllText(Path.Combine(steamRoot, "steamapps", "libraryfolders.vdf")), "path").Any()) return false;
         var folders = new List<string>();
@@ -106,15 +106,23 @@ public static class Vac
                 if (paths.Any(p => Holds(lib, p))) return false;
                 continue;
             }
+            // one that can't be read leaves only its own library's folders unowned for sure (a link: SteamManifests.Verdict)
+            var here = paths.Any(p => Holds(lib, p));
             foreach (var acf in Directory.GetFiles(apps, "appmanifest_*.acf"))
             {
-                var text = File.ReadAllText(acf);
+                string text;
+                try { text = File.ReadAllText(acf); }
+                catch (Exception e) when (!here && e is (IOException or UnauthorizedAccessException)) { continue; }
                 var dirs = SteamSource.Values(text, "installdir").ToList();
                 var ids = SteamSource.Values(text, "appid").ToList();
                 if (dirs.Any(d => folders.Any(f => f.Equals(d, names)))) return false;
                 if (SteamSource.KeyValues(text) is not { Count: 1 } top || !top.ContainsKey("AppState") || top["AppState"] is not Dictionary<string, object>
                     || dirs.Count != 1 || ids.Count != 1 || ids[0] is not { Length: > 0 and <= 10 } digits || !digits.All(char.IsAsciiDigit)
-                    || !uint.TryParse(digits, out var id) || id == 0 || dirs[0] is "" or "." or ".." || dirs[0].IndexOfAny(['\\', '/', ':']) >= 0) return false;
+                    || !uint.TryParse(digits, out var id) || id == 0 || dirs[0] is "" or "." or ".." || dirs[0].IndexOfAny(['\\', '/', ':']) >= 0)
+                {
+                    if (here) return false;
+                    continue;
+                }
                 var folder = Path.Combine(apps, "common", dirs[0]);
                 if (GameFiles.FinalPath(folder) is { } owner ? paths.Any(p => Holds(owner, p)) : Directory.Exists(folder) || File.Exists(folder)) return false;
             }
@@ -150,14 +158,27 @@ public static class Vac
             if (!SteamSource.Values(File.ReadAllText(Path.Combine(steamRoot, "steamapps", "libraryfolders.vdf")), "path").Any()) return false;
             var libraries = Libraries(steamRoot);
             if (LeftOut(libraries, leftOut)) return false;
+            // one that doesn't answer is passed over, as the proxy does: a game in it isn't found below
+            libraries = SteamManifests.Answering(libraries);
             if (!libraries.Any(lib => Path.Combine(lib, "steamapps", "compatdata", id, "pfx", "drive_c") is var drive
                     && Game(drive, full) && GameFiles.FinalPath(drive) is { } on && Game(on, real))) return false;
             bool Holds(string? f) => f != null && (real.Equals(f, names) || real.StartsWith(Path.EndsInDirectorySeparator(f) ? f : f + s, names));
-            foreach (var lib in libraries)
+            List<(string Path, bool MayLink, bool Folder)> In(string part) => libraries.Select(lib => Path.Combine(lib, "steamapps", part))
+                .SelectMany(at => Entries(at).Select(e => (Path.Combine(at, e.Name), e.MayLink, e.Folder))).ToList();
+            var games = In("common");
+            var prefixes = In("compatdata").Where(e => Path.GetFileName(e.Path) != id).ToList();
+            SteamManifests.AskLinks(games.Concat(prefixes));
+            if (games.Any(e => Holds(SteamManifests.Final(e.Path, e.MayLink, e.Folder).Path))) return false;
+            foreach (var inner in new[] { "pfx", "drive_c", null })
             {
-                if (Entries(Path.Combine(lib, "steamapps", "common")).Any(f => Holds(Real(f)))) return false;
-                if (Entries(Path.Combine(lib, "steamapps", "compatdata")).Any(d => Path.GetFileName(d) != id
-                        && new[] { d, Path.Combine(d, "pfx"), Path.Combine(d, "pfx", "drive_c") }.Any(p => Holds(Real(p))))) return false;
+                var next = new List<(string Path, bool MayLink, bool Folder)>();
+                foreach (var e in prefixes)
+                {
+                    var (on, silent) = SteamManifests.Final(e.Path, e.MayLink, e.Folder);
+                    if (Holds(on)) return false;
+                    if (inner != null && on != null && !silent) next.Add((Path.Combine(e.Path, inner), true, true));
+                }
+                SteamManifests.AskLinks(prefixes = next);
             }
             return true;
         }
@@ -189,26 +210,22 @@ public static class Vac
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException) { return false; }
     }
 
-    // a folder's entries, none when it isn't there; one that can't be listed throws
-    static string[] Entries(string dir)
+    // a library folder's entries, none when it isn't there or is offline; one that can't be listed throws
+    static IReadOnlyList<(string Name, bool MayLink, bool Folder)> Entries(string dir)
     {
-        try { return Directory.GetFileSystemEntries(dir); }
-        catch (DirectoryNotFoundException) { return []; }
-    }
-
-    // the path's real path, null when nothing is there (a link to nothing included); one that can't be told throws
-    static string? Real(string path)
-    {
-        if (GameFiles.FinalPath(path) is { } real) return real;
-        try { File.GetAttributes(path); }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
-        return null;
+        try { return GameFiles.Entries(dir); }
+        catch (Exception e) when (e is DirectoryNotFoundException || SteamSource.Offline(e)) { return []; }
     }
 
     /// <summary>The game is VAC. <paramref name="steamRoot"/>, <paramref name="appinfo"/>: Steam's folder and its appinfo.vdf
     /// (default: Steam's own). <paramref name="leftOut"/>: the folders the user left out, never read: a non-Steam game in
     /// its own prefix is VAC while a Steam library is left out (<see cref="InOwnPrefix"/>).</summary>
-    public static bool Is(Game g, string? appinfo = null, string? steamRoot = null, Func<string, bool>? leftOut = null)
+    public static bool Is(Game g, string? appinfo = null, string? steamRoot = null, Func<string, bool>? leftOut = null) => Verdict(g, appinfo, steamRoot, leftOut) != false;
+
+    /// <summary><see cref="Is"/> as Steam's data says it: true = marked VAC (or one of <see cref="Valve"/>), false = not VAC,
+    /// null = Steam's data can't say. Null counts as VAC for the recorder, only the text says it couldn't be checked.</summary>
+    /// <param name="passed"><see cref="SteamManifests.Verdict"/>'s</param>
+    public static bool? Verdict(Game g, string? appinfo = null, string? steamRoot = null, Func<string, bool>? leftOut = null, Action<string?>? passed = null)
     {
         var root = steamRoot ?? SteamSource.Root();
         var path = appinfo ?? SteamSource.AppInfoPath(root);
@@ -216,15 +233,32 @@ public static class Vac
         // a non-Steam game in its own prefix is no Steam app's, as outside every library
         if (steam && id == null && SteamShortcuts.AppId(g.Id) is { } own && InOwnPrefix(own, g.InstallDir, root, leftOut) && InOwnPrefix(own, g.ExePath, root, leftOut))
             steam = false;
-        if (steam && (id is not { } app || Valve.Contains(app) || Apps(path) is not { } apps || apps.GetValueOrDefault(app)?.Vac != false)) return true;
-        // Steam's app info there but unreadable can't say, as the proxy's named_vac refuses it
-        return Named(g).Any(n => Valve.Contains(n) || (Apps(path) is { } info ? info.GetValueOrDefault(n) is { Vac: true or null } : SteamSource.AppInfoStamp(path).Length > 0));
+        bool? Listed(uint app, bool? unlisted) => Valve.Contains(app) ? true : Vac.Listed(path, app, unlisted);
+        bool? verdict = !steam ? false : id is { } app ? Listed(app, unlisted: null) : null;
+        if (verdict == true) return true;
+        // a named app absent from appinfo.vdf isn't VAC, as the proxy's named_vac
+        var unread = false;
+        foreach (var v in Named(g, () => unread = true).Select(n => Listed(n, unlisted: false)))
+            if (v != false)
+            {
+                if (v == true) return true;
+                verdict = null;
+            }
+        if (unread) verdict = null;   // the recorder refuses there too
+        if (passed != null && SteamSource.RootGone(steamRoot)) passed(null);   // not by its name: one the user left out wouldn't count
+        try { return g.ExePath.Length > 0 && SteamManifests.Verdict(g.ExePath, root, n => Listed(n, unlisted: null), leftOut, passed) is var owned and not false ? owned : verdict; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
     }
+
+    // appinfo.vdf missing beside a Steam library, as the proxy's named_vac refuses it
+    static bool NoAppInfoInstalled(string path) =>
+        path.Length > 0 && !SteamSource.Absent(Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(path)) ?? "", "steamapps"));
 
     /// <summary>The app ids the steam_appid.txt files name in the folders the proxy's vac_named reads (folders_to: the exe's
     /// folder and each one above it up to the install folder; the install folder alone besides it when it isn't above it, a root the proxy refuses),
-    /// read as it reads them: leading digits after a BOM and blanks. A file without them, or one that can't be read, names none.</summary>
-    internal static IEnumerable<uint> Named(Game g)
+    /// read as it reads them: leading digits after a BOM and blanks. A file without them names none.</summary>
+    /// <param name="unread">called for a file that is there and can't be read, or is over the proxy's cap</param>
+    internal static IEnumerable<uint> Named(Game g, Action? unread = null)
     {
         var any = new EnumerationOptions { MatchCasing = MatchCasing.CaseInsensitive, IgnoreInaccessible = true, AttributesToSkip = 0 };
         static string Sep(string p) => Path.EndsInDirectorySeparator(p) ? p : p + Path.DirectorySeparatorChar;
@@ -249,13 +283,22 @@ public static class Vac
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException) { files = []; }
             foreach (var f in files)
             {
-                byte[] b;
+                byte[]? b = null;
                 try
                 {
-                    if (new FileInfo(f).Length > 4096) continue;
-                    b = File.ReadAllBytes(f);
+                    using var s = GameFiles.OpenRegular(f);
+                    if (s is { Length: <= 4096 }) s.ReadExactly(b = new byte[s.Length]);
                 }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    if (SteamSource.Absent(f)) continue;
+                    b = null;
+                }
+                if (b == null)
+                {
+                    unread?.Invoke();
+                    continue;
+                }
                 var bom = b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF ? 3 : 0;
                 var t = System.Text.Encoding.Latin1.GetString(b, bom, b.Length - bom);
                 var digits = new string(t.TrimStart(' ', '\t', '\r', '\n', '\v', '\f', '+').TakeWhile(char.IsAsciiDigit).ToArray());
@@ -270,36 +313,52 @@ public static class Vac
     public static IEnumerable<string> LaunchExes(Game g, string? steamRoot = null)
     {
         var root = steamRoot ?? SteamSource.Root();
-        return AppId(g, root, out _) is { } app && Apps(SteamSource.AppInfoPath(root))?.GetValueOrDefault(app) is { } a ? a.LaunchExes : [];
+        return AppId(g, root, out _) is { } app && Apps(SteamSource.AppInfoPath(root), out _)?.GetValueOrDefault(app) is { } a ? a.LaunchExes : [];
     }
 
-    /// <summary>Why Steam's appinfo.vdf can't be read, with its path; null when it reads.</summary>
+    /// <summary>Why Steam's appinfo.vdf can't be read whole, with its path; null when it reads.</summary>
     public static string? ReadError(string? steamRoot = null)
     {
         var path = SteamSource.AppInfoPath(steamRoot ?? SteamSource.Root());
         if (path.Length == 0) return "appinfo.vdf: STEAM_COMPAT_CLIENT_INSTALL_PATH has no Windows path";
         lock (Gate)
-            return Apps(path) == null && _cache is { Error: { } error } c && c.Path == path ? $"{path}: {error}" : null;
+            return Apps(path, out var whole) is var _ && !whole && _cache is { Error: { } error } c && c.Path == path ? $"{path}: {error}" : null;
     }
 
     /// <summary>Every app of appinfo.vdf. VAC: null without a common section, or with neither categories nor complete info.
-    /// Null when the file can't be read. Read again when it changes; a failed read again after <see cref="RetryFailed"/>.</summary>
-    static Dictionary<uint, SteamApp>? Apps(string path)
+    /// Null when it can't be read; without <paramref name="whole"/>, apps are missing: those after the damage, or an unread
+    /// shard's. Read again when it changes; a failed or damaged read again after <see cref="RetryFailed"/>.</summary>
+    static Dictionary<uint, SteamApp>? Apps(string path, out bool whole)
     {
+        whole = false;
         if (path.Length == 0) return null;
         var stamp = SteamSource.AppInfoStamp(path);
         lock (Gate)
         {
-            if (_cache is { } c && c.Path == path && c.Stamp == stamp && (c.Apps != null || c.Age.Elapsed < RetryFailed)) return c.Apps;
+            if (_cache is { } c && c.Path == path && c.Stamp == stamp && (c.Kept || c.Age.Elapsed < RetryFailed))
+            {
+                whole = c.Whole;
+                return c.Apps;
+            }
             var states = new Dictionary<uint, uint>();
             string? error = stamp.Length > 0 ? null : "missing";
-            var apps = (stamp.Length > 0 ? SteamSource.Apps(path, null, states, e => error = e) : null)
+            var partly = new SteamSource.UnreadShards();
+            var apps = (stamp.Length > 0 ? SteamSource.Apps(path, null, states, e => error = e, out whole, partly) : null)
                 ?.ToDictionary(a => a.Key, a => new SteamApp(Verdict(a.Value, states.GetValueOrDefault(a.Key)), LaunchExes(a.Value)));
             // an entry that doesn't parse is listed without usable info, as the proxy's damaged entry
             if (apps != null) foreach (var id in states.Keys) apps.TryAdd(id, new SteamApp(null, []));
-            _cache = (path, stamp, apps, apps == null ? error ?? "unreadable" : null, Stopwatch.StartNew());
+            var shardsUnread = apps != null && partly.Why != null;
+            _cache = (path, stamp, apps, whole, whole || shardsUnread && partly.Lasting, whole || shardsUnread ? null : error ?? "unreadable", Stopwatch.StartNew());
             return apps;
         }
+    }
+
+    /// <summary>What Steam's app info says of <paramref name="app"/>: its own entry's verdict, <paramref name="unlisted"/> when the
+    /// list read to its end doesn't hold it or no Steam is there, null when neither can be told.</summary>
+    static bool? Listed(string path, uint app, bool? unlisted)
+    {
+        var apps = Apps(path, out var whole);
+        return apps?.GetValueOrDefault(app) is { } entry ? entry.Vac : whole || apps == null && SteamSource.AppInfoStamp(path).Length == 0 && !NoAppInfoInstalled(path) ? unlisted : null;
     }
 
     static bool? Verdict(Dictionary<string, object> app, uint state) =>

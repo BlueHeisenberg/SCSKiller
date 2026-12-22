@@ -21,6 +21,10 @@ namespace SCSKiller.Core.Planning;
 /// only the game's is shared (<see cref="HashOnly.Canonical"/>). Hashes are lowercase hex here; all-zero = none.</summary>
 public static partial class PsoDb
 {
+    /// <summary>An empty record in scskiller_gen.db: the pipelines behind it (the middleware packs') are the warm's D3D12 items
+    /// after the plan's, wherever a reader numbers them as the proxy does.</summary>
+    public const char LateMark = 'K';
+
     public readonly record struct Rec(char Tag, byte[] Payload)
     {
         public string Key => Hex(SHA1.HashData([(byte)Tag, .. Payload]));
@@ -250,6 +254,14 @@ public static partial class PsoDb
         return new Pso(rs, st, layout, topo);
     }
 
+    /// <summary>A 'G' or 'S' record with every shader zero (the server accepts one): nothing to plan or create.</summary>
+    public static bool NamesNoShader(Rec r)
+    {
+        if (r.Tag is not ('G' or 'S')) return false;
+        try { return Parse(r).Stages.Count == 0; }
+        catch (Exception e) when (e is InvalidDataException or ArgumentException or KeyNotFoundException or IndexOutOfRangeException or OverflowException) { return false; }
+    }
+
     /// <summary>A 'G', 'C', 'S' or 'P' record naming root signature <paramref name="rs"/> in place of its own.</summary>
     public static Rec WithRootSignature(Rec r, string rs)
     {
@@ -265,6 +277,8 @@ public static partial class PsoDb
         Convert.FromHexString(rs).CopyTo(p, at);
         return new Rec(r.Tag, p);
     }
+
+    public static IEnumerable<(uint Type, byte[] Body)> StreamParts(Rec r) => r.Tag == 'S' ? Subobjects(r.Payload).Select(x => (x.Type, r.Payload[x.At..x.End])) : [];
 
     /// <summary>An 'S' payload's subobjects in order: type, where its body starts and where it ends.</summary>
     static IEnumerable<(uint Type, int At, int End)> Subobjects(byte[] p)
@@ -370,8 +384,62 @@ public static partial class PsoDb
         /// (<see cref="RtCollections.OptionFixes"/>).</summary>
         public const uint GlobalOptions = 0x100;
 
-        /// <summary>No slot and no options: nothing NVIDIA keys on.</summary>
-        public bool Bare => Slot == uint.MaxValue && Options == 0;
+        /// <summary>Scope bit of a record from a recorder that takes a thread's slot only from the game's own calls for it. Without
+        /// it the slot may be another value (<see cref="ThreadSlots"/>).</summary>
+        public const uint KnownSlot = 0x200;
+
+        /// <summary>From here on a slot is past any register a shader declares: a pointer-like value, another per process, that
+        /// the warm creates without (proxy.cpp load_file).</summary>
+        const uint WildSlot = 0x10000;
+
+        /// <summary>The state as the warm sets it: a wild slot is none, and <see cref="KnownSlot"/> tells it nothing.</summary>
+        public NvState AsSet => (Slot is >= WildSlot and not uint.MaxValue ? this with { Slot = uint.MaxValue, Space = 0 } : this) with { Scope = Scope & ~KnownSlot };
+
+        /// <summary>No slot, or a wild one.</summary>
+        public bool Wild => Slot >= WildSlot;
+
+        /// <summary>A slot set for the thread (scope 2) that is neither wild nor a <see cref="KnownSlot"/>.</summary>
+        public bool UnsureSlot => Slot < WildSlot && (Scope & 0xFF) == 2 && (Scope & KnownSlot) == 0;
+
+        /// <summary>The slot and space at least 99% of <paramref name="states"/> set, whatever their options; those that set none or a
+        /// wild one don't count. Null when they don't agree or none sets one.</summary>
+        public static (uint Slot, uint Space)? Agreed(IEnumerable<NvState> states)
+        {
+            var slots = states.Where(n => n.Slot < WildSlot).GroupBy(n => (n.Slot, n.Space)).Select(g => (g.Key, Count: g.LongCount())).ToList();
+            return slots.Count > 0 && slots.MaxBy(g => g.Count) is var top && top.Count * 100 >= slots.Sum(g => g.Count) * 99 ? top.Key : null;
+        }
+
+        /// <summary>No slot, or a wild one, and no options: nothing NVIDIA keys on.</summary>
+        public bool Bare => Slot >= WildSlot && Options == 0;
+
+        /// <summary>The key a record goes by whose last 'N' is <paramref name="r"/>: its own when that is <see cref="Bare"/> and
+        /// doesn't hold the options a state object is known to have, else that of <paramref name="r"/> <see cref="AsSet"/>.</summary>
+        static string ItemKey(Rec r, NvState n) =>
+            n.Bare && (n.Scope & GlobalOptions) == 0 ? n.Target : n.AsSet is var set && set == n ? r.Key : set.ToRec().Key;
+
+        /// <summary>Each record's key -> the key it goes by across <paramref name="records"/>, in the order the proxy reads them
+        /// (its g_nvext keeps the last 'N'); none for one without an 'N', and none at all without <paramref name="nvidia"/>: no other
+        /// vendor's driver looks at the state.</summary>
+        public static Dictionary<string, string> LastKeys(IEnumerable<Rec> records, bool nvidia = true)
+        {
+            var nv = new Dictionary<string, string>();
+            if (!nvidia) return nv;
+            foreach (var r in records)
+                if (r.Tag == 'N' && r.Payload.Length == Size && Parse(r) is var n) nv[n.Target] = ItemKey(r, n);
+            return nv;
+        }
+
+        /// <summary>The keys records go by -> those of <paramref name="onRecord"/> that are the keys of 'N' records giving them:
+        /// earlier versions put a pipeline on record under its last 'N' record's key, whatever it said, and on every vendor's GPU.</summary>
+        public static Dictionary<string, List<string>> EarlierKeys(IEnumerable<Rec> records, IReadOnlySet<string> onRecord, bool nvidia = true)
+        {
+            var earlier = new Dictionary<string, List<string>>();
+            foreach (var r in records)
+                if (r.Tag == 'N' && r.Payload.Length == Size && Parse(r) is var n && (n.Wild || !nvidia) && r.Key is var key && onRecord.Contains(key)
+                    && (nvidia ? ItemKey(r, n) : n.Target) is var item && item != key)
+                    (earlier.TryGetValue(item, out var keys) ? keys : earlier[item] = []).Add(key);
+            return earlier;
+        }
 
         public static NvState Parse(Rec r)
         {

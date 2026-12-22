@@ -9,8 +9,9 @@ namespace SCSKiller.Core.Warming;
 /// no two PSOs with the same shader set (the same stage hashes) compile in one process; everything else (the plan's items)
 /// in one fast pass on the usual threads. <see cref="FileName"/> holds one byte per item, its pass, in the proxy's item
 /// order: the PSO and state object records of scskiller.db then scskiller_gen.db (each key once), the plan items, the
-/// D3D11 items. The k-th recorded item of a shader set goes to pass k + 1 (modulo <see cref="MaxPasses"/>; items without a
-/// set, state objects, to pass 1); the rest to <see cref="FastPass"/>. Passes run in ascending number.</summary>
+/// records behind a <see cref="PsoDb.LateMark"/>, the D3D11 items. The k-th recorded item of a shader set goes to pass k + 1
+/// (modulo <see cref="MaxPasses"/>; items without a set, state objects, to pass 1); the rest to <see cref="FastPass"/>.
+/// Passes run in ascending number.</summary>
 public sealed class WarmPasses
 {
     public const string FileName = "scskiller_pass.bin";
@@ -106,6 +107,9 @@ public sealed class WarmPasses
         var recs = new List<(char Tag, byte[] Payload)>();
         var keys = new Dictionary<string, int>(StringComparer.Ordinal);
         var plans = new List<byte[]>();
+        var late = new Dictionary<string, (char Tag, byte[] Payload)>(StringComparer.Ordinal);
+        var lateOrder = new List<string>();
+        var behind = false;
         long items11 = 0, recorded = 0;
         foreach (var db in new[] { "scskiller.db", "scskiller_gen.db" })
         {
@@ -116,12 +120,18 @@ public sealed class WarmPasses
                     case 'B' or 'N' or 'W' or 'D': break;
                     case '1' or '2' or '3': items11++; break;
                     case 'P': plans.Add(payload!); break;
+                    case PsoDb.LateMark: behind = true; break;
                     default:
+                        if (behind)
+                        {
+                            if (Key(tag, payload!) is var k && !keys.ContainsKey(k) && late.TryAdd(k, (tag, payload!))) lateOrder.Add(k);
+                            break;
+                        }
                         if (keys.TryAdd(Key(tag, payload!), recs.Count)) recs.Add((tag, payload!));
                         break;
                 }
         }
-        var sets = new List<string?>(recs.Count + plans.Count + (int)items11);
+        var sets = new List<string?>(recs.Count + plans.Count + late.Count + (int)items11);
         foreach (var (tag, payload) in recs) sets.Add(PsoDb.IsStateObject(tag) ? null : SetOf(Stages(tag, payload)));
         foreach (var p in plans)
         {
@@ -135,6 +145,7 @@ public sealed class WarmPasses
             catch (Exception e) when (e is ArgumentException or IndexOutOfRangeException) { st = null; }
             sets.Add(SetOf(st));
         }
+        foreach (var k in lateOrder) sets.Add(SetOf(Stages(late[k].Tag, late[k].Payload)));
         for (long i = 0; i < items11; i++) sets.Add(null);
         return (sets, recorded);
     }
@@ -145,19 +156,23 @@ public sealed class WarmPasses
     {
         var want = items.ToHashSet();
         var recs = new HashSet<string>(StringComparer.Ordinal);
-        var (plans, items11) = (new List<string>(), new List<string>());
+        var (plans, late, items11) = (new List<string>(), new List<string>(), new List<string>());
+        var behind = false;
         var keys = new List<string>();
         foreach (var db in new[] { "scskiller.db", "scskiller_gen.db" })
             foreach (var (tag, payload) in Records(Path.Combine(workDir, db)))
             {
                 if (tag is 'B' or 'N' or 'W' or 'D') continue;
+                if (tag == PsoDb.LateMark) { behind = true; continue; }
                 var key = Key(tag, payload!);
                 if (tag is '1' or '2' or '3') items11.Add(key);
                 else if (tag == 'P') plans.Add(key);
+                else if (behind) { if (!recs.Contains(key) && !late.Contains(key)) late.Add(key); }
                 else if (recs.Add(key) && want.Contains(recs.Count - 1)) keys.Add(key);
             }
         keys.AddRange(plans.Where((_, i) => want.Contains(recs.Count + i)));
-        if (d3d11) keys.AddRange(items11.Where((_, i) => want.Contains(recs.Count + plans.Count + i)));
+        keys.AddRange(late.Where((_, i) => want.Contains(recs.Count + plans.Count + i)));
+        if (d3d11) keys.AddRange(items11.Where((_, i) => want.Contains(recs.Count + plans.Count + late.Count + i)));
         return keys;
     }
 

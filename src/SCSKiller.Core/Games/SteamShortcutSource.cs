@@ -83,7 +83,7 @@ public sealed class SteamShortcutSource(string? steamRoot = null) : IGameSource,
     static (string Root, List<string> Apps) SteamFolders(string root)
     {
         static string Real(string f) => GameFiles.FinalPath(f) ?? Path.GetFullPath(f);
-        return (Real(root), SteamSource.Libraries(root).Select(l => Real(Path.Combine(l, "steamapps"))).Distinct(StringComparer.Ordinal).ToList());
+        return (Real(root), SteamSource.Libraries(root).Select(l => Path.Combine(l, "steamapps")).Select(a => SteamManifests.Silent(a) ? a : Real(a)).Distinct(StringComparer.Ordinal).ToList());
     }
 
     // the system's own folders: never a game's

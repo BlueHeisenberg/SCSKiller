@@ -9,6 +9,19 @@ public static partial class GameFiles
 
     public static partial string? FinalPath(string dir) => Libc.RealPath(dir);
 
+    internal static partial IReadOnlyList<(string Name, bool MayLink, bool Folder)> Entries(string dir, bool first)
+    {
+        if (!OperatingSystem.IsLinux()) return Listed(dir, first);
+        var (entries, error) = Libc.List(dir, first);
+        return error switch
+        {
+            0 => entries,
+            2 => throw new DirectoryNotFoundException(dir),   // ENOENT
+            1 or 13 => throw new UnauthorizedAccessException(dir),   // EPERM, EACCES
+            _ => throw new IOException(dir, error),   // SteamSource.Offline reads the errno
+        };
+    }
+
     public static partial string? VolumeOf(string path)
     {
         for (var d = path.Length > 0 ? Path.GetFullPath(path) : null; d != null; d = Path.GetDirectoryName(d))

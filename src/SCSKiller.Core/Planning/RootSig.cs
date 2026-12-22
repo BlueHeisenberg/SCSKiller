@@ -233,7 +233,9 @@ public static unsafe partial class RootSig
     /// <summary>A stock Unreal game whose shaders bind the NVIDIA extension UAV (u0, space 1001) while none carries Unreal's
     /// NVIDIA vendor-extension flag builds the extension table into every root signature, whatever the stages bind. Gears of
     /// War: E-Day (5.6): the driver's cache entries of the game's own pipelines carry one root argument more than the stock
-    /// rule's, and its 1068 compute shaders binding space 1001 have no root signature without the table.</summary>
+    /// rule's, and its 1068 compute shaders binding space 1001 have no root signature without the table. A 5.8 game does it on
+    /// NVIDIA with the flag (steam:4910040's recording: all 165 root signatures of its shaders, 8 of them with a flagged one),
+    /// another doesn't (Fortnite): <see cref="PlanBuilder"/> asks the recording, else a rule naming the game.</summary>
     public static bool NvExtensionEverywhere(PlanRule r, IEnumerable<ShaderInfo> shaders) =>
         r.RootSignature?.Stock is { NvExtensionEverywhere: true } || r.RootSignature?.Stock is { NvExtension: false } && !Selects(r, "ff7")
         && shaders.Any(s => s.Bindings.Any(b => b is { Class: "uav", Space: 1001, Lower: 0 })) && shaders.All(s => (s.Counts.Flags & UeFlags.NvIntrinsics) == 0);

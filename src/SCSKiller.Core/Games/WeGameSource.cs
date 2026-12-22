@@ -175,7 +175,7 @@ public sealed class WeGameSource(IEnumerable<string>? libraries = null) : IGameS
             foreach (var library in walked) Probe(library);
         }
         if (steam != null)
-            try { foreach (var library in SteamSource.Libraries(steam)) Probe(Path.Combine(library, "steamapps", "common", Library)); }
+            try { foreach (var library in SteamSource.Libraries(steam).Where(l => !SteamManifests.Silent(l))) Probe(Path.Combine(library, "steamapps", "common", Library)); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
         return found;
     }

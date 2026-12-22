@@ -90,8 +90,12 @@ public sealed class SnowdropReader(string dataDir) : IEngineReader
     public string DetectStamp(Game game, EngineInfo? engine) => Find(game) is { } toc && Codename(toc) == Outlaws ? KeyFiles.Stamp(SettingsFile()) ?? "-" : "";
 
     /// <summary>Star Wars Outlaws' settings file. Documents is the Windows known folder, SCSKILLER_TEST_DOCUMENTS when set (a test run's scratch copy).</summary>
+#if SCSK_TEST_HOOKS
     static string SettingsFile() => Path.Combine(Environment.GetEnvironmentVariable("SCSKILLER_TEST_DOCUMENTS") is { Length: > 0 } test ? test
         : Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "My Games", "Outlaws", "graphic settings.cfg");
+#else
+    static string SettingsFile() => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "My Games", "Outlaws", "graphic settings.cfg");
+#endif
 
     static readonly Regex AnisotropyLine = new(@"\[\s*""max anisotropy""\s*\]\s*=\s*""(\d{1,2})x""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 

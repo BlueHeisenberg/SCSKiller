@@ -10,7 +10,7 @@ public static class ShowExe
         var dir = Path.GetDirectoryName(exe);
         if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
         using var _ = OperatingSystem.IsWindows() && File.Exists(exe)
-            ? Process.Start(new ProcessStartInfo("explorer.exe") { Arguments = $"/select,\"{exe}\"" })
+            ? Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe")) { Arguments = $"/select,\"{exe}\"" })
             : Process.Start(new ProcessStartInfo(dir) { UseShellExecute = true });
         return true;
     }

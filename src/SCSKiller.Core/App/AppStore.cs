@@ -127,6 +127,7 @@ public sealed class GameRecord
     public DateTimeOffset? RecordingImportedAt { get; set; }  // when an import last added records
     public long? RecordedPipelines { get; set; }            // this copy's recording at its last import: pipelines and state objects (Vulkan: the archive's pipelines); null = not counted yet
     public string? RecordingInbox { get; set; }             // the game folder's scskiller.db (size:write ticks) when last imported
+    public string? InboxLog { get; set; }                   // Recordings.LogMark of the scskiller.log beside that inbox when it was last emptied; null = never
     public string? RecordingIndexHash { get; set; }         // the index build whose shaders the recording names by hash only; null: not checked since an import
     public Dictionary<string, string> RecorderFiles { get; set; } = [];   // file name in the exe folder -> SHA-256 we installed (scskiller.ini: AppStore.LoadInis)
     public bool IniIsUsers { get; set; }                     // an earlier build's: the scskiller.ini there is the user's (now its folder's IniOwner)
@@ -179,6 +180,7 @@ public sealed class GameRecord
     public Dictionary<string, string>? WarmedFileIds { get; set; }   // ...and AMD: the file id of each then (AmdKept.Id), which a file made again under the name doesn't keep; null = not recorded
     public string? WarmedSteamParcId { get; set; }           // AMD, a Vulkan warm into Steam's AMDv1 (ScsKiller.SteamParc): its .parc's file id then; null = not recorded
     public long? WarmedSteamParcBytes { get; set; }          // ...and its length then
+    public FrontMark? WarmedFront { get; set; }              // NVIDIA on Windows: the compiles whose every process created the recording's first pipelines first (Planner.FrontFile); null = not known
     // The exe file name exactly as the game's own process was launched (its case can differ from the file on disk, and AMD's
     // cache key is case-sensitive): from the recorder's #session marker or the running game's module path; null = not seen.
     // Only kept when it equals the install's exe file name apart from case. Warms stage this name (ScsKiller.WarmExeName).
@@ -227,6 +229,10 @@ public sealed class GameRecord
     public bool RecordedLong { get; set; }                   // a recorded launch of ScsKiller.EnoughRecording or more since the recording was last cleared
     public bool RtUnseen { get; set; }                       // a recorded launch of ScsKiller.EnoughRecording built no ray tracing state object, and none since did
     public DxApi? ApiOverride { get; set; }                  // the user's DirectX (IScsKiller.SetApiOverride); null = Auto
+    public int PlacedTaken { get; set; }                     // Linux: times another program's driver deleted a launcher game's placed cache file
+    public string? PlacedBuild { get; set; }                 // Linux: the game's build whose compile a launcher game's cache file holds
+    public List<DateTimeOffset>? CompileStarts { get; set; }   // Linux: when its last compiles started, a resumed one's first start
+    public bool PlacedTakenSeen { get; set; }                // ...and the last of them is counted, nothing was placed since
     public string? ChosenExe { get; set; }                   // a store's game: the exe the user picked, relative to its install (ScsKiller.SetGameExe); null = Auto
     public string? PlanApi { get; set; }                     // ScsKiller.ApiKey of the engine the plan was built for; null = a plan from before it was kept
     public Dictionary<string, JsonObject>? ApiCompiles { get; set; }   // the compiles of the game's other graphics APIs, by ScsKiller.ApiKey: ScsKiller.ApiFields (ScsKiller.SwitchApi); null = none
@@ -278,6 +284,12 @@ public sealed record PlayWindow(DateTimeOffset From, DateTimeOffset To);
 /// <paramref name="At"/>.</summary>
 /// <summary>A D3DSCache folder a fold of ours put dbs into: the exe path they name, and when (a folder made later isn't the one filled).</summary>
 public sealed record D3DSCacheFill(string Exe, DateTimeOffset At);
+
+/// <summary>Each part holds only while its value is still the record's: an older build keeps the field past its own compiles,
+/// which change both.</summary>
+/// <param name="Warmed">the <see cref="GameRecord.WarmedAt"/> whose pipelines on record were all created so</param>
+/// <param name="Stopped">the <see cref="GameRecord.ResumeSeconds"/> of the stopped compile whose every part ran so</param>
+public sealed record FrontMark(DateTimeOffset? Warmed = null, double? Stopped = null);
 
 /// <summary>What stopped or failed compiles' created PSOs (<see cref="ScsKiller.StoppedFile"/>) went into: the driver (ScsKiller.DriverId),
 /// the game's shaders (ShaderIndex.ContentHash), and the staged exe name, layer (ReShadeInstall.Fingerprint) and AGS app ("" = none),
@@ -370,10 +382,20 @@ public sealed class AppStore(string dataDir)
     /// in current\ and the CLI in current\cli\. Null for an installed or a dev build.</summary>
     public static bool IsPortable => PortableRoot(AppContext.BaseDirectory) != null;
 
-    static IEnumerable<string> InstallRoots(string baseDir) =>
-        new[] { "..", Path.Combine("..", "..") }.Select(up => Path.GetFullPath(Path.Combine(baseDir, up)));
+    /// <summary>The published CLI's folder (current\cli\ of an install, cli\ of a publish), the one place a binary looks
+    /// above its own folder for the app's files.</summary>
+    public static bool InCliFolder(string baseDir) => Path.GetFileName(Path.TrimEndingDirectorySeparator(baseDir)).Equals("cli", StringComparison.OrdinalIgnoreCase);
 
-    internal static string? PortableRoot(string baseDir) => InstallRoots(baseDir).FirstOrDefault(d => File.Exists(Path.Combine(d, ".portable")));
+    /// <summary>Velopack's install or portable root: the app in &lt;root&gt;\current\ (the CLI in current\cli\) and Update.exe
+    /// in &lt;root&gt;. Null for any other layout, so a marker another user leaves above a loose copy counts for nothing.</summary>
+    static string? VelopackRoot(string baseDir)
+    {
+        var app = Path.TrimEndingDirectorySeparator(Path.GetFullPath(InCliFolder(baseDir) ? Path.Combine(baseDir, "..") : baseDir));
+        if (!Path.GetFileName(app).Equals("current", StringComparison.OrdinalIgnoreCase) || Path.GetDirectoryName(app) is not { } root) return null;
+        return File.Exists(Path.Combine(root, "Update.exe")) ? root : null;
+    }
+
+    internal static string? PortableRoot(string baseDir) => VelopackRoot(baseDir) is { } root && File.Exists(Path.Combine(root, ".portable")) ? root : null;
 
     public const string DevBuildRefusal = "This is a development build: set SCSKILLER_DATA_DIR to a test folder, or SCSKILLER_ALLOW_LIVE_DATA=1 to use your real data.";
 
@@ -381,7 +403,7 @@ public sealed class AppStore(string dataDir)
     /// package (a repo build, raw publish output). Windows only: the other platforms package without Update.exe.</summary>
     public static bool RefusesLiveData() => OperatingSystem.IsWindows() && Moved == null
         && Environment.GetEnvironmentVariable("SCSKILLER_ALLOW_LIVE_DATA") != "1"
-        && !InstallRoots(AppContext.BaseDirectory).Any(d => File.Exists(Path.Combine(d, "Update.exe")) || File.Exists(Path.Combine(d, ".portable")));
+        && VelopackRoot(AppContext.BaseDirectory) == null;
 
     /// <summary>The portable build's data\. Its first start copies what an earlier portable build kept in <paramref name="local"/>
     /// and leaves that folder as it was, since an installed SCSKiller may share it. data\ counts once it holds
@@ -500,12 +522,96 @@ public sealed class AppStore(string dataDir)
     public Settings LoadSettings()
     {
         var path = Path.Combine(DataDir, "settings.json");
-        if (Load<Settings>(path) is { } s) return s;
+        if (Load<Settings>(path) is { } s)
+        {
+            (SettingsFellBack, LeftOutKnown) = (false, true);
+            return s;
+        }
+        try
+        {
+            File.GetAttributes(path);
+            SettingsFellBack = true;
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { SettingsFellBack = false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { SettingsFellBack = true; }
         // the next save replaces it: the copy keeps the user's settings and says this isn't a new install (ScsKiller.AwaitWelcome)
-        try { if (File.Exists(path)) File.Copy(path, $"{path}.unreadable-{File.GetLastWriteTimeUtc(path).Ticks}"); }
+        string? copy = null;
+        try { if (File.Exists(path)) File.Copy(path, copy = $"{path}.unreadable-{File.GetLastWriteTimeUtc(path).Ticks}"); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        if (SettingsFellBack) return Restricted(File.Exists(copy) ? copy : path);   // there already: an earlier start's of the same file
+        LeftOutKnown = true;
         return DefaultSettings;
     }
+
+    /// <summary>What the last <see cref="LoadSettings"/> took from a damaged settings.json, for the log: it runs before there is one.</summary>
+    internal string? RestrictedNote { get; set; }
+
+    /// <summary>The defaults, with the damaged <paramref name="file"/>'s values only where they restrict more.
+    /// RecordAntiCheatGames needs none: its default is off.</summary>
+    Settings Restricted(string file)
+    {
+        var (recordAll, leftOut, known) = ((bool?)null, new List<string>(), false);
+        try { (recordAll, leftOut, known) = Restrictions(File.ReadAllBytes(file)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        LeftOutKnown = known;
+        RestrictedNote = $"settings.json can't be read, defaults with {leftOut.Count} left-out folders from {Path.GetFileName(file)}, "
+            + $"Record all games {(recordAll switch { true => "on", false => "off", null => "off (not read whole)" })}";
+        return DefaultSettings with { RecordAllGames = recordAll == true, LeftOutFolders = leftOut.Count > 0 ? leftOut : null };
+    }
+
+    /// <summary>The restricting settings in what parses of a damaged settings.json, up to its first broken byte. Record all games
+    /// on counts only with every left-out folder read, as a lost one would get a recorder. Every save writes that key, null too.</summary>
+    static (bool? RecordAll, List<string> LeftOut, bool Known) Restrictions(ReadOnlySpan<byte> json)
+    {
+        bool? recordAll = null;
+        var (whole, lost) = (false, false);   // lost: a left-out folder was there and couldn't be read, which nothing after it makes good
+        var leftOut = new List<string>();
+        if (json.StartsWith("\uFEFF"u8)) json = json[3..];
+        var r = new Utf8JsonReader(json, new JsonReaderOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+        try
+        {
+            if (r.Read() && r.TokenType == JsonTokenType.StartObject)
+            {
+                while (r.Read() && r.TokenType == JsonTokenType.PropertyName)
+                {
+                    var (record, folders) = (r.ValueTextEquals(nameof(Settings.RecordAllGames)), r.ValueTextEquals(nameof(Settings.LeftOutFolders)));
+                    r.Read();
+                    if (record) recordAll = r.TokenType == JsonTokenType.True && recordAll != false;
+                    if (folders)
+                    {
+                        whole = false;
+                        if (r.TokenType == JsonTokenType.StartArray)
+                            while (r.Read() && r.TokenType != JsonTokenType.EndArray)
+                                if (r.TokenType == JsonTokenType.String && Text(ref r) is { } folder && !string.IsNullOrWhiteSpace(folder)) leftOut.Add(folder);
+                                else
+                                {
+                                    lost = true;
+                                    r.Skip();
+                                }
+                        else lost |= r.TokenType != JsonTokenType.Null;
+                        whole = r.TokenType is JsonTokenType.EndArray or JsonTokenType.Null;
+                    }
+                    r.Skip();
+                }
+            }
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { }
+        var known = whole && !lost;
+        return (recordAll == true && !known ? null : recordAll, leftOut, known);
+
+        static string? Text(ref Utf8JsonReader r)
+        {
+            try { return r.GetString(); }
+            catch (InvalidOperationException) { return null; }   // bytes that aren't UTF-8
+        }
+    }
+
+    /// <summary>The last <see cref="LoadSettings"/> gave the defaults for a settings.json that is there but couldn't be read:
+    /// they don't say what the user chose, and <see cref="Settings.LeftOutFolders"/> may miss some.</summary>
+    public bool SettingsFellBack { get; private set; }
+
+    /// <summary>The last <see cref="LoadSettings"/> gave every left-out folder the user chose, also from a damaged settings.json.</summary>
+    public bool LeftOutKnown { get; private set; }
 
     public bool SettingsWereUnreadable
     {
@@ -546,6 +652,51 @@ public sealed class AppStore(string dataDir)
 
     public Dictionary<string, Evaluation> LoadScan() => Load<Dictionary<string, Evaluation>>(Path.Combine(DataDir, "scan.json")) ?? [];
     public void SaveScan(Dictionary<string, Evaluation> scan) => Save(Path.Combine(DataDir, "scan.json"), scan);
+
+    string FindingsPath => Path.Combine(DataDir, "anticheat-found.json");
+
+    /// <summary>The earlier findings on disk with <paramref name="changes"/>, saved: from what a version without the file left when it isn't
+    /// there. Null when they can't be read just now: nothing is written over a file that may be whole.</summary>
+    internal EarlierFindings.Saved? ChangeFindings(IReadOnlyList<Action<EarlierFindings.Saved>> changes, out bool saved)
+    {
+        EarlierFindings.Saved? now = null;
+        var done = false;
+        try
+        {
+            Locked(FindingsPath, () =>
+            {
+                var read = Whole<EarlierFindings.Saved>(FindingsPath, out var there);
+                if (!there) read = FirstFindings();
+                now = read is { Games: not null } ? read.Lost && read.Checked == null ? read with { Checked = [] } : read : new([], Lost: true, Checked: []);
+                foreach (var c in changes) c(now);
+                Save(FindingsPath, now);
+                done = true;
+            }, TimeSpan.FromSeconds(5));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        saved = done;
+        return now;
+    }
+
+    // null: not there, or damaged; throws when it is there and can't be opened
+    static T? Whole<T>(string path, out bool there) where T : class
+    {
+        there = !Games.SteamSource.Absent(path);
+        if (there && !File.Exists(path)) throw new IOException($"{path} can't be read");
+        return there ? Load<T>(path) : null;
+    }
+
+    // from what a version without the file left; null: that is damaged. An unfinished check's Other can't be told from a finding there
+    EarlierFindings.Saved? FirstFindings()
+    {
+        var scanned = Whole<Dictionary<string, Evaluation>>(Path.Combine(DataDir, "scan.json"), out var scan);
+        var listed = Whole<KeptList>(Path.Combine(DataDir, "games.json"), out var list);
+        if (scan && scanned == null || list && listed == null) return null;
+        var found = (scanned ?? []).Where(e => e.Value is { AntiCheat: not AntiCheat.None }).ToDictionary(e => e.Key, e => new EarlierFindings.Finding(e.Value.AntiCheat, false));
+        foreach (var s in listed?.Games ?? [])
+            if (s is { Vac: true, VacUnknown: false, Game.Id: { } id }) found[id] = new(found.GetValueOrDefault(id)?.Files ?? AntiCheat.None, true);
+        return new(found);
+    }
 
     /// <summary>The games the last scan's sources listed, by the SCSKiller <paramref name="build"/> that listed them: their exes
     /// are reused while a game's build is the same; another SCSKiller build's (its exe heuristics may differ) none.</summary>

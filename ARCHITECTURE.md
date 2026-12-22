@@ -346,7 +346,7 @@ and a Steam Vulkan game's recorder is registered by its manifest's copy in `$XDG
 
 | Where | What |
 |---|---|
-| `%LOCALAPPDATA%\SCSKiller\` | `settings.json`, scan caches (`discovered.json`, `scan.json`, `games.json`, `middleware.json`, `reshade.json`, `ags.json`, `manual-games.json`), the user's game folders, removed and renamed games (`added-library.json`), the Library's sort (`library-view.json`), `recorders.log`, whose each game folder's `scskiller.cfg` is (`recorder-inis.json`), the app's log (`app.log`, up to 1 MB, then `app.log.1`), `auth.dat`, `upload.dat`, `update-staged.json`, `codecs\`, on Linux `instance.lock` (flocked by the folder's one app instance, with its socket's name) |
+| `%LOCALAPPDATA%\SCSKiller\` | `settings.json`, scan caches (`discovered.json`, `scan.json`, `games.json`, `middleware.json`, `reshade.json`, `ags.json`, `manual-games.json`), the anti-cheat earlier checks found by game id (`anticheat-found.json`, kept until a finished check that passed over no Steam library finds none), the user's game folders, removed and renamed games (`added-library.json`), the Library's sort (`library-view.json`), `recorders.log`, whose each game folder's `scskiller.cfg` is (`recorder-inis.json`), the app's log (`app.log`, up to 1 MB, then `app.log.1`), `auth.dat`, `upload.dat`, `update-staged.json`, `codecs\`, on Linux `instance.lock` (flocked by the folder's one app instance, with its socket's name) |
 | `...\games\<id>\` | `state.json` (`GameRecord`), `plan.bin`, `plan-*.keys`, `warm-*.keys`, `index.*`, `recording.db`, `community.db`, `official.db`, `draws.db`, `work\`, warm logs, `compile-error.log`, `scskiller.warmed`, `compiled.keys`, `stopped-scskiller_failed.keys`, keys for the game (`aes.key`, `archive.keys`, `pak.modulus`, `paz.key`) |
 | `...\games\<id>\sessions\` | `<launch unix ms>.json`: a launch's frame report with its driver, build and swap chain (`Snapshots`, `"v": 1`). The newest 20 are kept, plus a before and after pair's two pinned ones. Removing an added game deletes them, Clear recording doesn't |
 | `...\packs\`, `...\community\` | Middleware packs, the community manifest and shared packs |
@@ -555,7 +555,10 @@ A D3D12 game under Proton runs on vkd3d-proton, which builds a Vulkan pipeline p
   cache is placed and taken out under as its own root, kept for each file placed.
   A Heroic, Lutris or Faugus game on NVIDIA warms the same way and launches with none of SCSKiller's variables: its sets
   go into the one file of the driver's default folder the game was seen holding open (`GameCacheWhere`), after the game's
-  entries, only while the folder stays under the driver's cap less `GameCacheWhere.Headroom`. vkd3d-proton's isn't placed.
+  entries, as much as fits while the folder stays under the size the game sets, else the driver's cap, less
+  `GameCacheWhere.Headroom`, and the file stays `NvidiaLinux.SlotHeadroom` under what its .toc indexes. A program started
+  without that size deletes the folder's oldest sets past the default cap, this file with them, and the next look places
+  it again. vkd3d-proton's isn't placed. Its plan's budget is the room there, and with none left a compile adds nothing.
   It warms only a prefix that the Proton's script (read as text, never run) and Wine's wineboot would leave as it is
   (`ProtonScript.Refreshes`), and counts a launch-option variable only when that script reads it.
   The CLI under Wine gets the active Steam client's folder for Steam's data (`steam-client`: the running client's, else
@@ -595,7 +598,8 @@ A D3D12 game under Proton runs on vkd3d-proton, which builds a Vulkan pipeline p
 
 **Recorder database** (`scskiller.db`, `recording.db`, `scskiller_gen.db`, packs). Records of `u8 tag, u32 length,
 payload`, keyed by SHA-1 of tag and payload. Written by the recorder and the planner, replayed by the warm. Tags: the
-header of `proxy/proxy.cpp`, state objects at `write_so`. Reader: `PsoDb`.
+header of `proxy/proxy.cpp`, state objects at `write_so`. Reader: `PsoDb`. The pipelines behind an empty 'K' record in
+`scskiller_gen.db`, the middleware packs', are items after the plan's.
 
 **Plan file** (`plan.bin`). Templates, generated root signatures and items naming shaders by SHA-1, never shader bytes.
 Written by `Planner.Build`, read at materialize and by the new-pipeline count. Type: `PlanFile` (`Planning/Planner.cs`).
@@ -617,6 +621,8 @@ A caller that can't read stdout (Proton) passes `--out` and `--err`: the lines g
 and the exit code. The Linux Vulkan warm says `stopping` once it passed a stop on, then ends its replayer only if it
 hasn't exited `SCSKILLER_WARM_EXIT_S` later. With `--alive-file` the warm stops once the caller stops touching it, and ends its child only if
 no last line came `SCSKILLER_WARM_EXIT_S` after that. Memory budget: `SCSKiller_WarmMemory` in `proxy/proxy.cpp`.
+On NVIDIA under Windows every D3D12 child creates 8 pipelines (`scskiller_front.db`) before its items, the recording's first and, where it has fewer, the plan's,
+uncounted, since what a process creates first decides the driver's cache keys of the rest. One that ends in them blames nothing.
 
 ### scskiller_creates.csv
 

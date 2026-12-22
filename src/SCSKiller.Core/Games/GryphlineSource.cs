@@ -43,7 +43,7 @@ public sealed class GryphlineSource(IEnumerable<string>? launcherExes = null) : 
     }
 
     [SupportedOSPlatform("windows")]
-    static IEnumerable<string> LauncherExes()
+    IEnumerable<string> LauncherExes()
     {
         var exes = new List<string>();
         foreach (var hive in new[] { Registry.CurrentUser, Registry.LocalMachine })
@@ -55,7 +55,8 @@ public sealed class GryphlineSource(IEnumerable<string>? launcherExes = null) : 
                              || n.StartsWith("hypergryphlauncher", StringComparison.OrdinalIgnoreCase)))
                 {
                     using var command = classes.OpenSubKey($@"{name}\shell\open\command");
-                    if (command?.GetValue(null) is string line && ExeOf(line) is { } exe && File.Exists(exe)) exes.Add(exe);
+                    if (command?.GetValue(null) is string line && ExeOf(line) is { } exe
+                        && (LeftOut(Path.GetDirectoryName(exe) ?? exe) || File.Exists(exe))) exes.Add(exe);   // left out: unread, its games folders have their own test
                 }
             }
             catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { }

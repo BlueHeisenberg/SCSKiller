@@ -25,7 +25,7 @@ public static class NewShaders
 
     /// <summary>What a notification about the game says, as the notified store keeps it; null when there is nothing to tell.</summary>
     public static string? Key(GameState s, IReadOnlySet<string> driverStale) =>
-        s is { Status: GameStatus.Warmed or GameStatus.Stale, AntiCheat: AntiCheat.None, WarmedAt: { } at, NoStutter: null, CompileUnreached: false } && !driverStale.Contains(s.Game.Id)
+        s is { Status: GameStatus.Warmed or GameStatus.Stale, AntiCheat: AntiCheat.None, WarmedAt: { } at, NoStutter: null, CompileUnreached: false, CompileNotPlaced: false } && !driverStale.Contains(s.Game.Id)
         && Count(s) is var n and > 0 ? $"{at.UtcTicks}|{n}" : null;
 
     /// <summary>A notified store entry: <see cref="Key"/>'s warm and count, when it was told (UTC ticks), whether that was

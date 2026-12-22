@@ -249,15 +249,23 @@ public sealed record Recording(string DbPath)
     /// <summary>The ray tracing state objects only the community recording has (<see cref="Planning.Planner.CommunityLeftOut"/>);
     /// null: none, or a GPU whose driver caches whole state objects only.</summary>
     public IReadOnlySet<string>? CommunityStateObjects { get; init; }
+    /// <summary>A record key only the downloads have, not this PC's own recording; null: every record is this PC's. The first
+    /// call reads the recordings.</summary>
+    public Func<string, bool>? OnlyDownloaded { get; init; }
+    /// <summary>What was taken off the records' thread slots; null: nothing.</summary>
+    public Planning.ThreadSlots? Slots { get; init; }
     /// <summary>A top-up's recording, never written out: its records, without the shaders it names by hash. Each call reads them
     /// anew. Set, DbPath isn't the recording (Planner.MaterializeTopUp).</summary>
     public Func<IEnumerable<Planning.PsoDb.Rec>>? Lazy { get; init; }
     /// <summary>This PC's recorded texture filtering settings (sampler sets, hex), last recorded first
     /// (<see cref="Planning.SamplerVariants.Ordered"/>), and how many of them a plan compiles; null: every one the recording has.</summary>
     public (IReadOnlyList<string> Sets, int Keep)? Filtering { get; init; }
-    /// <summary>The recorded pipelines left out as another GPU vendor's (<see cref="Planning.Planner.OtherVendors"/>): the rule
+    /// <summary>The recorded pipelines left out as another GPU vendor's (<see cref="Planning.Planner.VendorFormOf"/>): the rule
     /// rebuilt each one's root signature for that vendor, so they count for its check.</summary>
     public int OtherVendors { get; init; }
+    /// <summary>The vendor form in use (<see cref="Planning.VendorForm"/>): NVIDIA's or the other. The records still in the other one
+    /// are this PC's own and count as rebuilt. Null: the GPU's own.</summary>
+    public bool? NvidiaForm { get; init; }
 }
 
 public enum Readiness { Ready, NeedsRecording, Unsupported }
@@ -295,7 +303,13 @@ public sealed record PlanStats(long Recorded, long Generated, long SynthesizedTe
     // it has none; null = no such lookup, or a plan from before this fallback
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] long? RuleFallback = null,
     long Unread = 0,            // stage sets left out as the shaders of libraries the reader couldn't read on the plan's platforms (ShaderIndex.Unread), in StageSets and LeftOut
-    int UnreadLibraries = 0);   // those libraries: above 0, coverage is never 100 (an unopened library's shaders aren't counted)
+    int UnreadLibraries = 0,    // those libraries: above 0, coverage is never 100 (an unopened library's shaders aren't counted)
+    // of BuiltOk, this PC's own in the other GPU vendor's form (Recording.NvidiaForm); null = none
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] long? OtherForm = null)
+{
+    /// <summary><see cref="BuiltOk"/> without <see cref="OtherForm"/>: what is shared.</summary>
+    internal long? BuiltInForm => BuiltOk - (OtherForm ?? 0);
+}
 
 /// <summary>Hash-only plan (no game bytes), persisted at <see cref="FilePath"/> in the planner's format.</summary>
 public sealed record Plan(string GameId, string IndexContentHash, string Platform, string VendorProfile, PlanStats Stats, string FilePath);
@@ -373,7 +387,8 @@ public sealed record WarmResult(WarmOutcome Outcome, long Done, long Total, long
     long? DiedAt = null,    // an ended or unclean last process's first unfinished item, by its own item states; null: none to go by
     bool DiedUnnamed = false,   // a process died and was retried: what it failed or skipped below the retry is in no failed-keys file
     IReadOnlyList<string>? Stderr = null,   // a failed warm's last stderr lines
-    long SteamLeft = 0);   // Steam's pipelines the replay didn't reach for want of room, counted in Done, which is a resume's position
+    long SteamLeft = 0,   // Steam's pipelines the replay didn't reach for want of room, counted in Done, which is a resume's position
+    bool WithoutFront = false);   // a process of a D3D12 warm on NVIDIA ran without the recording's first pipelines, as an earlier one ended in them
 
 public interface IWarmRun
 {
@@ -457,6 +472,7 @@ public sealed record GameState(
     bool AgsHost = false,              // AMD, and AGS makes the device (GameFiles.AgsMakesTheDevice): the recorder goes in as amd_ags_x64.dll (ScsKiller.AgsName)
     bool Vac = false,                  // Valve Anti-Cheat (Games.Vac): never recorded, compiled from its files like any game
     bool AntiCheatUnfinished = false,  // AntiCheat is Other because its check didn't finish (ScsKiller.CheckingAntiCheat): kept out like anti-cheat, never shown as found
+    bool VacUnknown = false,           // Vac only because Steam's data can't say (Vac.Verdict null): kept out as VAC, never shown as found
     bool WeGame = false,               // WeGame installed it (GameFiles.WeGameId): an unfinished check is its hold (ScsKiller.AntiCheatHeld)
     bool Records11 = false,            // the recorder goes in as d3d11.dll (ScsKiller.Records11, ScsKiller.Frames11)
     bool RtUnseen = false,             // recorded long enough without ray tracing (GameRecord.RtUnseen) and planned since: its uncovered ray tracing isn't asked for
@@ -477,6 +493,7 @@ public sealed record GameState(
     CommunityInfo? Official = null,    // the maintainer's official recording in use (ScsKiller.OfficialAllowed); null = none
     string? NoStutter = null,          // why it has no shader stutter (Games.GameVerdicts); null = not listed, or KnownStutter is
     bool CompileUnreached = false,     // NVIDIA: the warm's pipelines didn't serve the game (ScsKiller.IsUnreached): never queued but by hand
+    bool CompileNotPlaced = false,     // NVIDIA on Linux: a launcher's compile isn't in the file the game reads (ScsKiller.CompileNotPlaced), shown as Not reached yet
     bool NotPlanned = false,           // Unsupported by an "unsupported" verdict, or for a recording its anti-cheat blocks: not planned, unlike "unsupported-yet"
     bool NewOnly = false,             // Stale only for pipelines its last warm didn't compile (ScsKiller.StaleReason past WarmChanged): the rest still serve
     NewShadersMode? NewShadersOverride = null,    // null = the global setting
@@ -523,6 +540,12 @@ public sealed record GameState(
 
     /// <summary>A client anti-cheat (any value but None, Other included) or VAC: never recorded outside a confirmed risk or offline session.</summary>
     public bool AnyAntiCheat => AntiCheat != AntiCheat.None || Vac;
+
+    /// <summary>A text may suggest a recording: never with anti-cheat, VAC or a check that didn't finish, whatever the anti-cheat setting.</summary>
+    public bool MaySuggestRecording => !AnyAntiCheat && !RootUnconfirmed;
+
+    /// <summary>No anti-cheat was found, its check (or Steam's data on VAC) didn't get to an answer.</summary>
+    public bool AntiCheatOpen => (AntiCheat == AntiCheat.None || AntiCheatUnfinished) && (Vac ? VacUnknown : AntiCheatUnfinished);
 }
 
 /// <summary>A complete compile kept for a graphics API the game doesn't run now (<see cref="App.ScsKiller.ApiKey"/>), on
@@ -711,7 +734,8 @@ public sealed record Settings(int Threads, WarmPriority Priority, DriverUpdateMo
     bool CompactUi = false,   // the Library's summary as two slim tiles instead of the cards
     DateTimeOffset? SupportFirstUse = null,   // the first window shown with this field known: an update starts the count like a new install (SupportPopup)
     int SupportAsks = 0,   // times the support popup showed; SupportPopup.MaxAsks once answered
-    DateTimeOffset? SupportAskedAt = null);   // the last time it showed
+    DateTimeOffset? SupportAskedAt = null,   // the last time it showed
+    IReadOnlyList<string>? ClosedPlaces = null);   // the libraries whose "can't be reached" line was closed, until they are back (ScsKiller.LineClosed)
 
 /// <summary>Merging: a finished warm's dbs go into the game's D3DSCache folder (NVIDIA from 621), its progress in the bytes its checks and inserts read.</summary>
 public enum QueueStage { Waiting, Indexing, Planning, Materializing, Warming, Merging, Paused, Done, Failed, Stopped, Saving, Finishing }
@@ -750,6 +774,8 @@ public interface IScsKiller
     Task<IReadOnlyList<GameState>> ScanAsync(CancellationToken ct, bool userRequested = false);     // cheap: reuses saved per-game results
     Task<IReadOnlyList<GameState>> RescanAsync(CancellationToken ct, bool userRequested = false);   // re-checks every game
     IReadOnlyList<GameState> Games { get; }
+    /// <summary>Steam's listed libraries on a drive or share that doesn't answer: a scan lists none of their games.</summary>
+    IReadOnlyList<string> DeadLibraries => [];
     /// <summary>The games' own D3DSCache folders, which the driver's cache usage doesn't count.</summary>
     long WindowsCacheBytes => Games.Sum(g => g.WindowsCache ?? 0);
     event Action<GameState>? GameChanged;
@@ -759,6 +785,9 @@ public interface IScsKiller
     bool QueueRunning { get; }
     /// <summary>An item is running, a stopped or removed one too until its warm has exited (the driver writes its cache).</summary>
     bool Compiling { get; }
+    /// <summary>No merge into a game's D3DSCache folder starts any more in this process: its dbs wait for the next start.
+    /// True while one that had started still runs.</summary>
+    bool EndFolds() => false;
     /// <summary>Adds the game (index + plan if stale + materialize + warm) at the end; no-op if already queued. Starts only
     /// if the queue is running (see <see cref="StartQueue"/>).</summary>
     void Enqueue(string gameId);

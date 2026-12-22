@@ -13,6 +13,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include "recorder_key.h"
@@ -243,6 +246,29 @@ static std::wstring refused_path() {
     const std::wstring exe = module_path(nullptr);
     return exe.empty() || dir.empty() ? L"" : dir + L"\\refused\\" + file_key(exe);
 }
+// steam_root's last read, for the admitted run's log: a fixed buffer, the decision path never fails on it
+struct VacNotes {
+    wchar_t steam_used[MAX_PATH];
+    const char* steam_from;
+    bool inlined;               // the check ran on the game's thread
+    ULONGLONG until;            // GetTickCount64: vac_of gives up then (kVacSlow), 0 for no limit
+};
+static VacNotes g_vac_notes;
+static thread_local VacNotes* t_vac_notes;  // the check's own thread's, or a look's
+static VacNotes& vac_notes() { return t_vac_notes ? *t_vac_notes : g_vac_notes; }
+static std::vector<PathText>& g_vac_passed = *new std::vector<PathText>;  // the last check's libraries and folders that didn't answer
+static const char kVacSlow[] = "VAC: Steam's files took too long to read";
+static bool vac_late() { return vac_notes().until && GetTickCount64() >= vac_notes().until; }
+// appinfo.vdf can have hundreds of thousands of entries: a buffer this big reads it whole, not 4 KB of each
+static const size_t kVacBlock = 1 << 20;
+static bool read_blocks(void* to, size_t n, FILE* f) {
+    for (size_t at = 0; at < n;) {
+        const size_t k = std::min(n - at, kVacBlock);
+        if (vac_late() || fread((char*)to + at, 1, k, f) != k) return false;
+        at += k;
+    }
+    return true;
+}
 // A pass-through writes nothing in the game folder: its reason goes to the app's recorder folder (refused_path, "unix_ms
 // why"), where the app shows it on the game's page; an admitted run deletes it.
 static void refused(const char* why) {
@@ -313,6 +339,18 @@ static DWORD last_error() {
 // Windows' ENOENT (the file, or a folder on its way, isn't there), or a drive without its medium (an unplugged USB drive,
 // an empty card reader): neither can hold the running exe.
 static bool absent(DWORD e) { return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_NOT_READY; }
+// A drive or share that doesn't answer: nothing runs from there. Only asked for a library libraryfolders.vdf lists and for
+// where a game folder leads, never for Steam's own folder (Games.SteamSource.Offline has the same list).
+static bool offline(DWORD e) {
+    switch (e) {
+        case ERROR_NOT_READY: case ERROR_REM_NOT_LIST: case ERROR_BAD_NETPATH: case ERROR_DEV_NOT_EXIST: case ERROR_NETNAME_DELETED:
+        case ERROR_BAD_NET_NAME: case ERROR_SEM_TIMEOUT: case ERROR_DEVICE_NOT_CONNECTED: case ERROR_CONNECTION_UNAVAIL:
+        case ERROR_NO_NET_OR_BAD_PATH: case ERROR_NO_NETWORK: case ERROR_NETWORK_UNREACHABLE: case ERROR_HOST_UNREACHABLE:
+        case 0x80310000:  // FVE_E_LOCKED_VOLUME
+            return true;
+    }
+    return false;
+}
 static bool absolute(const std::wstring& p) {
     return (p.size() >= 3 && (p[0] | 0x20) >= L'a' && (p[0] | 0x20) <= L'z' && p[1] == L':' && p[2] == L'\\') || (p.size() > 2 && p[0] == L'\\' && p[1] == L'\\');
 }
@@ -333,6 +371,9 @@ static std::wstring trimmed(std::wstring p) {
     return p.size() == 2 && p[1] == L':' ? p + L'\\' : p;
 }
 static std::wstring join(const std::wstring& dir, const wchar_t* name) { return dir + (dir.back() == L'\\' ? L"" : L"\\") + name; }
+// "D:\" or "D:" as a library: only its steamapps is Steam's, other games lie beside it. Not under Wine, where a link's real
+// path can stay unknown: there the whole drive counts.
+static bool whole_drive(const std::wstring& p) { return !under_wine() && p.size() >= 2 && p[1] == L':' && (p.size() == 2 || (p.size() == 3 && p[2] == L'\\')); }
 // An absolute path as text: GetFullPathNameW's ('/', "." and ".." folded, no link followed); "" when it can't be had.
 static std::wstring full_path(const std::wstring& p) {
     std::wstring full(p.empty() ? 0 : MAX_PATH, L'\0');
@@ -348,7 +389,11 @@ static std::wstring full_path(const std::wstring& p) {
 // A dir that can't be made absolute holds every path.
 static bool holds_text(const std::wstring& dir, const std::wstring& path) {
     if (path.empty()) return false;
-    std::wstring d = full_path(plain_path(dir)), p = full_path(plain_path(path));
+    // Wine's GetFullPathNameW opens a \\?\unix path, with a lock held that every thread and the exit need
+    const bool linux_dir = !dir.rfind(L"\\\\?\\unix\\", 0);
+    if (linux_dir != !path.rfind(L"\\\\?\\unix\\", 0)) return false;
+    if (linux_dir && (dir + L"\\").find(L"\\..\\") != std::wstring::npos) return true;
+    std::wstring d = linux_dir ? dir : full_path(plain_path(dir)), p = linux_dir ? path : full_path(plain_path(path));
     if (d.empty() || p.empty()) return true;
     if (d.back() != L'\\') d += L'\\';
     if (p.back() != L'\\') p += L'\\';
@@ -377,10 +422,11 @@ static DWORD real_of(const std::wstring& path, std::wstring& r) {
 // A folder's identity, to tell two library paths apart: its volume serial and file id, and its final path (two volumes of
 // one serial, as a cloned disk, can repeat an id). "" when either can't be had, and under Wine, whose id is an inode
 // without its device.
-static std::wstring folder_key(const std::wstring& path) {
+static std::wstring folder_key(const std::wstring& path, DWORD& err) {
+    err = ERROR_SUCCESS;  // the open's
     if (under_wine()) return L"";
     HANDLE f = CreateFileW(long_path(path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return L"";
+    if (f == INVALID_HANDLE_VALUE) return err = last_error(), L"";
     FILE_ID_INFO id;
     const bool ok = GetFileInformationByHandleEx(f, FileIdInfo, &id, sizeof id);
     CloseHandle(f);
@@ -527,15 +573,20 @@ static const char* bound_here() {
 }
 // A folder's (trailing backslash) entry names but . and .. (at most 100,000): ERROR_SUCCESS, else why it can't be listed
 // whole.
-static DWORD list_names(const std::wstring& dir, std::vector<std::wstring>& names) {
+// marks: for each name, whether it's a link or another reparse point.
+static DWORD list_names(const std::wstring& dir, std::vector<std::wstring>& names, const wchar_t* mask = L"*", std::vector<bool>* marks = nullptr) {
     names.clear();
+    if (marks) marks->clear();
     WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileExW(long_path(dir + L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    HANDLE f = FindFirstFileExW(long_path(dir + mask).c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
     if (f == INVALID_HANDLE_VALUE) return last_error();
     DWORD err = ERROR_SUCCESS;
     for (;;) {
         if (names.size() >= 100000) { err = ERROR_BUFFER_OVERFLOW; break; }
-        if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) names.push_back(fd.cFileName);
+        if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) {
+            names.push_back(fd.cFileName);
+            if (marks) marks->push_back(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+        }
         if (!FindNextFileW(f, &fd)) {
             const DWORD e = GetLastError();
             err = e == ERROR_NO_MORE_FILES ? ERROR_SUCCESS : e ? e : ERROR_GEN_FAILURE;
@@ -559,9 +610,13 @@ static std::wstring command_path() {
 // Proton's stand-in doesn't have. "" when the variable has no Windows path: nothing reads, VAC.
 static std::wstring appinfo_path(const std::wstring& steam) {
     const std::wstring own = steam + L"\\appcache\\appinfo.vdf";
-    const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version");  // Vendors.Wine.Running
+    const bool wine = under_wine();  // Vendors.Wine.Running
     // tests: Wine without its drives (the client path as it is), only in a process exporting SCSKiller_WarmHost (selftest)
+#ifdef SCSK_TEST_HOOKS
     const bool test = !wine && GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost") && GetEnvironmentVariableW(L"SCSKILLER_TEST_WINE", nullptr, 0);
+#else
+    constexpr bool test = false;
+#endif
     const DWORD n = wine || test ? GetEnvironmentVariableW(L"STEAM_COMPAT_CLIENT_INSTALL_PATH", nullptr, 0) : 0;
     if (n <= 1) return own;
     std::wstring v(n, L'\0'), r;
@@ -596,26 +651,52 @@ static std::wstring steam_pick(std::wstring path, std::wstring install, const ch
 }
 
 // steam_root's last pick and where it came from, for the admitted run's log ("" with a source: unknown).
-static wchar_t g_steam_used[MAX_PATH];  // no allocation: the decision path never fails on it
-static const char* g_steam_from;
 
-// Steam's folder, backslashed; false when it is unknown.
-static bool steam_root(std::wstring& steam) {
+// Steam's folder, backslashed; false when it is unknown. ok: asked about each folder the registry names before any is touched,
+// a no leaves them all alone (false).
+static bool steam_root(std::wstring& steam, const std::function<bool(const std::wstring&)>& ok = {}) {
     wchar_t root[MAX_PATH], install[MAX_PATH];
     DWORD n = sizeof root, m = sizeof install;
+#ifdef SCSK_TEST_HOOKS
     // tests: another Steam folder, only in a process exporting SCSKiller_WarmHost (selftest), never a game
     if (GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost") && GetEnvironmentVariableW(L"SCSKILLER_TEST_STEAM_ROOT", root, MAX_PATH)) {
         steam = root;
         for (auto& c : steam) if (c == L'/') c = L'\\';
-        wcsncpy_s(g_steam_used, steam.c_str(), _TRUNCATE), g_steam_from = "SCSKILLER_TEST_STEAM_ROOT";
+        if (ok && !ok(steam)) return false;
+        wcsncpy_s(vac_notes().steam_used, steam.c_str(), _TRUNCATE), vac_notes().steam_from = "SCSKILLER_TEST_STEAM_ROOT";
         return true;
     }
+#endif
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", RRF_RT_REG_SZ, nullptr, root, &n) != ERROR_SUCCESS) root[0] = 0;
     if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, nullptr, install, &m) != ERROR_SUCCESS)
         install[0] = 0;
-    steam = steam_pick(root, install, &g_steam_from);
-    wcsncpy_s(g_steam_used, steam.c_str(), _TRUNCATE);
+    if (ok && (root[0] && !ok(root) || install[0] && !ok(install))) return false;
+    steam = steam_pick(root, install, &vac_notes().steam_from);
+    wcsncpy_s(vac_notes().steam_used, steam.c_str(), _TRUNCATE);
     return !steam.empty();
+}
+
+// A file's last write time in whole seconds through a handle opened to read it (Games.SteamSource.WriteSeconds): a link
+// gives its target's. ERROR_SUCCESS, else why it can't be had.
+static DWORD write_seconds(const std::wstring& p, int64_t& t) {
+    const HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError();
+    FILETIME w;
+    const DWORD e = GetFileTime(h, nullptr, nullptr, &w) ? ERROR_SUCCESS : GetLastError() ? GetLastError() : ERROR_GEN_FAILURE;
+    CloseHandle(h);
+    if (!e) t = filetime_seconds(w);
+    return e;
+}
+
+// Proton makes a Steam folder in every prefix, with config, steamapps and its libraryfolders.vdf: started without the PC's
+// Steam (umu), only what a Steam leaves once signed in, or a game, says that one is installed there. root ends in a backslash;
+// one that can't be asked counts as there.
+static bool proton_made(const std::wstring& root) {
+    if (!under_wine() || GetEnvironmentVariableW(L"STEAM_COMPAT_CLIENT_INSTALL_PATH", nullptr, 0) > 1) return false;
+    for (const wchar_t* e : {L"userdata", L"config\\config.vdf", L"config\\loginusers.vdf", L"config\\libraryfolders.vdf", L"appcache\\appinfo.vdf"})
+        if (GetFileAttributesW(long_path(root + e).c_str()) != INVALID_FILE_ATTRIBUTES || !absent(GetLastError())) return false;
+    std::vector<std::wstring> manifests;
+    return list_names(root + L"steamapps\\", manifests, L"appmanifest_*.acf") == ERROR_FILE_NOT_FOUND;
 }
 
 // The Steam app's VAC: a Valve VAC title, or appinfo.vdf's info about it marks VAC or can't be had (steam "": Steam's
@@ -630,66 +711,81 @@ static const char* vac_of(uint32_t app, const std::wstring& steam) {
     std::string entry;
     std::vector<std::string> names;
     uint32_t state = 0;
-    int64_t newest = INT64_MIN;
+    ShardSet set;
     const std::wstring shards = path.empty() ? L"" : path.substr(0, path.size() - wcslen(L"appinfo.vdf")) + L"appinfo\\appinfo_";
     const char* sharded = path.empty() ? kNoShards : shard_find(app, [&](int i) {
         wchar_t n[16];
         swprintf(n, 16, L"%02x.vdf", i);
+        if (vac_late()) return errno = EIO, (FILE*)nullptr;
         return _wfsopen(long_path(shards + n).c_str(), L"rb", _SH_DENYNO);
-    }, entry, names, state, newest);
-    // the shards' folder there without appinfo_00.vdf: an incomplete set
+    }, entry, names, state, set);
+    // the shards' folder there without a shard: an incomplete set
     if (sharded == kNoShards && !path.empty() && (GetFileAttributesW(long_path(shards.substr(0, shards.size() - wcslen(L"\\appinfo_"))).c_str()) != INVALID_FILE_ATTRIBUTES || !absent(GetLastError())))
-        sharded = "VAC: Steam's app info shards can't be read";
+        sharded = kNoShardLists;
     // the source Steam wrote last decides (Games.SteamSource.LegacyNewer): an appinfo.vdf written in a later second than
-    // every shard is read alone, unreadable or not; an incomplete or damaged set yields to it
-    WIN32_FILE_ATTRIBUTE_DATA la;
+    // every shard is read alone, unreadable or not; an incomplete or damaged set refuses the apps it can't clear, and every
+    // app beside an appinfo.vdf later than the shards it has
+    const auto time = [&](int i, int64_t& t) {
+        wchar_t n[16];
+        swprintf(n, 16, L"%02x.vdf", i);
+        return !vac_late() && !write_seconds(long_path(shards + n), t);
+    };
+    int64_t lt = 0;
+    const DWORD le = sharded == kNoShards ? ERROR_SUCCESS : write_seconds(path, lt);
     // appinfo.vdf's time unknown but not absent: read it alone, so the shards can't decide
-    const bool legacy = sharded != kNoShards && (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &la)
-                        ? filetime_seconds(la.ftLastWriteTime) > newest : !absent(GetLastError()));
-    if (!legacy && !sharded) return vac_verdict(entry, 0, &names, state);
-    if (!legacy && (sharded == kVacNotListed || sharded == kShardEntryDamaged)) return sharded;
+    const bool legacy = sharded != kNoShards && (le ? !absent(le) : lt > shards_newest(time));
+    if (!sharded && set.why && !le && !shards_as_late(set, lt, time)) sharded = set.why;
+    if (vac_late()) return kVacSlow;
+    if (!legacy && sharded != kNoShards) return sharded ? sharded : vac_verdict(entry, 0, &names, state);
     FILE* f = path.empty() ? nullptr : _wfsopen(path.c_str(), L"rb", _SH_DENYNO);
     if (!f && sharded != kNoShards) return legacy ? "VAC: Steam's appinfo.vdf can't be read" : sharded;
-    if (!f) return !path.empty() && errno == ENOENT ? kVacNoAppinfo : "VAC: Steam's appinfo.vdf can't be read";
+    if (!f) {
+        if (path.empty() || errno != ENOENT) return "VAC: Steam's appinfo.vdf can't be read";
+        // the entry itself, a link not followed
+        const auto gone = [](const std::wstring& p) { return GetFileAttributesW(long_path(p).c_str()) == INVALID_FILE_ATTRIBUTES && absent(GetLastError()); };
+        const std::wstring root = path.substr(0, path.size() - wcslen(L"appcache\\appinfo.vdf"));
+        return gone(root + L"steamapps") && gone(path) || proton_made(root) ? kVacNoAppinfo : kVacNoAppinfoInstalled;
+    }
+    setvbuf(f, nullptr, _IOFBF, kVacBlock);
     const int64_t flen = _filelengthi64(_fileno(f));
     const char* why = "VAC: Steam's appinfo.vdf can't be read";
     uint32_t hd[2] = {};
     int64_t table = 0;
     entry.clear(), names.clear();
-    if (fread(hd, 4, 2, f) != 2 || (hd[0] != 0x07564428 && hd[0] != 0x07564429) || (hd[0] == 0x07564429 && (fread(&table, 8, 1, f) != 1 || table < 16 || table >= flen)))
-        why = "VAC: Steam's appinfo.vdf isn't understood";
-    else
-        for (uint32_t a[2]; fread(a, 4, 1, f) == 1;) {
-            // only a list read to its end, its app 0 before v29's string table, says the app isn't in it
-            if (!a[0]) { if (hd[0] != 0x07564429 || _ftelli64(f) <= table) why = kVacNotListed; break; }
-            if (fread(a + 1, 4, 1, f) != 1) break;
-            const int64_t left = (hd[0] == 0x07564429 ? table : flen) - _ftelli64(f);
-            if (a[1] > left) { why = "VAC: Steam's appinfo.vdf is damaged"; break; }
-            if (a[0] != app) { if (_fseeki64(f, a[1], SEEK_CUR)) break; continue; }
-            if (a[1] < 61 || a[1] > (16u << 20)) { why = "VAC: the game's entry in appinfo.vdf is damaged"; break; }
-            entry.resize(a[1]);
-            if (fread(entry.data(), 1, a[1], f) != a[1]) { entry.clear(), why = "VAC: Steam's appinfo.vdf can't be read"; }
-            break;
-        }
-    if (!entry.empty() && hd[0] == 0x07564429) {  // the string table: u32 count, then NUL-terminated names to the end
+    bool usable = fread(hd, 4, 2, f) == 2 && (hd[0] == 0x07564428 || (hd[0] == 0x07564429 && fread(&table, 8, 1, f) == 1 && table >= 16 && table < flen));
+    const bool v29 = hd[0] == 0x07564429;
+    if (!usable) why = "VAC: Steam's appinfo.vdf isn't understood";
+    else if (v29) {  // the string table: u32 count, then NUL-terminated names; zeros wiped into it shift them, so the last must end the file
         uint32_t count = 0;
         std::string t;
-        if (_fseeki64(f, table, SEEK_SET) || fread(&count, 4, 1, f) != 1 || flen - table > (64 << 20) || count > (1u << 24)) entry.clear();
-        else {
-            t.resize((size_t)(flen - table - 4));
-            if (fread(t.data(), 1, t.size(), f) != t.size()) entry.clear();
-            for (size_t p = 0; !entry.empty() && names.size() < count;) {
-                size_t z = t.find('\0', p);
-                if (z == std::string::npos) entry.clear();
-                else names.push_back(t.substr(p, z - p)), p = z + 1;
-            }
+        usable = !_fseeki64(f, table, SEEK_SET) && fread(&count, 4, 1, f) == 1 && flen - table <= (64 << 20) && count <= (1u << 24) && count <= flen - table - 4;
+        if (usable) t.resize((size_t)(flen - table - 4)), usable = read_blocks(t.data(), t.size(), f);
+        size_t p = 0;
+        while (usable && names.size() < count) {
+            const size_t z = t.find('\0', p);
+            if (z == std::string::npos) usable = false;
+            else names.push_back(t.substr(p, z - p)), p = z + 1;
         }
-        if (entry.empty()) why = "VAC: Steam's appinfo.vdf can't be read";
+        usable = usable && p == t.size() && !_fseeki64(f, 16, SEEK_SET);
+    }
+    // walked past the app's entry, as a second one makes both unusable; damage after the first leaves it deciding
+    const int64_t end = v29 ? table : flen;
+    int found = 0;
+    for (uint32_t a[2]; usable && !vac_late() && fread(a, 4, 1, f) == 1;) {
+        // only a list whose app 0 ends it exactly says the app isn't in it
+        if (!a[0]) { why = _ftelli64(f) == end ? kVacNotListed : "VAC: Steam's appinfo.vdf is damaged"; break; }
+        if (fread(a + 1, 4, 1, f) != 1) break;
+        if (a[1] < kAppInfoMinEntry || a[1] > end - _ftelli64(f)) { why = "VAC: Steam's appinfo.vdf is damaged"; break; }
+        if (a[0] != app || found++ || a[1] > (16u << 20)) { if (_fseeki64(f, a[1], SEEK_CUR)) break; continue; }
+        entry.resize(a[1]);
+        if (!read_blocks(entry.data(), a[1], f)) { entry.clear(); break; }
     }
     fclose(f);
-    if (entry.empty()) return why;
+    if (vac_late()) return kVacSlow;
+    if (!found) return why;
+    if (found > 1 || entry.empty()) return "VAC: the game's entry in appinfo.vdf is damaged";
     memcpy(&state, entry.data(), 4);
-    return vac_verdict(entry, 60, hd[0] == 0x07564429 ? &names : nullptr, state);
+    return vac_verdict(entry, 60, v29 ? &names : nullptr, state);
 }
 
 // A Steam app id as Steam writes one in steam_appid.txt: decimal, 1 to 2^32-1. 0: not one.
@@ -701,7 +797,8 @@ static uint32_t app_id(const std::string& s) {
 
 // The VAC of the app each steam_appid.txt in dirs names, by any case of its name: a case-sensitive folder can hold several.
 // A folder that can't be listed, or a file that can't be read, refuses, and so does one whose leading digits are no app id. One without them names none.
-static const char* vac_named(const std::vector<std::wstring>& dirs) {
+// vac: an app's vac_of.
+template <class VacOf> static const char* vac_named(const std::vector<std::wstring>& dirs, const VacOf& vac_app) {
     const char* vac = nullptr;
     for (auto& d : dirs) {
         std::vector<std::wstring> files;
@@ -733,13 +830,19 @@ static const char* vac_named(const std::vector<std::wstring>& dirs) {
             if (digits.empty()) continue;
             const uint32_t app = app_id(digits);
             if (!app) return "VAC: a steam_appid.txt is malformed";
-            std::wstring steam;
-            const char* why = named_vac(vac_of(app, steam_root(steam) ? steam : L""));
+            const char* why = named_vac(vac_app(app));
             if (why && !strncmp(why, "VAC:", 4)) return why;
             if (why) vac = why;
         }
     }
     return vac;
+}
+
+static const char* vac_named(const std::vector<std::wstring>& dirs) {
+    return vac_named(dirs, [](uint32_t app) {
+        std::wstring steam;
+        return vac_of(app, steam_root(steam) ? steam : L"");
+    });
 }
 
 // The digits of a rail_game_identify.json written plainly, {"game_id":N} or {"game_id":"N"} with JSON blanks around each
@@ -802,10 +905,206 @@ static bool wegame_folder(const std::wstring& path) {
     std::string text;
     return !read_whole(join(folder, L"rail_files\\rail_game_identify.json"), text, 4096) && wegame_id(text) == id;
 }
+// The listed libraries that were offline and their error, for the whole process: a question to a dead share can take 21 s.
+static std::mutex g_dead_mx;
+static std::vector<std::pair<std::wstring, DWORD>> g_dead;
+static DWORD dead_library(const std::wstring& path) {
+    std::lock_guard l(g_dead_mx);
+    for (auto& d : g_dead) if (same_name(d.first, path)) return d.second;
+    return ERROR_SUCCESS;
+}
+static void note_dead(const std::wstring& path, DWORD err) {
+    if (!offline(err) || dead_library(path)) return;
+    vac_at(utf8(path));  // a thread nobody waits for any more ends here
+    std::lock_guard l(g_dead_mx);
+    g_dead.emplace_back(path, err);
+}
 
+// A Linux path as Wine opens it without a drive (\\?\unix, case kept, a trailing dot too); "" when it can't be written so.
+static std::wstring unix_path(const std::wstring& p) {
+    if (p.empty() || p[0] != L'/' || p.find(L'\\') != std::wstring::npos) return L"";
+    std::wstring r = L"\\\\?\\unix" + p;
+    for (auto& c : r) if (c == L'/') c = L'\\';
+    while (r.size() > wcslen(L"\\\\?\\unix\\") && r.back() == L'\\') r.pop_back();
+    return r;
+}
+// A path for a message: unix_path's form as Linux names it.
+static std::string unix_shown(const std::wstring& p) {
+    if (p.rfind(L"\\\\?\\unix\\", 0)) return utf8(p);
+    std::string r = utf8(p.substr(wcslen(L"\\\\?\\unix")));
+    std::replace(r.begin(), r.end(), '\\', '/');
+    return r;
+}
+// unix_path of a path as Wine's drives name it; "" when it can't be had.
+static std::wstring unix_name(const std::wstring& p) {
+    if (!p.rfind(L"\\\\?\\unix\\", 0)) return p;
+    const auto name = reinterpret_cast<char*(CDECL*)(LPCWSTR)>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "wine_get_unix_file_name"));
+    char* u = name ? name(p.c_str()) : nullptr;
+    const std::wstring r = u ? unix_path(widen(u)) : L"";
+    if (u) HeapFree(GetProcessHeap(), 0, u);
+    return r;
+}
+// The folder of the Steam that started the game under Proton, unix_path's form: in is false without one.
+static std::wstring proton_steam(bool& in) {
+    const DWORD n = under_wine() ? GetEnvironmentVariableW(L"STEAM_COMPAT_CLIENT_INSTALL_PATH", nullptr, 0) : 0;
+    in = n > 1;
+    if (!in) return L"";
+    std::wstring v(n, L'\0');
+    v.resize(GetEnvironmentVariableW(L"STEAM_COMPAT_CLIENT_INSTALL_PATH", v.data(), n));
+    return v.size() < n ? unix_path(v) : L"";
+}
+// The folders above the exe on its real Linux path and on the paths it was started by (a link inside the game's folder).
+// Wine 11's final path keeps a link's own name and its Linux name for it is the real one, Wine 10's the other way round, so
+// real is the one through the other and a started path is walked as it is. A folder is one of them when it has its id (an
+// inode without its device) and the exe is found through it too, by names as the disk has them: \\?\unix minds the case.
+struct RealFolders {
+    std::vector<std::pair<FILE_ID_INFO, std::wstring>> above;  // a folder, and the exe's path in it
+    FILE_ID_INFO exe{};
+    // false: the path can't be resolved, or is another file than the first one's
+    bool add(std::wstring at) {
+        const bool first = above.empty();
+        const size_t root = !at.rfind(L"\\\\?\\unix\\", 0) ? wcslen(L"\\\\?\\unix") : at.size() > 3 && at[1] == L':' ? 2 : 0;
+        FILE_ID_INFO id;
+        if (!root || !open_id(at, id) || (!first && memcmp(&id.FileId, &exe.FileId, sizeof id.FileId))) return false;
+        exe = id;
+        std::wstring rest;
+        for (size_t cut; (cut = at.rfind(L'\\')) != std::wstring::npos && cut >= root;) {
+            WIN32_FIND_DATAW fd;
+            const HANDLE f = root == 2 ? FindFirstFileW(at.c_str(), &fd) : INVALID_HANDLE_VALUE;
+            if (root == 2 && f == INVALID_HANDLE_VALUE) return false;
+            if (f != INVALID_HANDLE_VALUE) FindClose(f);
+            rest = (root == 2 ? L"\\" + std::wstring(fd.cFileName) : at.substr(cut)) + rest;
+            at.resize(cut);
+            if (!open_id(cut == root ? at + L"\\" : at, id)) {
+                if (root == 2) return false;
+                continue;
+            }
+            above.emplace_back(id, rest);
+        }
+        return !above.empty();
+    }
+    // ERROR_SUCCESS with in set (not there: a no), else why it can't be told.
+    DWORD has(const std::wstring& folder, bool& in) const {
+        in = false;
+        FILE_ID_INFO id, e;
+        if (const DWORD err = id_of(folder, id)) return absent(err) ? ERROR_SUCCESS : err;
+        for (auto& a : above) {
+            if (memcmp(&id.FileId, &a.first.FileId, sizeof id.FileId)) continue;
+            if (const DWORD err = id_of(folder + a.second, e)) {
+                if (!absent(err)) return err;
+            } else if (!memcmp(&e.FileId, &exe.FileId, sizeof e.FileId)) return in = true, ERROR_SUCCESS;
+        }
+        return ERROR_SUCCESS;
+    }
+    static DWORD id_of(const std::wstring& path, FILE_ID_INFO& id) {
+        SetLastError(ERROR_SUCCESS);
+        if (open_id(path, id)) return ERROR_SUCCESS;
+        const DWORD err = GetLastError();
+        return err ? err : ERROR_GEN_FAILURE;
+    }
+};
+// A library's steamapps names. Of a Linux Steam's the manifests alone: Wine follows every link it lists, with a lock held
+// that all of the game's listings need, and one there can lead to a drive that never answers.
+static DWORD library_names(const std::wstring& dir, bool proton, std::vector<std::wstring>& names, std::vector<bool>* marks = nullptr) {
+    const DWORD err = list_names(dir, names, proton ? L"appmanifest_*.acf" : L"*", marks);
+    return proton && err == ERROR_FILE_NOT_FOUND && GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES ? ERROR_SUCCESS : err;
+}
+// A manifest's app and folder: nullptr, else why it can't be told, id as far as it reads.
+struct Manifest {
+    const char* bad = nullptr;
+    uint32_t id = 0;
+    std::wstring folder;
+    Vdf app;
+};
+static const char* read_manifest(const std::wstring& path, uint32_t& id, std::wstring& folder, Vdf& app) {
+    std::string text, a, d;
+    id = 0, app = {};
+    if (read_whole(path, text)) return "VAC: a Steam manifest can't be read";
+    if (!vdf_root(text, "appstate", app)) return "VAC: a Steam manifest is malformed";
+    id = vdf_one(app, "appid", a) ? app_id(a) : 0;
+    folder = vdf_one(app, "installdir", d) ? widen(d) : L"";
+    const bool one = id && !folder.empty() && folder != L"." && folder != L".." && folder.find_first_of(L"\\/:") == std::wstring::npos;
+    return one ? nullptr : "VAC: a Steam manifest names no single folder and app";
+}
+static bool manifest_name(const std::wstring& n) { return n.size() >= 16 && same_name(n.substr(0, 12), L"appmanifest_") && same_name(n.substr(n.size() - 4), L".acf"); }
+// What a path's drive surely is: 'l' a disk of this PC, 'n' a server's, 0 unsure. Asks no drive. \\?\Volume{...} is a disk.
+static char drive_kind(const std::wstring& path, std::wstring* server = nullptr) {
+    const std::wstring p = plain_path(path);
+    std::wstring at;
+    if (p.size() > 2 && p[0] == L'\\' && p[1] == L'\\') {
+        if (p[2] == L'?' || p[2] == L'.') return 0;
+        at = p.substr(2);
+    } else {
+        wchar_t to[1024];
+        if (!absolute(p) || !QueryDosDeviceW(p.substr(0, 2).c_str(), to, 1024)) return 0;
+        if (!_wcsnicmp(to, L"\\Device\\HarddiskVolume", 22)) {
+            const UINT type = GetDriveTypeW(p.substr(0, 3).c_str());
+            return type == DRIVE_FIXED || type == DRIVE_REMOVABLE ? 'l' : 0;
+        }
+        const size_t n = !_wcsnicmp(to, L"\\Device\\LanmanRedirector\\", 25) ? 25 : !_wcsnicmp(to, L"\\Device\\Mup\\", 12) ? 12 : 0;
+        if (!n) return 0;
+        for (at = to + n; !at.empty() && at[0] == L';';) {  // ;LanmanRedirector\;Z:<session>\server\share
+            const size_t cut = at.find(L'\\');
+            at = cut == std::wstring::npos ? L"" : at.substr(cut + 1);
+        }
+    }
+    if (server) *server = at.substr(0, at.find(L'\\'));
+    return 'n';
+}
+// Where a symbolic link leads by its own text, nothing there opened: "" for a relative one and for anything else.
+static std::wstring link_target(const std::wstring& path) {
+    HANDLE f = CreateFileW(long_path(path).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return L"";
+    std::vector<WCHAR> b(MAXIMUM_REPARSE_DATA_BUFFER_SIZE / sizeof(WCHAR));  // REPARSE_DATA_BUFFER, its symbolic link's names from 20 on
+    DWORD n = 0;
+    const BOOL read = DeviceIoControl(f, FSCTL_GET_REPARSE_POINT, nullptr, 0, b.data(), MAXIMUM_REPARSE_DATA_BUFFER_SIZE, &n, nullptr);
+    CloseHandle(f);
+    ULONG tag = 0, flags = 0;
+    if (!read || n < 20) return L"";
+    memcpy(&tag, b.data(), 4), memcpy(&flags, &b[8], 4);
+    const size_t at = 20 + b[4], len = b[5];
+    if (tag != IO_REPARSE_TAG_SYMLINK || (flags & 1) || at % 2 || len % 2 || at + len > n) return L"";
+    const std::wstring to(&b[at / 2], len / 2);
+    if (!_wcsnicmp(to.c_str(), L"\\??\\UNC\\", 8)) return L"\\\\" + to.substr(8);
+    return to.rfind(L"\\??\\", 0) == 0 ? to.substr(4) : to;
+}
+// The share or the drive a server's path is on, "" when it isn't surely a server's.
+static std::wstring share_of(const std::wstring& path) {
+    const std::wstring p = plain_path(path);
+    if (p.empty() || drive_kind(p) != 'n') return L"";
+    if (p[0] != L'\\') return p.substr(0, 3);
+    const size_t name = p.find(L'\\', 2);
+    return name == std::wstring::npos ? p : p.substr(0, p.find(L'\\', name + 1)) + L"\\";
+}
+// A server's name that is known to be this PC's, or none. Another name can be this PC's too.
+static bool this_pc(const std::wstring& server) {
+    const std::wstring first = server.substr(0, server.find(L'.'));
+    if (first.empty() || first == L"127" || same_name(first, L"localhost") || same_name(first, L"0--1") || same_name(server, L"::1") || same_name(server, L"[::1]")) return true;
+    for (COMPUTER_NAME_FORMAT f : {ComputerNameNetBIOS, ComputerNameDnsHostname}) {
+        wchar_t name[256];
+        DWORD n = 256;
+        if (!GetComputerNameExW(f, name, &n) || same_name(first, name)) return true;
+    }
+    return false;
+}
+// Windows follows no symbolic link on another PC to a disk of this one (the default). Its own shares' it follows all the same.
+static bool remote_links_off() {
+#ifdef SCSK_TEST_HOOKS
+    if (GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost") && GetEnvironmentVariableW(L"SCSKILLER_TEST_REMOTE_LINKS", nullptr, 0)) return false;
+#endif
+    for (const wchar_t* key : {L"SYSTEM\\CurrentControlSet\\Control\\FileSystem", L"SOFTWARE\\Policies\\Microsoft\\Windows\\FileSystems\\NTFS"}) {
+        DWORD v = 0, n = sizeof v;
+        const LSTATUS e = RegGetValueW(HKEY_LOCAL_MACHINE, key, L"SymlinkRemoteToLocalEvaluation", RRF_RT_REG_DWORD, nullptr, &v, &n);
+        if (e ? e != ERROR_FILE_NOT_FOUND : v != 0) return false;
+    }
+    return true;
+}
 // nullptr: records; else why not. Never throws. As admit_posix.h decides it: every library Steam lists and each of its
-// manifests is read whole and parsed (admission.h's Vdf), else it refuses. The exe is the app's whose installdir its
-// steamapps\common folder names or whose game folder's final path holds it. A listed library without its steamapps or a
+// manifests is read whole and parsed (admission.h's Vdf), else it refuses (one that reads as no single folder
+// and app only a game its app may own: UnreadManifest).
+// Under Proton Steam's folder is the Linux Steam's (proton_steam): the prefix only has a stand-in that lists no library.
+// The exe is the app's whose installdir its steamapps\common folder names or whose game folder's final path holds it. A listed library without its steamapps or a
 // game folder that isn't there (absent) is skipped when none of the exe's loader, final and command-line paths is in it,
 // as text or through the final path of its nearest folder that is there, and so is Steam's folder without its steamapps
 // (an uninstalled Steam, Proton's stand-in in the prefix). Library paths are taken in their plain form, and one with a
@@ -814,6 +1113,7 @@ static const char* vac_now_unguarded() {
     const std::wstring exe = module_path(nullptr);
     if (exe.empty()) return "VAC: the game's path can't be read";  // a cut path could hide its steamapps\common folder
     std::wstring real;
+    vac_at(utf8(exe));
     if (real_of(exe, real)) return "VAC: the game's path can't be resolved";
     const std::wstring named = command_path();
     const auto holds_exe = [&](const std::wstring& dir) { return holds_text(dir, exe) || holds_text(dir, real); };
@@ -839,17 +1139,10 @@ static const char* vac_now_unguarded() {
         bool listed;
         std::vector<std::wstring> folders;  // the steamapps\common folders the exe's paths name in it
         std::wstring key;                   // folder_key
+        bool proton = false;                // the Linux Steam's, in unix_path's form
+        bool once = false;                  // g_dead may answer for it: not Steam's own folder, nor the library a path of the exe names
     };
     std::vector<Lib> libs, common;
-    const auto add = [&](Lib l) {
-        l.key = folder_key(l.path);
-        for (auto& o : libs)
-            if (!l.key.empty() && o.key == l.key) {
-                o.folders.insert(o.folders.end(), l.folders.begin(), l.folders.end());
-                return;
-            }
-        libs.push_back(std::move(l));
-    };
     // a game in a steamapps\common folder is Steam's wherever its library is: the library is the path itself
     for (const std::wstring& p : {exe, real}) {
         std::wstring lower = p;
@@ -860,19 +1153,52 @@ static const char* vac_now_unguarded() {
         common.push_back({trimmed(plain_path(p.substr(0, sc))), false, {rest.substr(0, rest.find(L'\\'))}, {}});
     }
     std::wstring steam, there;
-    bool in = false;
-    if (!steam_root(steam) || (steam = trimmed(plain_path(steam))).empty()) return !common.empty() ? "VAC: in a Steam game folder, and Steam's folder is unknown" : nullptr;
-    if (odd_name(steam)) return "VAC: Steam's folder has a name ending in a dot or a space";
+    bool in = false, proton = false;
     std::string text;
     Vdf top;
-    if (const DWORD err = read_whole(join(steam, L"steamapps\\libraryfolders.vdf"), text)) {
+    const std::wstring client = proton_steam(proton);
+    vac_at(proton ? unix_shown(client) : "Steam's folder");
+    std::vector<Lib> linux_libs;
+    if (proton) {
+        if (client.empty()) return "VAC: Steam's folder can't be read";
+        if (const DWORD err = read_whole(client + L"\\steamapps\\libraryfolders.vdf", text)) {
+            std::vector<std::wstring> none;
+            if (!absent(err) || !absent(list_names(client + L"\\steamapps\\", none))) return "VAC: Steam's libraryfolders.vdf can't be read";
+        } else {
+            if (!vdf_root(text, "libraryfolders", top)) return "VAC: Steam's libraryfolders.vdf is malformed";
+            linux_libs.push_back({client, false, {}, {}, true});
+            for (auto& e : top.kids) {
+                std::string p = e.value;
+                if (e.object ? !vdf_one(e, "path", p) || p.empty() : all_digits(e.key) && p.empty())
+                    return "VAC: a library in Steam's libraryfolders.vdf has no single path";
+                if (!e.object && !all_digits(e.key)) continue;
+                const std::wstring w = unix_path(widen(p));
+                if (w.empty()) return "VAC: a library in Steam's libraryfolders.vdf has no single path";
+                if (std::none_of(linux_libs.begin(), linux_libs.end(), [&](const Lib& l) { return l.path == w; })) linux_libs.push_back({w, true, {}, {}, true});
+            }
+        }
+        top = {};
+    }
+    RealFolders over;
+    if (!linux_libs.empty()) {
+        if (!over.add(unix_name(real)) || !over.add(exe)) return "VAC: the game's path can't be resolved";
+        over.add(named);
+    }
+    std::vector<Lib> servers;  // not asked yet
+    // the exe is on this PC's disks: a server is asked last, or not at all
+    const bool here = !under_wine() && drive_kind(exe) == 'l' && drive_kind(real) == 'l' && (named.empty() || drive_kind(named) == 'l');
+    if (!steam_root(steam) || (steam = trimmed(plain_path(steam))).empty()) {
+        if (linux_libs.empty()) return !common.empty() ? "VAC: in a Steam game folder, and Steam's folder is unknown" : nullptr;
+    } else if (odd_name(steam)) return "VAC: Steam's folder has a name ending in a dot or a space";
+    else if (const DWORD err = read_whole(join(steam, L"steamapps\\libraryfolders.vdf"), text)) {
         if (!absent(err) || !absolute(steam) || !absent(real_of(join(steam, L"steamapps"), there))) return "VAC: Steam's libraryfolders.vdf can't be read";
         if (held(steam, in)) return "VAC: Steam's folder can't be resolved";
         // an uninstalled Steam's registry entry, Proton's stand-in or a game's bundled Steam folder (platform\steam): no
         // library, a game in it is no Steam game's
     } else {
         if (!vdf_root(text, "libraryfolders", top)) return "VAC: Steam's libraryfolders.vdf is malformed";
-        add({steam, false, {}, {}});
+        libs.push_back({steam, false, {}, {}});
+        std::vector<Lib> listed;
         for (auto& e : top.kids) {
             std::string p = e.value;
             if (e.object ? !vdf_one(e, "path", p) || p.empty() : all_digits(e.key) && p.empty())
@@ -881,49 +1207,335 @@ static const char* vac_now_unguarded() {
             const std::wstring w = trimmed(plain_path(widen(p)));
             if (w.empty()) return "VAC: a library in Steam's libraryfolders.vdf has no single path";
             if (odd_name(w)) return "VAC: a Steam library's path has a name ending in a dot or a space";
-            add({w, true, {}, {}});
+            const bool own = same_name(w, steam) || std::any_of(common.begin(), common.end(), [&](const Lib& c) { return same_name(c.path, w); });
+            listed.push_back({w, true, {}, {}, false, absolute(w) && !own});
         }
+        for (auto& l : listed)
+            if (here && l.once && drive_kind(l.path) == 'n' && !holds(l.path)) servers.push_back(l);
+            else libs.push_back(l);
     }
-    for (auto& l : common) add(l);
+    for (auto& l : common) {
+        const std::wstring p = linux_libs.empty() ? L"" : unix_name(l.path);
+        if (p.empty()) {
+            libs.push_back(l);
+            continue;
+        }
+        const auto o = std::find_if(linux_libs.begin(), linux_libs.end(), [&](const Lib& x) { return x.path == p; });
+        if (o == linux_libs.end()) linux_libs.push_back({p, false, l.folders, {}, true});
+        else o->folders.insert(o->folders.end(), l.folders.begin(), l.folders.end());
+    }
+    libs.insert(libs.end(), linux_libs.begin(), linux_libs.end());
+    std::vector<std::wstring> passed;  // places that didn't answer
+    // what the asking read, by path: a slow drive with many games is read once, side by side
+    struct Answers {
+        std::map<std::wstring, Manifest> manifests;
+        std::map<std::wstring, std::pair<DWORD, std::wstring>> real;  // real_of
+        std::map<std::wstring, std::pair<DWORD, bool>> has;           // RealFolders::has
+        std::map<std::wstring, std::wstring> target;                  // link_target
+    };
+    Answers got;
+    const auto real_at = [&](const std::wstring& path, std::wstring& r) -> DWORD {
+        const auto k = got.real.find(path);
+        return k == got.real.end() ? real_of(path, r) : (r = k->second.second, k->second.first);
+    };
+    const auto has_at = [&](const std::wstring& path, bool& yes) -> DWORD {
+        const auto k = got.has.find(path);
+        return k == got.has.end() ? over.has(path, yes) : (yes = k->second.second, k->second.first);
+    };
+    const auto target_at = [&](const std::wstring& path) {
+        const auto k = got.target.find(path);
+        return k == got.target.end() ? link_target(path) : k->second;
+    };
+    // asks these libraries' places side by side, the exe's folder with the first ones, and the shares that linked games' folders
+    // lead to (share, folder), each once: nullptr, else why nothing is known. The first ones' own links to a server aren't asked
+    const auto ask = [&](const std::vector<Lib>& those, const std::vector<std::pair<std::wstring, std::wstring>>& linked, bool first) -> const char* {
+        if (!t_vac) return nullptr;
+        // the exe's paths, and their folders' names: a silent place one of them names may be the game's own
+        std::vector<std::wstring> paths, parts;
+        for (const auto& p : {exe, real, named})
+            for (const std::wstring& q : {p, linux_libs.empty() ? L"" : unix_name(p)}) {
+                if (q.empty()) continue;
+                paths.push_back(q);
+                for (size_t i = 0, end; i < q.size(); i = end + 1) end = std::min(q.find(L'\\', i), q.size()), parts.push_back(q.substr(i, end - i));
+            }
+        const auto names_game = [paths](const std::wstring& dir) { return std::any_of(paths.begin(), paths.end(), [&](const std::wstring& p) { return holds_text(dir, p); }); };
+        const auto named_so = [names_game, parts](const std::wstring& at, const std::wstring& n) { return names_game(at + n) || std::any_of(parts.begin(), parts.end(), [&](const std::wstring& x) { return same_name(x, n); }); };
+        const auto places = std::make_shared<Places>();
+        if (first) places->add(exe, true, [exe](Places&) {
+            std::vector<std::wstring> in_it;
+            std::wstring r;
+            list_names(exe.substr(0, exe.rfind(L'\\') + 1), in_it), real_of(exe, r);
+        });
+        const auto above = std::make_shared<const RealFolders>(over);
+        struct Kept {
+            std::mutex mx;
+            Answers all;
+        };
+        const auto kept = std::make_shared<Kept>();
+        const bool links = !remote_links_off();
+        // surely a server's, and it may lead to this PC's disks: a share of this PC, or Windows follows its links to them
+        const auto leads = [links](const std::wstring& path) {
+            std::wstring server;
+            return drive_kind(path, &server) == 'n' && (links || this_pc(server));
+        };
+        const auto slow = [] {
+#ifdef SCSK_TEST_HOOKS
+            if (wchar_t ms[16]; GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost") && GetEnvironmentVariableW(L"SCSKILLER_TEST_SLOW_LIBRARY", ms, 16)) Sleep(_wtoi(ms));
+#endif
+        };
+        for (size_t i = 0; i < linked.size(); ++i) {
+            const std::wstring& share = linked[i].first;
+            if (std::any_of(linked.begin(), linked.begin() + i, [&](const auto& l) { return same_name(l.first, share); })) continue;
+            std::wstring server;
+            bool own = links || drive_kind(share, &server) != 'n' || this_pc(server);
+            std::vector<std::pair<std::wstring, bool>> folders;
+            for (auto& l : linked)
+                if (same_name(l.first, share)) {
+                    const size_t cut = l.second.rfind(L'\\') + 1;
+                    folders.emplace_back(l.second, named_so(l.second.substr(0, cut), l.second.substr(cut)));
+                    own = own || folders.back().second;
+                }
+            places->add(share, own, [=](Places& p) {
+                slow();
+                FILE_ID_INFO id;
+                SetLastError(ERROR_SUCCESS);
+                if (!open_id(share, id) && offline(GetLastError())) return own ? void() : p.pass(share);
+                // under a name of its own, as in game() below
+                for (auto& d : folders) p.add(d.first + L"\\", own || d.second, [kept, path = d.first](Places&) {
+                    std::wstring r;
+                    const DWORD err = real_of(path, r);
+                    std::lock_guard l(kept->mx);
+                    kept->all.real[path] = {err, r};
+                });
+            });
+        }
+        for (auto& lib : those) {
+            const std::wstring dir = join(lib.path, L"steamapps\\"), at = dir + L"common\\";
+            const bool back = !lib.proton && (leads(lib.path) || !first && drive_kind(lib.path) != 'n');
+            const bool own = !lib.listed || !lib.folders.empty() || names_game(lib.path) || back, proton = lib.proton, disk = first && here && drive_kind(lib.path) == 'l';
+            const auto entry = [kept, above, proton](const std::wstring& path) {
+                bool in = false;
+                std::wstring r;
+                const DWORD err = proton ? above->has(path, in) : real_of(path, r);
+                std::lock_guard l(kept->mx);
+                if (proton) kept->all.has[path] = {err, in};
+                else kept->all.real[path] = {err, r};
+            };
+            // marked: its listing says it's a link, or nothing about it
+            const auto target = [kept, proton](const std::wstring& path, bool marked) {
+                if (proton) return std::wstring();
+                const std::wstring to = marked ? link_target(path) : L"";
+                std::lock_guard l(kept->mx);
+                kept->all.target[path] = to;
+                return share_of(to);
+            };
+            places->add(dir, own, [=](Places& p) {
+                std::vector<std::wstring> in_it;
+                std::vector<bool> marks;
+                if (!first) slow();
+                if (const DWORD err = library_names(dir, proton, in_it, &marks)) return !own && !proton && offline(err) && absolute(lib.path) ? p.pass(dir) : void();
+                bool there = false, linked = false;
+                for (size_t i = 0; i < in_it.size(); ++i)
+                    if (same_name(in_it[i], L"common")) there = true, linked = linked || marks[i];
+                const std::wstring to = target(dir + L"common", linked || !there);
+                const bool strict = back || leads(to);
+                const auto game = [=](Places& q, const std::wstring& n, bool marked) {
+                    const bool own = strict || named_so(at, n);
+                    q.add(at + n, own, [=, path = at + n](Places& r) {
+                        const std::wstring to = target(path, marked);
+                        if (disk && !to.empty()) return;
+                        // under a name of its own: silent there, a later check in this process doesn't take it for the question above
+                        if (!own && leads(to)) r.add(path + L"\\", true, [entry, path](Places&) { entry(path); });
+                        else entry(path);
+                    });
+                };
+                const auto games = [=](Places& q) {
+                    q.add(at, own || proton || leads(to), [=](Places& r) {
+                        std::vector<std::wstring> all;
+                        std::vector<bool> marks;
+                        list_names(at, all, L"*", &marks);
+                        for (size_t i = 0; i < all.size(); ++i) game(r, all[i], marks[i]);
+                    });
+                };
+                if (!proton && !(disk && !to.empty())) games(p);
+                const auto listed = std::make_shared<std::atomic<bool>>(false);
+                const bool sure = own || strict || !proton && drive_kind(lib.path) != 'n';
+                for (auto& n : in_it)
+                    if (manifest_name(n)) p.add(dir + n, sure, [=, path = dir + n](Places& q) {
+                        Manifest m;
+                        m.bad = read_manifest(path, m.id, m.folder, m.app);
+                        if (proton && !m.bad) game(q, m.folder, false);
+                        else if (proton && !listed->exchange(true)) games(q);
+                        std::lock_guard l(kept->mx);
+                        kept->all.manifests[path] = std::move(m);
+                    });
+            });
+        }
+        std::wstring where;
+        if (const char* why = ask_places(places, passed, where)) return where.empty() ? why : with_path(why, unix_shown(where));
+        std::lock_guard l(kept->mx);
+        got.manifests.merge(kept->all.manifests), got.real.merge(kept->all.real), got.has.merge(kept->all.has), got.target.merge(kept->all.target);
+        return nullptr;
+    };
+    if (const char* why = ask(libs, {}, true)) return why;
+    const auto silent = [&](const std::wstring& p) { return std::any_of(passed.begin(), passed.end(), [&](const std::wstring& x) { return same_name(x, p); }); };
+    const auto add = [&](Lib l) {
+        if (silent(join(l.path, L"steamapps\\"))) return;
+        if (!l.proton && (!l.once || !dead_library(l.path))) {
+            DWORD err;
+            vac_at(utf8(l.path));
+            l.key = folder_key(l.path, err);
+            if (l.once) note_dead(l.path, err);
+        }
+        const auto o = std::find_if(libs.begin(), libs.end(), [&](const Lib& x) { return !l.key.empty() && x.key == l.key; });
+        if (o == libs.end()) libs.push_back(std::move(l));
+        else o->folders.insert(o->folders.end(), l.folders.begin(), l.folders.end());
+    };
+    std::vector<Lib> asked;
+    asked.swap(libs);
+    for (auto& l : asked) add(l);
     std::vector<uint32_t> apps;
     std::vector<int> claims;  // folder_claim, an app's best
     std::vector<std::wstring> names;
     bool in_library = false;
-    for (auto& lib : libs) {
+    // in the libraries whose steamapps\common holds the exe or can't be told: any of them may name the game's folder
+    std::vector<UnreadManifest> unread;
+    bool own_unread = false;  // one is in a library the exe's path is in
+    bool own_app = false;     // a manifest of the exe's own library names its folder
+    // another game's folder in a library on this PC that is a link to a server
+    struct Away {
+        size_t lib;
+        uint32_t app;
+        std::wstring name, folder, share;
+        int claim;
+    };
+    std::vector<Away> away;  // not asked yet
+    const auto claimed = [&](const Lib& lib, uint32_t id, const std::wstring& w, const std::wstring& folder, int claim) -> const char* {
+        bool owns = false;
+        const DWORD e = lib.proton ? ERROR_SUCCESS : real_at(folder, there);
+        if (lib.proton && has_at(folder, owns)) return "VAC: a Steam game's folder can't be resolved";
+        if (e == ERROR_CANT_RESOLVE_FILENAME) return "VAC: a Steam game folder's links loop";
+        const bool off = offline(e);
+        if (e && !off && (!absent(e) || held(folder, in))) {
+            if (!absent(e) && !holds(folder) && !vac_of(id, steam)) return nullptr;  // can't make this game VAC
+            return "VAC: a Steam game's folder can't be resolved";
+        }
+        if (e && (off ? holds(folder) : in)) return "VAC: a Steam game's folder that doesn't exist holds the game's path";
+        owns = owns || !lib.proton && !e && holds_exe(there);
+        for (auto& f : lib.folders)
+            if (same_name(f, w)) owns = own_app = true;
+        if (!owns) return nullptr;
+        const size_t k = std::find(apps.begin(), apps.end(), id) - apps.begin();
+        if (k == apps.size()) apps.push_back(id), claims.push_back(0);
+        claims[k] = std::max(claims[k], claim);
+        return nullptr;
+    };
+    for (size_t at = 0;; ++at) {
+        if (at == libs.size() && !(servers.empty() && away.empty())) {
+            // Steam's own game: one app has the folder, its library says so and every local manifest reads. That app decides
+            const bool own = common.size() == 2 && same_name(common[0].path, common[1].path) && same_name(common[0].folders[0], common[1].folders[0]);
+            if (own && own_app && apps.size() == 1 && unread.empty()) break;
+            std::vector<std::pair<std::wstring, std::wstring>> linked;
+            for (auto& a : away) linked.emplace_back(a.share, a.folder);
+            if (const char* why = ask(servers, linked, false)) return why;
+            for (auto& a : away)
+                if (!silent(a.share) && !silent(a.folder + L"\\") && !dead_library(a.share))
+                    if (const char* why = claimed(libs[a.lib], a.app, a.name, a.folder, a.claim)) return why;
+            away.clear();
+            for (auto& l : servers) add(l);
+            servers.clear();
+        }
+        if (at == libs.size()) break;
+        const Lib& lib = libs[at];
         const std::wstring dir = join(lib.path, L"steamapps\\");
-        if (const DWORD err = list_names(dir, names)) {
+        // the plain name, as for a folder below: a silent linked common is asked per app
+        if (silent(dir + L"common\\")) continue;
+        vac_at(unix_shown(dir));
+        const DWORD dead = lib.once ? dead_library(lib.path) : ERROR_SUCCESS;
+        if (const DWORD err = dead ? dead : library_names(dir, lib.proton, names)) {
+            if (lib.proton) {  // Wine says "not found" for a dead mount too
+                if (lib.listed && lib.folders.empty() && absent(err)) continue;
+                return "VAC: a Steam library's folder can't be read";
+            }
+            if (lib.listed && offline(err) && absolute(lib.path)) {
+                if (lib.once) note_dead(lib.path, err);
+                if (holds(lib.path)) return "VAC: a Steam library that's offline holds the game's path";
+                continue;
+            }
             const DWORD e = real_of(dir, there);
             if (e || err != ERROR_FILE_NOT_FOUND) {  // FindFirstFileExW's for no entry at all, not even . and .. (a volume's root)
-                if (!lib.listed || !absolute(lib.path) || !absent(e) || held(lib.path, in)) return "VAC: a Steam library's folder can't be read";
+                if (!lib.listed || !absolute(lib.path) || !absent(e) || held(whole_drive(lib.path) ? join(lib.path, L"steamapps") : lib.path, in)) return "VAC: a Steam library's folder can't be read";
                 if (in) return "VAC: a Steam library without its steamapps holds the game's path";
                 continue;
             }
         }
-        if (real_of(lib.path, there)) return "VAC: a Steam library's folder can't be read";
-        in_library = in_library || holds_exe(lib.path) || holds_exe(there);
+        if (!lib.proton) {  // a non-Steam game's own prefix is in the Linux Steam's folder
+            if (real_of(lib.path, there)) return "VAC: a Steam library's folder can't be read";
+            const bool whole = whole_drive(lib.path);  // a library that only leads to a drive's root counts whole by its own name
+            in_library = in_library || holds_exe(whole ? dir : lib.path) || holds_exe(whole || whole_drive(there) ? join(there, L"steamapps\\") : there);
+        }
+        // the library's steamapps\common holds the exe, by its path or through a link, or that can't be told
+        const bool local = here && drive_kind(lib.path) == 'l';
+        const std::wstring common_share = local ? share_of(target_at(dir + L"common")) : L"";
+        const auto share = [&](const std::wstring& name) { return !local ? L"" : !common_share.empty() ? common_share : share_of(target_at(dir + L"common\\" + name)); };
+        int held_here = -1;
+        const auto common_holds = [&]() -> bool {
+            if (held_here >= 0) return held_here;
+            held_here = 1;
+            if (!lib.folders.empty()) return true;
+            std::vector<std::wstring> entries;
+            const std::wstring at = dir + L"common\\";
+            if (!common_share.empty()) {
+                if (ask(servers, {{common_share, at}}, false)) return true;
+                if (silent(common_share) || silent(at + L"\\") || dead_library(common_share)) return held_here = holds(at);
+            }
+            if (const DWORD err = list_names(at, entries); err && !absent(err) && !offline(err)) return true;
+            std::vector<std::wstring> shares;
+            std::vector<std::pair<std::wstring, std::wstring>> linked;
+            for (auto& name : entries) {
+                shares.push_back(!silent(at + name) ? share(name) : L"");
+                if (!shares.back().empty()) linked.emplace_back(shares.back(), at + name);
+            }
+            if (!linked.empty() && ask(servers, linked, false)) return true;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const std::wstring& name = entries[i];
+                if (silent(at + name)) continue;
+                if (lib.proton) {
+                    if (has_at(at + name, in) || in) return true;
+                    continue;
+                }
+                std::wstring r;
+                if (!shares[i].empty() && (silent(shares[i]) || silent(at + name + L"\\") || dead_library(shares[i]))) {
+                    if (holds(at + name)) return true;
+                    continue;
+                }
+                const DWORD e = real_at(at + name, r);
+                if (!e ? holds_exe(r) : offline(e) ? holds(at + name) : !absent(e) || held(at + name, in) || in) return true;
+            }
+            return held_here = 0;
+        };
         for (auto& n : names) {
-            if (n.size() < 16 || !same_name(n.substr(0, 12), L"appmanifest_") || !same_name(n.substr(n.size() - 4), L".acf")) continue;
-            Vdf app;
-            std::string a, d;
-            if (read_whole(dir + n, text)) return with_path("VAC: a Steam manifest can't be read", utf8(dir + n));
-            if (!vdf_root(text, "appstate", app)) return with_path("VAC: a Steam manifest is malformed", utf8(dir + n));
-            const uint32_t id = vdf_one(app, "appid", a) ? app_id(a) : 0;
-            const std::wstring w = vdf_one(app, "installdir", d) ? widen(d) : L"";
-            if (!id || w.empty() || w == L"." || w == L".." || w.find_first_of(L"\\/:") != std::wstring::npos)
-                return with_path("VAC: a Steam manifest names no single folder and app", utf8(dir + n));
+            if (!manifest_name(n) || silent(dir + n)) continue;
+            Manifest m;
+            const auto k = got.manifests.find(dir + n);
+            if (k == got.manifests.end()) m.bad = read_manifest(dir + n, m.id, m.folder, m.app);
+            const auto& [bad, id, w, app] = k == got.manifests.end() ? m : k->second;
+            if (bad) {
+                if (common_holds()) unread.emplace_back(app_id(utf8(n.substr(12, n.size() - 16))), id, bad, unix_shown(dir + n)), own_unread = own_unread || !lib.folders.empty();
+                continue;
+            }
             const std::wstring folder = dir + L"common\\" + w;
-            const DWORD e = real_of(folder, there);
-            if (e == ERROR_CANT_RESOLVE_FILENAME) return "VAC: a Steam game folder's links loop";
-            if (e && (!absent(e) || held(folder, in))) return "VAC: a Steam game's folder can't be resolved";
-            if (e && in) return "VAC: a Steam game's folder that doesn't exist holds the game's path";
-            bool owns = !e && holds_exe(there);
-            for (auto& f : lib.folders) owns = owns || same_name(f, w);
-            if (!owns) continue;
-            const size_t k = std::find(apps.begin(), apps.end(), id) - apps.begin();
-            if (k == apps.size()) apps.push_back(id), claims.push_back(0);
-            claims[k] = std::max(claims[k], folder_claim(app));
+            // the plain name only: a linked folder that common_holds found silent still has to be asked as this app's
+            if (silent(folder)) continue;
+            const bool own = std::any_of(lib.folders.begin(), lib.folders.end(), [&](const std::wstring& f) { return same_name(f, w); });
+            if (const std::wstring to = own || holds(folder) ? L"" : share(w); !to.empty()) away.push_back({at, id, w, folder, to, folder_claim(app)});
+            else if (const char* why = claimed(lib, id, w, folder, folder_claim(app))) return why;
         }
     }
+    vac_at("Steam's app info");
+    // harmless when a manifest that reads names the folder too and the unread one's app is known not to be VAC
+    for (auto& m : unread)
+        if ((apps.empty() && (own_unread || common.empty())) || !m.app || vac_of(m.app, steam)) return with_path(m.why, m.path);
     if (apps.size() > 1)
         if (const char* why = folder_owner(apps, claims, [&](uint32_t a) { return vac_of(a, steam); })) return why;
     if (!apps.empty()) return vac_of(apps[0], steam);
@@ -933,7 +1545,7 @@ static const char* vac_now_unguarded() {
 }
 
 // The exe's own app's VAC, else a steam_appid.txt's: a finding that refuses even a risk session ("VAC:") comes first.
-static const char* vac_now(const std::vector<std::wstring>& dirs) {
+static const char* vac_now_here(const std::vector<std::wstring>& dirs) {
     try {
         const char* own = vac_now_unguarded();
         if (own && !strncmp(own, "VAC:", 4)) return own;
@@ -942,6 +1554,24 @@ static const char* vac_now(const std::vector<std::wstring>& dirs) {
     } catch (...) {
         return "VAC: Steam's files couldn't be checked";
     }
+}
+static const char* vac_now(const std::vector<std::wstring>& dirs) {
+    struct Run : VacRun {
+        VacNotes notes{};
+    };
+    const auto run = std::make_shared<Run>();
+    bool ended, inlined;
+    const char* why = vac_limited(run, [run, dirs] {
+        t_vac_notes = &run->notes;
+        const char* w = vac_now_here(dirs);
+        t_vac_notes = nullptr;
+        return w;
+    }, [] {
+        HMODULE m;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, (LPCWSTR)(void*)&g_vac_notes, &m);
+    }, under_loader_lock(), ended, inlined);
+    if (ended) g_vac_notes = run->notes, g_vac_notes.inlined = inlined, g_vac_passed = run->silent;
+    return why;
 }
 
 static bool g_by_path;  // signed_by_app admitted by the path form
@@ -971,8 +1601,8 @@ static const char* open_rec(const std::wstring& path, RecFolder& r) {
 // open's error, a file that isn't one on disk, more than cap bytes).
 static DWORD read_in(HANDLE dir, std::wstring name, std::string& s, size_t cap) {
     s.clear();
-    static const auto create = reinterpret_cast<decltype(&NtCreateFile)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
-    static const auto dos_error = reinterpret_cast<ULONG(WINAPI*)(NTSTATUS)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError"));
+    const auto create = reinterpret_cast<decltype(&NtCreateFile)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+    const auto dos_error = reinterpret_cast<ULONG(WINAPI*)(NTSTATUS)>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlNtStatusToDosError"));
     if (!create || !dos_error) return ERROR_PROC_NOT_FOUND;
     UNICODE_STRING relative{USHORT(name.size() * sizeof(WCHAR)), USHORT(name.size() * sizeof(WCHAR)), name.data()};
     OBJECT_ATTRIBUTES oa;
@@ -1231,6 +1861,7 @@ static const char* admission_verdict(bool whole, const std::string& read, bool e
         }
         why = decide(risk, riot_games(), found, found_why, anti_cheat_loaded(), vac_now(dirs), seen);
     }
+#ifdef SCSK_TEST_HOOKS
     // tests: a change in between. SCSKILLER_TEST_ADMIT_GATE=<name>: sets the event <name>.checked, waits for <name>.go.
     // Only in a process exporting SCSKiller_WarmHost (selftest), never a game.
     if (wchar_t gate[64]; !why && GetProcAddress(GetModuleHandleW(nullptr), "SCSKiller_WarmHost") && env(L"SCSKILLER_TEST_ADMIT_GATE", gate)) {
@@ -1239,6 +1870,7 @@ static const char* admission_verdict(bool whole, const std::string& read, bool e
         if (checked) SetEvent(checked), CloseHandle(checked);
         if (go) WaitForSingleObject(go, 60000), CloseHandle(go);
     }
+#endif
     // the app took it out meanwhile, or another name is the one read now
     if (!why && (!ini_bytes(ini, again) || again != read || config_path(admit_dir()) != ini)) why = "scskiller.ini changed while deciding";
     if (!why && !rec_same(rec)) why = "SCSKiller's recorder folder changed while deciding";

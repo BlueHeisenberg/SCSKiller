@@ -84,6 +84,7 @@ public sealed class GameRow(GameState s, bool queued = false, bool compiling = f
     {
         _ when s.CompileUnreached => "The compile didn't help",
         _ when PartlyCompiled => "Partly compiled",
+        _ when ScsKiller.PartPlaced(s) => "Partly warmed",
         _ when ScsKiller.ShownNotReached(s) => "Not reached yet",
         GameStatus.Warmed when Partly => "Partly warmed",
         GameStatus.Warmed when s.Plan?.RecordedOnly == true => "Warmed (recorded pipelines only)",
@@ -93,6 +94,7 @@ public sealed class GameRow(GameState s, bool queued = false, bool compiling = f
         _ when ScsKiller.NeedsOfflineSession(s) => "Needs an offline session",
         _ when ScsKiller.NeedsSteamStart(s) => "Start it once from Steam",
         GameStatus.NeedsRecording when ScsKiller.NeverRecorded(s) => ScsKiller.NothingRecordedTitle,
+        GameStatus.NeedsRecording when s.AnyAntiCheat && !s.RiskEligible => "Not supported yet",
         GameStatus.NeedsRecording => ScsKiller.RecordedEnough(s) ? "Needs a recording" : "Needs a 5-min recording",
         GameStatus.Stale => "Needs rebuilding",
         _ when s.StatusReason == ScsKiller.CheckingReason => "Checking…",
@@ -108,7 +110,7 @@ public sealed class GameRow(GameState s, bool queued = false, bool compiling = f
         _ when ScsKiller.LaunchLine(s) is { } launch => launch,
         _ when s.CompileUnreached || PartlyCompiled || ScsKiller.ShownNotReached(s) || ScsKiller.LinkedAway(s.StatusReason) => s.StatusReason,
         GameStatus.Warmed when Partly => $"driver {s.WarmedDriverVersion} · {s.Careful!.LaunchCompiled * 100:0}% still compiled at its first launch",
-        GameStatus.Warmed => $"driver {s.WarmedDriverVersion}" + (ScsKiller.IsPartial(s.Plan) ? " · a recording compiles the rest"
+        GameStatus.Warmed => $"driver {s.WarmedDriverVersion}" + (s.MaySuggestRecording && ScsKiller.IsPartial(s.Plan) ? " · a recording compiles the rest"
             : ScsKiller.RtAfterRecording(s) ? " · " + ScsKiller.RtAfterRecordingNote : "") + Format.KeyNote(s),
         _ when ScsKiller.NeedsOfflineSession(s) || ScsKiller.NeedsSteamStart(s) => s.StatusReason,
         _ when ScsKiller.CheckingAntiCheat(s) => ScsKiller.AntiCheatHeld(s) ? ScsKiller.HeldAntiCheatNote : ScsKiller.CheckingAntiCheatNote,
@@ -262,6 +264,17 @@ public sealed class LibraryVm : Bindable
     public bool HasRefreshNote => RefreshNote != null;
     public string? Error { get; private set; }
     public bool HasError => Error != null;
+    /// <summary>A line per Steam library that doesn't answer.</summary>
+    public string? DeadLibraries => (deadShown = [.. Host.Core.DeadLibraries.Where(l => !ScsKiller.LineClosed(Host.Core.Settings, l))]) is { Count: > 0 } dead ? string.Join('\n', dead.Select(l => $"A Steam library can't be reached: {l}. Its games show up again when it's back.")) : null;
+    public bool HasDeadLibraries => DeadLibraries != null;
+    IReadOnlyList<string> deadShown = [];   // what the line names: its X closes no other
+    public void CloseDeadLibraries() => Close(deadShown);
+    void Close(IReadOnlyList<string> dirs)
+    {
+        try { Host.Core.Settings = ScsKiller.CloseLines(Host.Core.Settings, dirs); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }   // not saved: the line stays
+        Changed();
+    }
     public string? GpuNotice => Format.GpuNotice(Host.Core.Vendor.Gpu, Host.Core.Settings.GpuNoticeDismissed,
         Host.Core.Vendor is IntelBackend || MesaLinux.Is(Host.Core.Vendor.Caps), (Host.Core.Vendor as UnsupportedVendor)?.Why);
     public bool HasGpuNotice => GpuNotice != null;

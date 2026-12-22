@@ -25,6 +25,9 @@ public sealed record GameCacheWhere(bool Steam = false, string? Set = null, long
     /// past the cap, a later program start deletes the folder's oldest sets until it is under, another app's or the game's own.</summary>
     public const long Headroom = 256L << 20;   // about 2 h of fully cold growth at the measured 1.74 MB per 45 s
 
+    /// <summary>The most a launcher's game's file takes in the shared default folder with nothing else in it (<c>ScsKiller.OutsideLimit</c>).</summary>
+    public const long SharedMost = (NvidiaDefaultSize - Headroom) / 33 * 32;
+
     public const string NvidiaOff = "the game's NVIDIA shader cache is turned off",
         NvidiaElsewhere = "the game's NVIDIA shader cache isn't in the driver's default folder";
 

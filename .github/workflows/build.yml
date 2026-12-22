@@ -61,11 +61,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
 
-      # the newest .NET 10 SDK: builds work with any SDK of global.json's floor or newer (publish.ps1 reads the shipped
-      # runtime and package versions from the published output)
+      # the SDK ci-linux-package.sh pins, alone in its folder: the image's own SDKs would win global.json's roll-forward.
+      # publish.ps1 takes it from DOTNET_ROOT and stops when the package carries another runtime than the pinned one
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68   # v6.0.0
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 10.0.405
+      - name: The SDK is the pinned one
+        shell: powershell
+        run: |
+          $v = dotnet --version
+          "$v ($env:DOTNET_ROOT)"
+          $pinned = [regex]::Match((Get-Content build/ci-linux-package.sh -Raw), '(?m)^sdk_version=(\S+)').Groups[1].Value
+          if ($v -ne $pinned) { "::error::dotnet is $v, not $pinned"; exit 1 }
 
       # A persistent runner's global packages folder and HTTP cache hold whatever earlier jobs (PRs included) put there,
       # and restore uses them as they are: a release tag restores into folders of its own, from nuget.org only.
@@ -87,6 +96,24 @@ jobs:
       - name: Proxy (CMake, MSVC, Release x64)
         shell: cmd   # the self-hosted runner's default is Windows PowerShell 5.1, which has no &&
         run: cmake -S proxy -B proxy/build -A x64 && cmake --build proxy/build --config Release -- /m
+
+      # The x64 natives are compiled as the tested ones were. Another build of the same version only warns: the finished files
+      # are compared with the tested ones before a release
+      - name: The C++ compiler is the pinned one (release tags)
+        if: github.ref_type == 'tag'
+        shell: powershell
+        env:
+          MSVC: 19.52.37032.0
+          MSVC_TOOLSET: 14.52.37025
+        run: |
+          $f = @(Get-ChildItem proxy/build/CMakeFiles/*/CMakeCXXCompiler.cmake -ErrorAction SilentlyContinue)
+          $t = if ($f.Count -eq 1) { Get-Content -LiteralPath $f[0].FullName -Raw } else { '' }
+          $v = [regex]::Match($t, '(?m)^set\(CMAKE_CXX_COMPILER_VERSION "(\d+(?:\.\d+){3})"\)').Groups[1].Value
+          $s = [regex]::Match($t, '(?m)^set\(CMAKE_CXX_COMPILER "[^"]*/MSVC/(\d+(?:\.\d+){2})/[^"]*"\)').Groups[1].Value
+          if (-not $v -or -not $s) { "::error::The C++ compiler's version can't be read from proxy/build ($($f.Count) CMakeCXXCompiler.cmake, compiler '$v', toolset '$s'). Nothing is built from this tag."; exit 1 }
+          $say = "The C++ compiler is $v (toolset $s), the tested files were compiled with $env:MSVC (toolset $env:MSVC_TOOLSET)"
+          if ((($v -split '\.')[0..1] -join '.') -ne (($env:MSVC -split '\.')[0..1] -join '.') -or $s -ne $env:MSVC_TOOLSET) { "::error::$say. Nothing is built from this tag."; exit 1 }
+          if ($v -ne $env:MSVC) { "::warning::$say. Compare the native files' code with the tested ones before the release." } else { "C++ compiler $v, toolset $s, as pinned" }
 
       - name: Build
         run: dotnet build SCSKiller.slnx -c Release
@@ -215,7 +242,7 @@ jobs:
         env:
           DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
-          dotnet-version: 10.0.403
+          dotnet-version: 10.0.405
 
       # squashfs-tools makes the AppImage, desktop-file-utils checks its .desktop: noble's own builds, as WSL's Ubuntu-24.04
       # has them. Lavapipe only runs the layer's selftest.

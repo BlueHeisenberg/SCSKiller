@@ -54,6 +54,7 @@ public sealed partial class ScsKiller
     readonly ConcurrentDictionary<string, InstallWatch> _watches = new(StringComparer.OrdinalIgnoreCase);   // install folder -> its watch
     // game id -> its install's watch, the watch's count when its last clean full walk began, and the lists it was checked against
     readonly ConcurrentDictionary<string, (InstallWatch Watch, long At, string Lists)> _watchedClean = new();
+    [ThreadStatic] static bool t_passed;   // a check on this thread passed over a Steam library that isn't left out (EarlierFindings)
     [ThreadStatic] static bool t_linked;   // the full walk this thread just ran followed a link: what it leads to isn't watched
     readonly ConcurrentDictionary<string, bool> _unwatchedLogged = new();
 

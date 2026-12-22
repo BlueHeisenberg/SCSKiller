@@ -240,7 +240,7 @@ static class ProtonLaunch
     internal static bool Dropped(string name) =>
         name is "SteamAppId" or "SteamGameId" or "SteamOverlayGameId" or "VKD3D_FILTER_DEVICE_NAME" or "DXVK_FILTER_DEVICE_NAME" or "VKD3D_SHADER_CACHE_PATH" or WarmJob.Variable or WarmGpu
             or "__NV_PRIME_RENDER_OFFLOAD" or "__NV_PRIME_RENDER_OFFLOAD_PROVIDER" or "__VK_LAYER_NV_optimus" or "__GLX_VENDOR_LIBRARY_NAME" or "DRI_PRIME"
-            or "PROTON_USE_WINED3D" or "PROTON_USE_WINED3D11" or "PROTON_DXVK_D3D8" or "PROTON_DLL_COPY" or "PROTON_ADD_CONFIG" or "WINEDLLOVERRIDES"
+            or "PROTON_USE_WINED3D" or "PROTON_USE_WINED3D11" or "PROTON_DXVK_D3D8" or "PROTON_NO_D8VK" or "PROTON_DLL_COPY" or "PROTON_ADD_CONFIG" or "WINEDLLOVERRIDES"
         || name.StartsWith("STEAM_COMPAT_", StringComparison.Ordinal) || name.StartsWith("__GL_SHADER_DISK_CACHE", StringComparison.Ordinal)
         || MesaLinux.CacheVariable(name)
         || name.Contains("NVAPI", StringComparison.OrdinalIgnoreCase)

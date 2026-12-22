@@ -1,11 +1,10 @@
 # Cipher variants and header masks of games that still read with the user's key. build.ps1 -StripKept removes them too.
-# Undawn (pak cipher), Snowbreak (per-pak key derivation, index and entry masks), MindsEye, Roco Kingdom World (pak
-# key mutation), Promise Mascot Agency (cipher and footer masks), Uncharted Waters Origin, Spectre Divide (whitening)
+# Undawn (pak cipher), Snowbreak (per-pak key derivation, index and entry masks), MindsEye, Promise Mascot Agency
+# (cipher and footer masks), Uncharted Waters Origin, Spectre Divide (whitening)
 gut GameTypes/UDWN/Encryption/**
 gut GameTypes/Snowbreak/Encryption/Aes/*
 gut-if UE4/Pak/Objects/FPakEntry.cs GAME_Snowbreak
 gut GameTypes/MindsEye/Encryption/**
-gut GameTypes/RocoKingdomWorld/Encryption/**
 gut GameTypes/PMA/Encryption/**
 gut GameTypes/UWO/Encryption/**
 gut GameTypes/SD/Encryption/**

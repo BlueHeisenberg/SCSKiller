@@ -517,6 +517,17 @@ public sealed class LibraryVm : Bindable
     public bool HasRefreshNote => RefreshNote != null;
     public string? Error { get; private set; }
     public bool HasError => Error != null;
+    /// <summary>A line per Steam library that doesn't answer.</summary>
+    public string? DeadLibraries => (deadShown = [.. App.Core.DeadLibraries.Where(l => !ScsKiller.LineClosed(App.Core.Settings, l))]) is { Count: > 0 } dead ? string.Join('\n', dead.Select(l => $"A Steam library can't be reached: {l}. Its games show up again when it's back.")) : null;
+    public bool HasDeadLibraries => DeadLibraries != null;
+    IReadOnlyList<string> deadShown = [];   // what the line names: its X closes no other
+    public void CloseDeadLibraries() => Close(deadShown);
+    void Close(IReadOnlyList<string> dirs)
+    {
+        try { App.Core.Settings = ScsKiller.CloseLines(App.Core.Settings, dirs); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }   // not saved: the line stays
+        Changed();
+    }
     public string? GpuNotice => Format.GpuNotice(App.Core.Vendor.Gpu, App.Core.Settings.GpuNoticeDismissed, App.Core.Vendor is IntelBackend);
     public bool HasGpuNotice => GpuNotice != null;
     public void DismissGpuNotice()

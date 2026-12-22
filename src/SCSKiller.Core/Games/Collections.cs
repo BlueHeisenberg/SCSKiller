@@ -74,13 +74,16 @@ public static class Collections
 
     /// <summary>The games a store lists for its app <paramref name="app"/>: one per game of the collection with the app's id
     /// whose exe the install has; none when it's no collection's, or the install lacks the first game's exes.</summary>
-    public static List<Game> Expand(Game app)
+    public static List<Game> Expand(Game app, Func<string, bool>? leftOut = null)
     {
         if (All.FirstOrDefault(c => c[0].Id == app.Id) is not { } c) return [];
         var own = InOwnFolders(c);
         var games = new List<Game>();
         foreach (var e in c)
-            if (e.Exes.Select(x => GameFiles.Find(app.InstallDir, x)).FirstOrDefault(File.Exists) is { } exe)
+            // a left-out folder is never probed: its game counts as there, and the caller drops it
+            if (own && GameFiles.Under(app.InstallDir, e.Data) is var data && leftOut?.Invoke(data) == true)
+                games.Add(app with { Id = e.Id, Name = e.Name, ExePath = GameFiles.Under(app.InstallDir, e.Exes[0]), InstallDir = data });
+            else if (e.Exes.Select(x => GameFiles.Find(app.InstallDir, x)).FirstOrDefault(File.Exists) is { } exe)
                 games.Add(app with { Id = e.Id, Name = e.Name, ExePath = exe, InstallDir = own ? GameFiles.Find(app.InstallDir, e.Data) : app.InstallDir });
         return games.Count > 0 && games[0].Id == c[0].Id ? games : [];
     }

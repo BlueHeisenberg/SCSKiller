@@ -6,7 +6,29 @@ namespace SCSKiller.Core.Vendors;
 /// DXVK's own and never changes; the driver's is the host's, read through Vulkan (winevulkan reaches the host driver).</summary>
 public static class Wine
 {
-    public static bool Running { get; } = NativeLibrary.TryLoad("ntdll.dll", out var ntdll) && NativeLibrary.TryGetExport(ntdll, "wine_get_version", out _);
+    // wine_stub.h's question: Proton's HideWineExports hides wine_get_version, not ntdll's DOS stub
+    public static bool Running { get; } = NativeLibrary.TryLoad("ntdll.dll", out var ntdll)
+        && (NativeLibrary.TryGetExport(ntdll, "wine_get_version", out _) || OperatingSystem.IsWindows() && BuiltinImage(ntdll, ReadableAt(ntdll)));
+
+    static unsafe bool BuiltinImage(nint image, nuint size)
+    {
+        var stub = "Wine builtin DLL"u8;
+        if (image == 0 || size < (nuint)(0x40 + stub.Length)) return false;
+        var head = new ReadOnlySpan<byte>((void*)image, 0x40 + stub.Length);
+        return head.StartsWith("MZ"u8) && BitConverter.ToInt32(head[0x3C..]) >= head.Length && head[0x40..].SequenceEqual(stub);
+    }
+
+    static nuint ReadableAt(nint p)
+    {
+        const uint Commit = 0x1000, Read = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80, Guard = 0x100;
+        if (p == 0 || VirtualQuery(p, out var m, (nuint)Marshal.SizeOf<MemoryInfo>()) == 0 || m.State != Commit || (m.Protect & Read) == 0 || (m.Protect & Guard) != 0) return 0;
+        return m.RegionSize - (nuint)(p - m.Base);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MemoryInfo { public nint Base, AllocationBase; public uint AllocationProtect; public nuint RegionSize; public uint State, Protect, Type; }
+
+    [DllImport("kernel32.dll")] static extern nuint VirtualQuery(nint p, out MemoryInfo m, nuint size);
 
     /// <summary>The Linux path of a Windows one (Wine's wine_get_unix_file_name); null outside Wine.</summary>
     public static unsafe string? UnixPath(string windowsPath)

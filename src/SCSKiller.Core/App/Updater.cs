@@ -266,7 +266,7 @@ public static class Updater
 
     /// <summary>App start (a launch, not a toast: its activation wouldn't survive the restart), before anything has begun:
     /// an update an earlier run downloaded installs from the disk, without the network (a logon may have none yet), once the
-    /// first scan knows the games and none runs, and the app restarts into it with <paramref name="args"/>. Not after a handover whose new version never started: a failed
+    /// games are listed and none runs, and the app restarts into it with <paramref name="args"/>. Not after a handover whose new version never started: a failed
     /// apply must not restart the app in a loop, so it waits for "Restart to update" or a quit. Once the user has queued a
     /// game or quits, the update waits as well.</summary>
     public static async Task ApplyAtStartAsync(string[] args)
@@ -288,25 +288,115 @@ public static class Updater
             }
         else if (marked) Log($"An update didn't install: {AppVersion.Current} started instead.");
         Changed?.Invoke();
-        // the games must be known to tell whether one runs: the scan also ends what an offline session left first
-        if (!marked && Usable(ready) is { } u && Untouched() && AutoInstall.On(Host.Core.Settings, u.Channel)) await Host.Core.ScanAsync(CancellationToken.None);
-        if (!marked && Usable(ready) is { } r && Untouched() && HeldBack(r.Channel) is null && BeginUpdate()
-            && !await ApplyAsync(TimeSpan.Zero, (m, a) =>
+        if (!marked)
+            try { await InstallAtStartAsync(args); }
+            catch (Exception e) { Waits(e.ToString()); }
+        if (Usable(ready) is null) await CheckAsync();   // the timer's first check skips while this one runs
+    }
+
+    /// <summary>The longest a start waits for the games to be listed and for a plan check to end. Past it the last list says
+    /// whether a game runs (<see cref="GameRunning"/>): a library that never answers must not hold every update back. It
+    /// does while no poll of the watcher has ended.</summary>
+    static readonly TimeSpan StartWait = TimeSpan.FromMinutes(2);
+    static volatile bool lastListServes;   // StartWait is over and nothing is listed yet
+
+    /// <summary><see cref="ApplyAtStartAsync"/>'s install. It asks as soon as the games are listed: the scan's end queues plan
+    /// checks and automatic compiles.</summary>
+    static async Task InstallAtStartAsync(string[] args)
+    {
+        if (Usable(ready) is not { } first)
+        {
+            Waits(NotUsable);
+            return;
+        }
+        if (!AutoInstall.On(Host.Core.Settings, first.Channel))
+        {
+            Waits(HeldBack(first.Channel) ?? AutoInstall.Off);
+            return;
+        }
+        string? scanFailed = null;
+        _ = ScanAsync();
+        string? why;
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        for (; ; await Task.Delay(250))
+        {
+            if (Host.Quitting()) return;   // the quit installs it, or says why not
+            if (Usable(ready) is not { } r) why = NotUsable;
+            else if (UserQueued()) why = "a compile is queued or runs.";
+            else if (scanFailed != null) why = scanFailed;
+            else
+            {
+                var over = waited.Elapsed >= StartWait;
+                if (over && !Listed()) lastListServes = true;
+                if ((!Listed() && !lastListServes || Host.Core.Compiling || WritesCaches()) && !over) continue;
+                why = await GamesAnswerAsync(atStart: true) ? HeldBack(r.Channel) ?? (WritesCaches() ? CachesWritten : null) : NoAnswer;
+                if (why == CachesWritten && !over) continue;   // one that began since
+            }
+            break;
+        }
+        if (why != null)
+        {
+            Waits(why);
+            return;
+        }
+        if (!BeginUpdate())
+        {
+            Waits(OfflineRunning);
+            return;
+        }
+        for (var i = 0; WritesCaches() && !Host.Quitting() && (i < 100 || waited.Elapsed < StartWait); i++) await Task.Delay(100);   // one that began just before BeginUpdate
+        if (await ApplyAsync(TimeSpan.FromSeconds(30), (m, a) =>
             {
                 var log = (Host.Core as ScsKiller)?.Log as AppLog;
                 var before = log?.ExitReason;
                 if (log != null) log.ExitReason = "restart to update";
-                try { m.ApplyUpdatesAndRestart(a, args); }
+                try
+                {
+                    if (Host.Core is ScsKiller k) k.ExitBetweenRecorders(() => m.ApplyUpdatesAndRestart(a, args));
+                    else m.ApplyUpdatesAndRestart(a, args);
+                }
                 catch { if (log != null) log.ExitReason = before!; throw; }   // a failed restart is not the exit
-            }, now => Untouched() && !GameRunning() && AutoInstall.On(Host.Core.Settings, now.Channel)))   // exits this process
-        {
-            EndUpdate();
-            Log($"The update to {r.S.Version} didn't install at the start: {Problem ?? "the queue started or SCSKiller quit meanwhile."}");
-        }
-        if (Usable(ready) is null) await CheckAsync();   // the timer's first check skips while this one runs
+            }, now => !Host.Quitting() && !UserQueued() && !WritesCaches() && !GameRunning() && AutoInstall.On(Host.Core.Settings, now.Channel))) return;   // exits this process
+        EndUpdate();
+        Waits(Problem ?? "a game or the queue started, SCSKiller quit, or a check for updates still ran.");
 
-        // on the UI thread, like Quit and the queue's changes: nothing slips in between this and the handover
-        static bool Untouched() => !Host.Quitting() && !Host.Core.Queue.Any(q => q.Stage is not (Core.QueueStage.Done or Core.QueueStage.Failed) && !q.PlanCheck);
+        async Task ScanAsync()
+        {
+            try { await Host.Core.ScanAsync(CancellationToken.None); }
+            catch (Exception e) { if (!Listed()) scanFailed = $"the games couldn't be listed: {e.Message}"; }
+        }
+
+        // on the UI thread, like Quit and the queue's changes: nothing slips in between this and the handover. A compile
+        // nobody clicked that hasn't started doesn't count: the next start queues it again
+        static bool UserQueued() => Host.Core.Queue.Any(q => q.Stage is not (Core.QueueStage.Done or Core.QueueStage.Failed) && !q.PlanCheck && !ScsKiller.WaitsOnItsOwn(q));
+
+        static bool WritesCaches() => Host.Core is ScsKiller { WritesCaches: true };
+
+        static bool Listed() => Host.Core is not ScsKiller k || k.GamesListed;
+    }
+
+    const string CachesWritten = "a game's cache files are being written.";
+    const string NoAnswer = "whether a game runs can't be told: a game's folder doesn't answer.";
+
+    /// <summary><see cref="GameRunning"/> answers, and the watcher has looked once, <paramref name="atStart"/> at the games listed
+    /// now: a quit has stopped it before it asks. Off the UI thread first: a folder on a drive that never answers would hold
+    /// the window or the quit.</summary>
+    static async Task<bool> GamesAnswerAsync(bool atStart)
+    {
+        var patience = TimeSpan.FromSeconds(atStart ? 60 : 10);
+        var polled = (Host.Core as ScsKiller)?.PollEndsAsync(patience, sawList: atStart) ?? Task.FromResult(true);
+        var asked = Task.Run(GameRunning);
+        if (await Task.WhenAny(asked, Task.Delay(patience)) != asked) return false;
+        await asked;
+        return await polled;
+    }
+
+    const string NotUsable = "its channel isn't the chosen one, or the account doesn't get it.";
+
+    /// <summary>Logs why a downloaded update doesn't install now; nothing without one.</summary>
+    public static void Waits(string why)
+    {
+        if (Installed && (ready?.S ?? StagedUpdate.Load(DataDir)) is { } s) Log($"The update to {s.Version} waits for the next start or quit: {why}");
     }
 
     static void ClearMarker()
@@ -317,7 +407,7 @@ public static class Updater
 
     static string? HeldBack(string channel) => AutoInstall.HeldBack(Host.Core.Settings, channel, Busy.IsHeld() || Host.Core.Compiling, OfflineBlocks(), GameRunning(), Busy.Untrusted());
 
-    static bool GameRunning() => Host.Core is ScsKiller k ? k.GameRunning() : Host.Core.Games.Any(g => g.Playing);
+    static bool GameRunning() => Host.Core is ScsKiller k ? k.GameRunning(lastListServes) : Host.Core.Games.Any(g => g.Playing);
 
     /// <summary>About's "Check for updates": checks and downloads now. A click while a check runs joins it, and that
     /// check's failure shows at once.</summary>
@@ -444,17 +534,30 @@ public static class Updater
     /// still downloads after 30 s: then at the next start.</summary>
     public static async Task ApplyOnExitAsync()
     {
-        if (Usable(ready) is not { } d) return;
+        if (Usable(ready) is not { } d)
+        {
+            if (ready != null) Waits(NotUsable);
+            return;
+        }
+        if (!await GamesAnswerAsync(atStart: false))
+        {
+            Waits(NoAnswer);
+            return;
+        }
         if (HeldBack(d.Channel) is { } why)
         {
             Log($"The update to {d.S.Version} waits for the next start: {why}");
             return;
         }
-        if (!BeginUpdate()) return;
+        if (!BeginUpdate())
+        {
+            Waits(OfflineRunning);
+            return;
+        }
         if (!await ApplyAsync(TimeSpan.FromSeconds(30), (m, r) => m.WaitExitThenApplyUpdates(r, silent: true, restart: false), now => !GameRunning() && AutoInstall.On(Host.Core.Settings, now.Channel)))
         {
             EndUpdate();
-            Log($"The update to {d.S.Version} didn't install at the quit: {Problem ?? "a game started meanwhile."}");
+            Log($"The update to {d.S.Version} didn't install at the quit: {Problem ?? "a game started meanwhile, or a check for updates still ran."}");
         }
     }
 
@@ -486,6 +589,9 @@ public static class Updater
                 Log($"Restart to update: {Problem}");
                 return false;
             }
+            // a placement cut between two renames leaves half a pair for a game started next. A fold may take hours, and the next one repairs it
+            for (var waited = System.Diagnostics.Stopwatch.StartNew(); !Host.Quitting() && Host.Core is ScsKiller c && (c.PlacesCaches || c.WritesCaches && waited.Elapsed < TimeSpan.FromSeconds(30));) await Task.Delay(250);
+            if (Host.Quitting()) return false;   // closed while it waited: not started again
             applied = await ApplyAsync(Timeout.InfiniteTimeSpan, (m, r) =>
             {
                 if (queued.Count > 0) File.WriteAllLines(ResumeFile, queued);

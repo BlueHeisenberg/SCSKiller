@@ -706,7 +706,7 @@ static int vkrec(const std::string& bin) {
 
 // Steam's app info shards in place of appinfo.vdf (admission.h's shard_find): vac_of reads them as it reads appinfo.vdf. Of
 // a whole set and appinfo.vdf, the one Steam wrote last decides (a tie: the shards), a newer appinfo.vdf that can't be read
-// refuses, a set missing a shard yields to appinfo.vdf, a damaged set without it refuses.
+// refuses, a set with a shard missing or damaged clears only the apps in the others, unless appinfo.vdf is newer than all 256.
 static int shards() {
     namespace fs = std::filesystem;
     char tmpl[] = "/tmp/scsk-shards-XXXXXX";
@@ -729,7 +729,7 @@ static int shards() {
             std::string index, data;
             uint32_t count = 0;
             for (const App& a : apps) {
-                if (a.id % 256 != (uint32_t)i) continue;
+                if (shard_of(a.id) != (uint32_t)i) continue;
                 auto obj = [&](const char* k) { return std::string(1, '\0') + key(k); };
                 std::string kv = obj("appinfo") + obj("common") + std::string(1, '\1') + key("name") + "x" + z;
                 if (a.cats) kv += obj("category") + std::string(1, '\2') + key(a.cats == 2 ? "category_8" : "category_1") + u32(1) + end;
@@ -791,17 +791,68 @@ static int shards() {
         expect("appinfo.vdf's time unreadable", 100, "VAC: Steam's appinfo.vdf can't be read");
         CHECK(!chmod(locked.c_str(), 0700) && !unlink(link.c_str()) && !rename(inside.c_str(), link.c_str()) && stamp(link, t - 3600) && !rmdir(locked.c_str()));
     }
-    // a shard missing: the older appinfo.vdf decides
-    const std::string held = dir + "appinfo_65.vdf.held";
-    CHECK(!rename((dir + "appinfo_65.vdf").c_str(), held.c_str()));
-    expect("missing shard", 100, "VAC (Steam marks the game)");
-    // and without it the set refuses
+    // app 101's shard missing: it refuses the apps it may hold, an older appinfo.vdf never decides, and a newer one can't be
+    // shown newer
+    const char* unread = "VAC: Steam's app info shards can't be read";
+    const std::string held = dir + "shard.held", legacy = steam + "/appcache/appinfo.vdf";
+    auto shard = [&](int i) { char name[32]; snprintf(name, sizeof name, "appinfo_%02x.vdf", i); return dir + name; };
+    CHECK(!rename(shard(shard_of(101)).c_str(), held.c_str()));
+    expect("missing shard, older appinfo.vdf", 100, nullptr);
+    expect("missing shard, older appinfo.vdf", 101, kNoShardLists);
+    expect("missing shard, older appinfo.vdf", 999, kNoShardLists);
+    CHECK(stamp(legacy, t + 1));
+    expect("missing shard, newer appinfo.vdf", 999, kNoShardLists);
+    expect("missing shard, newer appinfo.vdf", 100, kNoShardLists);
+    CHECK(!rename(held.c_str(), shard(shard_of(101)).c_str()));
+    // shard times that differ: 05 missing, appinfo.vdf newer than 00-04 but older than c8
+    for (int i = 0; i < 256; i++) CHECK(stamp(shard(i), t - 7200));
+    CHECK(stamp(shard(0xc8), t + 3600) && stamp(legacy, t) && !rename(shard(5).c_str(), held.c_str()));
+    expect("05 missing, c8 newer", 999, kNoShardLists);
+    CHECK(!rename(held.c_str(), shard(5).c_str()));
+    // 00 missing, the rest older than appinfo.vdf
+    CHECK(stamp(shard(0xc8), t - 7200) && !rename(shard(0).c_str(), held.c_str()));
+    expect("00 missing, appinfo.vdf newer than the rest", 999, kNoShardLists);
+    CHECK(!rename(held.c_str(), shard(0).c_str()));
+    // an unreadable shard, then a later one newer than appinfo.vdf (root reads any)
+    if (geteuid()) {
+        CHECK(stamp(shard(0xc8), t + 3600) && !chmod(shard(3).c_str(), 0));
+        expect("03 unreadable, c8 newer", 999, unread);
+        CHECK(!chmod(shard(3).c_str(), 0644) && stamp(shard(0xc8), t - 7200));
+    }
+    // appinfo.vdf in the same second as the newest shard
+    CHECK(stamp(shard(0x40), t) && stamp(legacy, t));
+    expect("same second as the newest shard", 100, nullptr);
+    for (int i = 0; i < 256; i++) CHECK(stamp(shard(i), t));
+    CHECK(stamp(legacy, t - 3600));
+    // links: their target's time counts, never the link's own
+    const std::string real = steam + "/appinfo.real", shardreal = steam + "/shard40.real";
+    auto lstamp = [&](const std::string& p, time_t at) { struct timespec ts[2] = {{at, 0}, {at, 0}}; return !utimensat(AT_FDCWD, p.c_str(), ts, AT_SYMLINK_NOFOLLOW); };
+    CHECK(!rename(legacy.c_str(), real.c_str()) && !symlink(real.c_str(), legacy.c_str()));
+    CHECK(stamp(real, t + 1) && lstamp(legacy, t - 3600));
+    expect("appinfo.vdf a link, its target newer", 100, "VAC (Steam marks the game)");
+    CHECK(stamp(real, t - 3600) && lstamp(legacy, t + 1));
+    expect("appinfo.vdf a link, its target older", 100, nullptr);
+    CHECK(!unlink(legacy.c_str()) && !rename(real.c_str(), legacy.c_str()) && stamp(legacy, t + 1));
+    CHECK(!rename(shard(0x40).c_str(), shardreal.c_str()) && !symlink(shardreal.c_str(), shard(0x40).c_str()));
+    CHECK(stamp(shardreal, t + 2) && lstamp(shard(0x40), t - 3600));
+    expect("a shard a link, its target newer than appinfo.vdf", 100, nullptr);
+    CHECK(stamp(shardreal, t - 3600) && lstamp(shard(0x40), t + 2));
+    expect("a shard a link, its target older than appinfo.vdf", 100, "VAC (Steam marks the game)");
+    CHECK(!unlink(shard(0x40).c_str()) && !rename(shardreal.c_str(), shard(0x40).c_str()) && stamp(shard(0x40), t) && stamp(legacy, t - 3600));
+    CHECK(!rename(shard(shard_of(101)).c_str(), held.c_str()));
     CHECK(!unlink((steam + "/appcache/appinfo.vdf").c_str()));
-    expect("missing shard, no appinfo.vdf", 100, "VAC: Steam's app info shards can't be read");
-    CHECK(!rename(held.c_str(), (dir + "appinfo_65.vdf").c_str()));
-    // a damaged shard (its sizes don't add up) refuses
-    CHECK(truncate((dir + "appinfo_e8.vdf").c_str(), 50) == 0);
-    expect("damaged shard", 100, "VAC: Steam's app info shards are damaged");
+    expect("missing shard, no appinfo.vdf", 100, nullptr);
+    expect("missing shard, no appinfo.vdf", 101, kNoShardLists);
+    CHECK(!rename(held.c_str(), shard(shard_of(101)).c_str()));
+    // app 101's shard damaged (its sizes don't add up)
+    CHECK(truncate(shard(shard_of(101)).c_str(), 50) == 0);
+    expect("damaged shard", 100, nullptr);
+    expect("damaged shard", 101, "VAC: Steam's app info shards are damaged");
+    CHECK(stamp(shard(shard_of(101)), t) && write_file(legacy, old) && stamp(legacy, t - 3600));
+    expect("damaged shard, older appinfo.vdf", 999, "VAC: Steam's app info shards are damaged");
+    CHECK(stamp(legacy, t + 1));
+    expect("damaged shard, newer appinfo.vdf", 999, kVacNotListed);
+    CHECK(!unlink(legacy.c_str()));
     // an app listed twice, the later entry clean: its entry is damaged
     CHECK(write({{101, true, 2}, {101, true, 1}, {100, true, 1}}));
     expect("listed twice", 101, kShardEntryDamaged);
@@ -811,7 +862,72 @@ static int shards() {
     expect("none", 100, kVacNoAppinfo);
     // the shards' folder left without appinfo_00.vdf: an incomplete set, not "no Steam data"
     fs::create_directories(dir, ec);
-    expect("empty shard folder", 100, "VAC: Steam's app info shards can't be read");
+    expect("empty shard folder", 100, kNoShardLists);
+    CHECK(write_file(legacy, old) && stamp(legacy, t + 1));
+    expect("empty shard folder, appinfo.vdf", 999, kNoShardLists);
+    fs::remove_all(dir, ec);
+    expect("no shard folder, appinfo.vdf", 999, kVacNotListed);
+    CHECK(!symlink((steam + "/nowhere").c_str(), (steam + "/appcache/appinfo").c_str()));
+    expect("shard folder a dangling link, appinfo.vdf", 999, kNoShardLists);
+    // a steam_appid.txt game (named_vac): Steam installed without appinfo.vdf refuses, only an absent Steam admits
+    auto named = [&](const char* label, uint32_t app, const char* want) {
+        const char* got = named_vac(vac_of(app, steam));
+        const bool ok = want ? got == want : !got;
+        printf("  named, %s %u: %s%s\n", label, app, got ? got : "admitted", ok ? "" : "  FAILED");
+        bad += !ok;
+    };
+    CHECK(!unlink((steam + "/appcache/appinfo").c_str()) && !unlink(legacy.c_str()));
+    named("no appinfo.vdf beside a library", 101, kVacNoAppinfoInstalled);
+    named("no appinfo.vdf beside a library", 100, kVacNoAppinfoInstalled);
+    CHECK(!symlink((steam + "/nowhere").c_str(), legacy.c_str()));
+    named("appinfo.vdf a dangling link, no shard folder", 100, kVacNoAppinfoInstalled);
+    fs::remove_all(steam + "/appcache", ec);
+    named("no appcache", 100, kVacNoAppinfoInstalled);
+    fs::remove_all(steam + "/steamapps", ec);
+    named("no Steam", 100, nullptr);
+    fs::create_directories(steam + "/appcache", ec);
+    CHECK(!symlink((steam + "/nowhere").c_str(), legacy.c_str()));
+    named("no library, appinfo.vdf a dangling link", 100, kVacNoAppinfoInstalled);
+    // appinfo.vdf alone: an app's own entry decides, one the list doesn't hold isn't listed only when the list is whole
+    CHECK(!unlink(legacy.c_str()));
+    const char *damaged = "VAC: Steam's appinfo.vdf is damaged", *cant = "VAC: Steam's appinfo.vdf can't be read", *entry = "VAC: the game's entry in appinfo.vdf is damaged";
+    const char* const marked = "VAC (Steam marks the game)";
+    // v29's names: appinfo, common, category, category_8, category_1
+    auto app = [&](uint32_t id, uint32_t cat) {
+        const std::string o(1, '\0'), e = o + u32(0) + o + u32(1) + o + u32(2) + "\2" + u32(cat) + u32(1) + end + end + end + end;
+        return u32(id) + u32(60 + (uint32_t)e.size()) + u32(2) + std::string(56, '\0') + e;
+    };
+    const std::string table = "appinfo" + z + "common" + z + "category" + z + "category_8" + z + "category_1" + z;
+    auto v29 = [&](const std::string& list, uint32_t count, const std::string& names) {
+        const int64_t at = 16 + (int64_t)list.size();
+        return write_file(legacy, u32(0x07564429) + u32(1) + std::string((const char*)&at, 8) + list + u32(count) + names);
+    };
+    const std::string clean = app(100, 4), vac = app(101, 3), stop = u32(0);
+    CHECK(v29(clean + vac + stop, 5, table));
+    expect("v29", 100, nullptr), expect("v29", 101, marked), expect("v29", 999, kVacNotListed);
+    CHECK(v29(clean + stop + stop, 5, table));
+    expect("v29, an early end", 100, nullptr), expect("v29, an early end", 999, damaged);
+    CHECK(v29(clean + std::string(vac.size(), '\0') + stop, 5, table));
+    expect("v29, an entry wiped", 100, nullptr), expect("v29, an entry wiped", 101, damaged);
+    CHECK(v29(clean + u32(7) + u32(60) + std::string(60, '\0') + vac + stop, 5, table));
+    expect("v29, after a small entry", 100, nullptr), expect("v29, after a small entry", 101, damaged);
+    CHECK(v29(clean + u32(101) + u32(5000) + stop, 5, table));
+    expect("v29, an entry into the table", 101, damaged);
+    CHECK(v29(vac + clean + app(101, 4) + stop, 5, table));
+    expect("v29, listed twice", 101, entry), expect("v29, listed twice", 100, nullptr);
+    CHECK(v29(app(100, 9) + vac + stop, 5, table));
+    expect("v29, a key past the table", 100, entry), expect("v29, a key past the table", 101, marked);
+    for (uint32_t count : {6u, 0x7FFFFFFFu, 0xFFFFFFFFu}) {
+        CHECK(v29(clean + stop, count, table));
+        expect("v29, more names than there are", 100, cant), expect("v29, more names than there are", 999, cant);
+    }
+    // names wiped to zeros still reach the count: category_8 would read as an empty name
+    CHECK(v29(clean + vac + stop, 5, table.substr(0, 24) + std::string(table.size() - 24, '\0')));
+    expect("v29, names wiped", 101, cant), expect("v29, names wiped", 100, cant);
+    CHECK(write_file(legacy, old + "x"));
+    expect("v28, bytes behind the end", 100, marked), expect("v28, bytes behind the end", 999, damaged);
+    CHECK(write_file(legacy, old.substr(0, old.size() - 4)));
+    expect("v28, no end", 100, marked), expect("v28, no end", 999, cant);
     fs::remove_all(tmpl, ec);
     printf("shards: %s\n", bad ? "FAILED" : "ok");
     return bad ? 1 : 0;

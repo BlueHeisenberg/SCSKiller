@@ -44,7 +44,9 @@ public static class Download
     {
         log ??= Log;
         // test runs point the host at loopback (http://127.0.0.1:9 for the failure path), the pin still applies
+#if SCSK_TEST_HOOKS
         url = Url(url, Environment.GetEnvironmentVariable("SCSKILLER_TEST_KEY_DOWNLOAD"));
+#endif
         if ((get ?? Get)(url) is not { } got) { log?.Report($"key download {url}: not available, the game stays keyless"); return null; }
         if (Convert.ToHexStringLower(SHA256.HashData(got)) is var sha && sha == sha256) { log?.Report($"key download {url}: {got.Length} bytes, pinned SHA-256"); return got; }
         log?.Report($"{url}: SHA-256 {sha}, not the pinned {sha256}: not used");

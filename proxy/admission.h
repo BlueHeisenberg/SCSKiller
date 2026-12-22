@@ -1,11 +1,13 @@
 // The parts of the recorder's admission that read values alone, shared with `selftest admission`: the stamp sig= covers and
 // the verdict from what the checks found.
 #pragma once
+#include <atomic>
 #include <cstdlib>
 #ifdef _WIN32
 #include <windows.h>
 #include <intrin.h>
 #else
+#include <signal.h>
 #include <strings.h>
 #include <wchar.h>
 static inline int _wcsicmp(const wchar_t* a, const wchar_t* b) { return wcscasecmp(a, b); }
@@ -51,9 +53,16 @@ static inline std::string to_utf8(const std::wstring& w) {
 // whole Unix seconds, floored (before 1970 too, which _fstat64 reports as -1)
 static int64_t filetime_seconds(const FILETIME& t) { return (int64_t)((((uint64_t)t.dwHighDateTime << 32) | t.dwLowDateTime) / 10000000ull) - 11644473600ll; }
 #endif
+#include <algorithm>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -85,6 +94,199 @@ inline const char* with_path(const char* why, const std::string& p) {
     static thread_local char b[512];
     snprintf(b, sizeof b, "%s: %s", why, s.c_str());
     return b;
+}
+
+// The VAC check's limit. A drive that never answers holds a file call for good, so the check runs on a thread of its own and
+// the game's start waits kVacMs for it in all; past that it isn't known, which refuses. Whatever a thread left in such a call
+// uses is its own (VacRun, Places), and what it finds later is dropped.
+#ifdef _WIN32
+using PathText = std::wstring;
+#else
+using PathText = std::string;
+#endif
+using VacClock = std::chrono::steady_clock;
+constexpr auto kPlaceLimit = std::chrono::milliseconds(3000), kVacLimit = std::chrono::milliseconds(10000);
+constexpr size_t kPlaceThreads = 32;
+struct VacOver {};
+struct VacRun {
+    std::mutex mx;
+    std::condition_variable cv;
+    enum { waiting, taken, done } state = waiting;
+    bool over = false;            // the caller has gone on without it
+    bool left = false;            // a thread of its stays in a call
+    bool refuses = false;
+    char why[640]{};
+    std::string at;               // where it is, for the refusal
+    std::vector<PathText> silent;  // places that didn't answer, those of an earlier check too
+};
+static thread_local VacRun* t_vac;  // null: on the caller's thread, no limit
+static void vac_at(const std::string& place) {
+    if (!t_vac) return;
+    std::lock_guard l(t_vac->mx);
+    if (t_vac->over) throw VacOver{};
+    t_vac->at = place;
+}
+// The places a check reads, asked side by side: each has kPlaceLimit to answer from when it is asked.
+struct Places {
+    struct Place {
+        PathText path;
+        bool own;  // the game's or Steam's own: silent, nothing is known
+        std::function<void(Places&)> ask;
+        VacClock::time_point since{};
+        enum { unasked, asked, answered } state = unasked;
+    };
+    std::mutex mx;
+    std::condition_variable cv;
+    std::deque<Place> all;
+    size_t next = 0, live = 0, answers = 0;
+    bool over = false, failed = false;
+    std::vector<PathText> before;  // silent in an earlier check: not waited for again
+    std::vector<PathText> dead;    // answered that it is offline, only Steam's list names it
+    void add(PathText path, bool own, std::function<void(Places&)> ask) {
+        std::lock_guard l(mx);
+        if (!over) all.push_back({std::move(path), own, std::move(ask)});
+    }
+    void pass(PathText path) {
+        std::lock_guard l(mx);
+        if (!over) dead.push_back(std::move(path));
+    }
+    void work() {
+        std::unique_lock l(mx);
+        while (!over && next < all.size()) {
+            Place& p = all[next++];
+            p.since = VacClock::now(), p.state = Place::asked;
+            if (std::find(before.begin(), before.end(), p.path) != before.end()) {
+                p.since -= kPlaceLimit;
+                continue;
+            }
+            l.unlock();
+            bool ok = true;
+            try {
+                p.ask(*this);
+            } catch (...) {
+                ok = false;
+            }
+            l.lock();
+            p.state = Place::answered, ++answers, failed = failed || !ok;
+        }
+        --live;
+        cv.notify_all();
+    }
+};
+// Asks them all: nullptr with the silent ones only Steam's list names in passed, else why nothing is known, with where.
+static const char* ask_places(const std::shared_ptr<Places>& p, std::vector<PathText>& passed, PathText& where) {
+    if (t_vac) p->before = t_vac->silent;
+    std::vector<std::thread> threads;
+    const char* why = nullptr;
+    bool stuck;
+    {
+        std::unique_lock l(p->mx);
+        size_t seen = 0;
+        auto moved = VacClock::now();
+        for (;;) {
+            const auto now = VacClock::now();
+            const bool more = p->next < p->all.size();
+            const bool busy = std::any_of(p->all.begin(), p->all.end(), [&](const Places::Place& x) { return x.state == Places::Place::asked && now - x.since < kPlaceLimit; });
+            if (!more && !busy) break;
+            if (p->next + p->answers != seen) seen = p->next + p->answers, moved = now;
+            if (more && now - moved >= kPlaceLimit) break;
+            if (more && p->live < kPlaceThreads && (!p->live || now - moved >= std::chrono::milliseconds(2))) {
+                ++p->live;
+                try {
+                    threads.emplace_back([p] { p->work(); });
+                } catch (...) {
+                    --p->live;
+                    if (!p->live) break;
+                }
+            }
+            p->cv.wait_for(l, std::chrono::milliseconds(more ? 2 : 20));
+        }
+        p->over = true, passed.insert(passed.end(), p->dead.begin(), p->dead.end());
+        stuck = p->live;
+        if (p->failed) why = "VAC: Steam's files couldn't be checked";
+        for (auto& x : p->all) {
+            if (x.state == Places::Place::answered) continue;
+            const bool silent = x.state == Places::Place::asked;
+            if (silent) passed.push_back(x.path);
+            if (!why && (x.own || !silent)) why = x.own ? "VAC: a folder of the game or of Steam didn't answer" : "VAC: a Steam library's folders couldn't all be asked", where = x.path;
+        }
+    }
+    for (auto& t : threads)
+#ifdef _WIN32
+        t.detach();  // each holds the module; its end takes the loader lock, which nothing here waits for
+#else
+        stuck ? t.detach() : t.join();
+#endif
+    if (t_vac) {
+        std::lock_guard l(t_vac->mx);
+        for (auto& x : passed)
+            if (std::find(t_vac->silent.begin(), t_vac->silent.end(), x) == t_vac->silent.end()) t_vac->silent.push_back(x);
+        t_vac->left = t_vac->left || stuck;
+    }
+    return why;
+}
+// check(run) on a thread of its own, within what is left of the process's kVacLimit. ended: it answered in time, its notes
+// are the caller's. pin: keeps this module for a thread that stays behind. here: check on this thread, where a new one
+// can't start (the loader lock held): no limit there.
+template <class Check, class Pin> static const char* vac_limited(const std::shared_ptr<VacRun>& run, Check check, Pin pin, bool here, bool& ended, bool& inlined) {
+    static std::mutex& mx = *new std::mutex;
+    static std::vector<PathText>& silent = *new std::vector<PathText>;
+    static VacClock::duration spent{};
+    std::lock_guard one(mx);
+    run->silent = silent;
+    ended = inlined = true;
+    if (here) return check();
+    const auto start = VacClock::now();
+    std::thread t;
+#ifndef _WIN32
+    sigset_t all, old;  // the game's signal handlers never run on it
+    sigfillset(&all), pthread_sigmask(SIG_SETMASK, &all, &old);
+#endif
+    try {
+        t = std::thread([run, check] {
+            {
+                std::lock_guard l(run->mx);
+                if (run->state != VacRun::waiting) return;
+                run->state = VacRun::taken;
+            }
+            t_vac = run.get();
+            const char* why = check();
+            t_vac = nullptr;
+            std::lock_guard l(run->mx);
+            run->refuses = why, snprintf(run->why, sizeof run->why, "%s", why ? why : ""), run->state = VacRun::done;
+            run->cv.notify_all();
+        });
+    } catch (...) {
+    }
+#ifndef _WIN32
+    pthread_sigmask(SIG_SETMASK, &old, nullptr);
+#endif
+    if (!t.joinable()) return check();
+    std::unique_lock l(run->mx);
+    run->cv.wait_for(l, std::chrono::seconds(2), [&] { return run->state != VacRun::waiting; });
+    if (run->state == VacRun::waiting) {  // another thread holds the loader lock, and may wait for this one
+        run->state = VacRun::taken;
+        l.unlock();
+        pin();
+        t.detach();
+        return check();
+    }
+    inlined = false;
+    ended = run->cv.wait_until(l, start + kVacLimit - spent, [&] { return run->state == VacRun::done; });
+    run->over = !ended;
+    spent += VacClock::now() - start;
+    if (ended) silent = run->silent;
+    static thread_local char text[640];
+    snprintf(text, sizeof text, "%s", ended ? run->why : with_path("VAC: a folder didn't answer in time", run->at));
+    const bool refuses = !ended || run->refuses, stays = !ended || run->left;
+    l.unlock();
+    if (stays) pin();
+#ifdef _WIN32
+    t.detach();
+#else
+    ended ? t.join() : t.detach();
+#endif
+    return refuses ? text : nullptr;
 }
 
 // The stamp lines sig= covers, as ScsKiller.Signed writes them: exe_size=, exe_time=, arm= when it is there, then pid= and
@@ -333,10 +535,12 @@ static const uint32_t kValveVac[] = {10, 80, 240, 300, 320, 440, 500, 550, 570, 
 // vac_of's findings that Steam has no info about the app, compared by address
 static const char kVacNoSteam[] = "VAC: Steam's folder is unknown";
 static const char kVacNoAppinfo[] = "VAC: Steam has no appinfo.vdf";
+static const char kVacNoAppinfoInstalled[] = "VAC: Steam has no appinfo.vdf";  // beside a library, or a link to nowhere: named_vac refuses it
 static const char kVacNotListed[] = "VAC: the game isn't in Steam's appinfo.vdf";
 static const char kVacNoInfo[] = "VAC: Steam has no info about the game";
 // A steam_appid.txt naming an app Steam doesn't know (Games.Vac.Named): no Steam data names the game as VAC, it records. One
-// appinfo.vdf lists without its info is refused, but a risk session may record it.
+// appinfo.vdf lists without its info is refused, but a risk session may record it. An installed Steam without appinfo.vdf
+// can't say, and refuses.
 static const char* named_vac(const char* why) {
     if (why == kVacNoSteam || why == kVacNoAppinfo || why == kVacNotListed) return nullptr;
     return why == kVacNoInfo ? "VAC (Steam has no info about the app steam_appid.txt names)" : why;
@@ -405,36 +609,41 @@ static const char* vac_verdict(const std::string& entry, size_t at, const std::v
     return nullptr;
 }
 
-// shard_find's findings compared by address: appinfo_00.vdf isn't there; the set reads but the app's entry in it doesn't
+// The least size of an appinfo.vdf entry: its 60-byte head and the KeyValues' end. A smaller one is a wiped size field.
+static const uint32_t kAppInfoMinEntry = 61;
+
+// shard_find's findings: no shard is there; some aren't (Steam writes none for a shard without apps) and no other lists the
+// app; the set reads but the app's entry in it doesn't
 static const char kNoShards[] = "VAC: Steam has no app info shards";
+static const char kNoShardLists[] = "VAC: Steam has no app info shard that lists the game";
 static const char kShardEntryDamaged[] = "VAC: the game's entry in Steam's app info shards is damaged";
+
+// The shard Steam keeps an app in: MurmurHash3's 32-bit finalizer (Games.SteamSource.ShardOf). Measured, not documented: it
+// only ever narrows what an unread shard could hold.
+static uint32_t shard_of(uint32_t h) {
+    h ^= h >> 16, h *= 0x85ebca6b, h ^= h >> 13, h *= 0xc2b2ae35;
+    return (h ^ h >> 16) & 0xff;
+}
+
+struct ShardSet {
+    const char* why = nullptr;  // the set isn't whole: the first unread shard's reason, one that doesn't exist last
+    bool unread[256] = {};
+};
 
 // The app's entry in the 256 shards that replace appinfo.vdf (Games.SteamSource.Shards, same layout and checks): open(i)
 // opens appinfo_<i as 2 hex digits>.vdf, null when it can't. Each shard is read whole once, then parsed, and every one is
-// checked, as the app can be in any. Found (nullptr): kv is its binary KeyValues, names its shard's key table, state 2 when
-// Steam has its info, else 1. Not in a whole set: kVacNotListed. Listed twice or oversized: kShardEntryDamaged. Those three
-// are the set's answer. appinfo_00.vdf absent: kNoShards. Else why the set can't be read. newest: the latest modification
-// time of the shards read, in whole seconds (Games.SteamSource.LegacyNewer).
-template <class Open> const char* shard_find(uint32_t app, Open open, std::string& kv, std::vector<std::string>& names, uint32_t& state, int64_t& newest) {
-    kv.clear(), names.clear();
-    newest = INT64_MIN;
-    int found = 0;
-    bool oversized = false;
-    for (int i = 0; i < 256; i++) {
+// checked. Found (nullptr): kv is its binary KeyValues, names its shard's key table, state 2 when Steam has its info, else 1.
+// Not in a whole set: kVacNotListed. Listed twice or oversized: kShardEntryDamaged. No shard there: kNoShards. In a set with
+// unread shards an app is found only in its own shard, every entry read being in its own, else set.why.
+template <class Open> const char* shard_find(uint32_t app, Open open, std::string& kv, std::vector<std::string>& names, uint32_t& state, ShardSet& set) {
+    static const char kUnread[] = "VAC: Steam's app info shards can't be read", kDamaged[] = "VAC: Steam's app info shards are damaged";
+    kv.clear(), names.clear(), set = {};
+    int found = 0, missing = 0;
+    bool oversized = false, placed = true;  // placed: every entry read is in the shard shard_of names
+    const auto shard = [&](int i) -> const char* {
         errno = 0;
         FILE* f = open(i);
-        if (!f) return i == 0 && errno == ENOENT ? kNoShards : "VAC: Steam's app info shards can't be read";
-#ifdef _WIN32
-        FILETIME w;
-        const bool stamped = GetFileTime((HANDLE)_get_osfhandle(_fileno(f)), nullptr, nullptr, &w);
-        const int64_t mtime = stamped ? filetime_seconds(w) : 0;
-#else
-        struct stat st;
-        const bool stamped = !fstat(fileno(f), &st);
-        const int64_t mtime = stamped ? (int64_t)st.st_mtime : 0;
-#endif
-        if (!stamped) return fclose(f), "VAC: Steam's app info shards can't be read";
-        if (mtime > newest) newest = mtime;
+        if (!f) return errno == ENOENT ? missing++, kNoShardLists : kUnread;
         std::string b, again;
         long flen = -1;
         // read twice: a shard Steam rewrites in place meanwhile can't mix two writes
@@ -442,47 +651,91 @@ template <class Open> const char* shard_find(uint32_t app, Open open, std::strin
                           && (b.resize((size_t)flen), fread(&b[0], 1, b.size(), f) == b.size()) && !fseek(f, 0, SEEK_SET)
                           && (again.resize(b.size()), fread(&again[0], 1, again.size(), f) == again.size()) && fgetc(f) == EOF && again == b;
         fclose(f);
-        if (!read) return flen > (192l << 20) + 44 ? "VAC: Steam's app info shards are damaged" : "VAC: Steam's app info shards can't be read";
+        if (!read) return flen > (192l << 20) + 44 ? kDamaged : kUnread;
         uint32_t h[11];
         memcpy(h, b.data(), 44);
         if (h[0] != 0x0756442A) return "VAC: Steam's app info shards aren't understood";
         // magic, universe, shard, count, apps, index bytes, keys, key bytes, data bytes, 8 more bytes
         if (h[2] != (uint32_t)i || h[3] != 256 || 44ull + h[5] + h[7] + h[8] != b.size() || h[4] > h[5] / 80 || h[6] > h[7] || h[5] > (64u << 20) || h[7] > (64u << 20))
-            return "VAC: Steam's app info shards are damaged";
+            return kDamaged;
         // index records: u32 app, payload offset, payload size, 50 bytes (byte 20: 0 when Steam has the info), u32 n, n u32s,
         // 13 bytes, a NUL-terminated string
         const size_t end = 44 + (size_t)h[5], data = end + h[7];
         size_t at = 44, off = 0, size = 0;
-        bool here = false;
+        int here = 0;
+        bool each = true;
         uint8_t flag = 0;
         for (uint32_t n = 0; n < h[4]; n++) {
             uint32_t r[3], extra;
-            if (end - at < 66) return "VAC: Steam's app info shards are damaged";
+            if (end - at < 66) return kDamaged;
             memcpy(r, b.data() + at, 12), memcpy(&extra, b.data() + at + 62, 4);
-            if (r[2] < 20 || (uint64_t)r[1] + r[2] > h[8] || extra > h[5] / 4 || end - at - 66 < 4ull * extra + 14) return "VAC: Steam's app info shards are damaged";
+            if (r[2] < 20 || (uint64_t)r[1] + r[2] > h[8] || extra > h[5] / 4 || end - at - 66 < 4ull * extra + 14) return kDamaged;
             const size_t z = b.find('\0', at + 66 + 4 * (size_t)extra + 13);
-            if (z == std::string::npos || z >= end) return "VAC: Steam's app info shards are damaged";
-            if (r[0] == app) here = true, found++, off = r[1], size = r[2], flag = (uint8_t)b[at + 32];
+            if (z == std::string::npos || z >= end) return kDamaged;
+            if (r[0] == app) here++, off = r[1], size = r[2], flag = (uint8_t)b[at + 32];
+            each = each && shard_of(r[0]) == (uint32_t)i;
             at = z + 1;
         }
-        if (at != end) return "VAC: Steam's app info shards are damaged";
+        if (at != end) return kDamaged;
         size_t keys = 0;
         std::vector<std::string> table;
         for (size_t p = end; p < data; keys++) {
             const size_t z = b.find('\0', p);
-            if (z == std::string::npos || z >= data) return "VAC: Steam's app info shards are damaged";
+            if (z == std::string::npos || z >= data) return kDamaged;
             if (here) table.push_back(b.substr(p, z - p));
             p = z + 1;
         }
-        if (keys != h[6]) return "VAC: Steam's app info shards are damaged";
+        if (keys != h[6]) return kDamaged;
+        placed = placed && each;
         if (here) {
+            found += here;
             oversized = size > (16u << 20);
             if (!oversized) kv = b.substr(data + off + 20, size - 20);
             names.swap(table), state = flag ? 1 : 2;
         }
-    }
+        return nullptr;
+    };
+    for (int i = 0; i < 256; i++)
+        if (const char* why = shard(i)) {
+            set.unread[i] = true;
+            if (!set.why || set.why == kNoShardLists) set.why = why;
+        }
+    if (missing == 256) return kNoShards;
     if (found > 1 || oversized) return kv.clear(), names.clear(), kShardEntryDamaged;
+    if (set.why && !(found && placed)) return kv.clear(), names.clear(), set.why;
     return found ? nullptr : kVacNotListed;
+}
+
+// The latest modification time of all 256 shards in whole seconds (Games.SteamSource.LegacyNewer): mtime(i, t) is false
+// when shard i has none. INT64_MAX then, as a shard without a time can't be shown older than appinfo.vdf.
+template <class Mtime> int64_t shards_newest(Mtime mtime) {
+    int64_t newest = INT64_MIN;
+    for (int i = 0; i < 256; i++) {
+        int64_t t = 0;
+        if (!mtime(i, t)) return INT64_MAX;
+        if (t > newest) newest = t;
+    }
+    return newest;
+}
+// A manifest that can't be read as one folder and app: the app its file names (0: none, or it says another), why, its path.
+struct UnreadManifest {
+    uint32_t app;
+    const char* why;
+    std::string path;
+    UnreadManifest(uint32_t named, uint32_t said, const char* why, std::string path) : app(said && said != named ? 0 : named), why(why), path(std::move(path)) {}
+};
+
+// Every shard read has a time and one is as late as legacy, an appinfo.vdf's: an older Steam put back writes that file and
+// leaves the shards behind.
+template <class Mtime> bool shards_as_late(const ShardSet& set, int64_t legacy, Mtime mtime) {
+    int64_t newest = INT64_MIN;
+    for (int i = 0; i < 256; i++) {
+        int64_t t = 0;
+        if (set.unread[i]) continue;
+        if (!mtime(i, t)) return false;
+        if (t > newest) newest = t;
+    }
+    return newest >= legacy;
 }
 
 // The binding's refusal (admit.h's bound_here): the cfg names another process.
@@ -533,7 +786,8 @@ static bool under_loader_lock() {
     void* cs = *(void* const*)((const uint8_t*)__readfsdword(0x30) + 0xa0);
 #endif
     using Locked = BOOL(NTAPI*)(void*);
-    static const auto locked = (Locked)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlIsCriticalSectionLockedByThread");
+    // no static, here and in the other loader lookups: its guard held across a loader call can deadlock
+    const auto locked = (Locked)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlIsCriticalSectionLockedByThread");
     return !locked || !cs || locked(cs);
 }
 // The pid of h's parent as it was at h's start; 0 when it can't be read.
@@ -547,7 +801,7 @@ static uint64_t parent_of(HANDLE h) {
         ULONG_PTR pid, parent;
     } b{};
     using Query = LONG(WINAPI*)(HANDLE, int, void*, ULONG, ULONG*);
-    static const auto query = (Query)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
+    const auto query = (Query)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess");
     ULONG n = 0;
     return query && query(h, 0 /* ProcessBasicInformation */, &b, sizeof b, &n) >= 0 ? b.parent : 0;
 }

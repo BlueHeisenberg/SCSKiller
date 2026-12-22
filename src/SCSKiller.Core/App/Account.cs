@@ -298,7 +298,7 @@ public sealed class Account
         JsonException or KeyNotFoundException or InvalidOperationException or FormatException =>
             "The SCSKiller server gave an answer this version doesn't understand. An update of SCSKiller may fix it.",
         Win32Exception => "Couldn't open your web browser: " + e.Message,
-        _ => e.Message,
+        _ => UriUserInfo.Strip(e.Message),
     };
 
     internal static string DeviceLabel() => ThisDevice.Kind + " · " + RandomNumberGenerator.GetString("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 4);   // §2.5: no machine name

@@ -47,7 +47,7 @@ public sealed class UnityReader : IEngineReader
         return null;
     }
 
-    public int ReaderVersion(EngineInfo engine) => 2;
+    public int ReaderVersion(EngineInfo engine) => 3;
 
     public EngineInfo? Detect(Game game)
     {
@@ -98,10 +98,18 @@ public sealed class UnityReader : IEngineReader
 
     static readonly Regex LogApi = new(@"^\s*Version:\s+(Direct3D 11|Direct3D 12|Vulkan)", RegexOptions.Multiline);
 
-    /// <summary><see cref="LocalLow"/>\&lt;company&gt;\&lt;product&gt;\Player.log (from *_Data\app.info); null when app.info doesn't name it.</summary>
+    /// <summary><see cref="LocalLow"/>\&lt;company&gt;\&lt;product&gt;\Player.log (from *_Data\app.info), or output_log.txt beside
+    /// it when that one is newer or alone; null when app.info doesn't name them.</summary>
     string? PlayerLog(string data)
     {
-        try { return File.ReadAllLines(GameFiles.Find(data, "app.info")) is [var company, var product, ..] ? Path.Combine(LocalLow, company, product, "Player.log") : null; }
+        try
+        {
+            if (File.ReadAllLines(GameFiles.Find(data, "app.info")) is not [var company, var product, ..]) return null;
+            var dir = Path.Combine(LocalLow, company, product);
+            var log = Path.Combine(dir, "Player.log");
+            var old = Path.Combine(dir, "output_log.txt");   // its name before Unity 2019: a game updated past it leaves the old one behind
+            return File.Exists(old) && (!File.Exists(log) || File.GetLastWriteTimeUtc(old) > File.GetLastWriteTimeUtc(log)) ? old : log;
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
 
@@ -144,7 +152,8 @@ public sealed class UnityReader : IEngineReader
         var maps = new List<ShaderMap>();
         var mapHashes = new HashSet<string>();
         var bundles = new HashSet<Bundle>();
-        int files = 0, shaderObjs = 0, computeObjs = 0, noBlob = 0, unreadable = 0, bad = 0;
+        int files = 0, shaderObjs = 0, computeObjs = 0, noBlob = 0, unreadable = 0, refused = 0, bad = 0;
+        var refusals = new SortedDictionary<string, int>(StringComparer.Ordinal);
         foreach (var src in Sources(data, onlyManagers: false))
             using (src)
             {
@@ -157,6 +166,7 @@ public sealed class UnityReader : IEngineReader
                     if (o.ClassId == ShaderClass) shaderObjs++; else computeObjs++;
                     List<byte[]>? programs;
                     try { programs = Programs(src.Read(o.Start, (int)o.Size), o.ClassId)?.ToList(); }
+                    catch (ShaderRefused e) { refused++; refusals[e.Message] = refusals.GetValueOrDefault(e.Message) + 1; continue; }
                     catch (Exception e) when (e is IOException or InvalidDataException) { unreadable++; continue; } // a bad bundle block
                     if (programs == null) { noBlob++; continue; }
                     var shas = new List<string>();
@@ -188,11 +198,16 @@ public sealed class UnityReader : IEngineReader
             content.AppendData(Encoding.UTF8.GetBytes(ContentStamps.Of(GameFiles.Rel(data, path), f.FullName)));
         }
         log?.Report($"{files} serialized files ({bundles.Count} bundles, {bundles.Sum(b => b.BlocksDecompressed)} blocks decompressed): {shaderObjs} Shader objects"
-            + $"{(noBlob > 0 ? $" ({noBlob} without d3d11 code)" : "")}{(unreadable > 0 ? $" ({unreadable} unreadable)" : "")}, {computeObjs} ComputeShaders -> {shaders.Count} shaders ("
+            + $"{(noBlob > 0 ? $" ({noBlob} without d3d11 code)" : "")}{(unreadable > 0 ? $" ({unreadable} unreadable)" : "")}"
+            + $"{(refused > 0 ? $" ({refused} skipped: {string.Join(", ", refusals.Select(r => $"{r.Value} {r.Key}"))})" : "")}, {computeObjs} ComputeShaders -> {shaders.Count} shaders ("
             + string.Join(", ", shaders.Values.GroupBy(s => s.Stage).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} {g.Key}"))
             + $"){(bad > 0 ? $", {bad} unparseable" : "")}, {maps.Count} maps ({sw.Elapsed.TotalSeconds:F1}s)");
         var platforms = maps.Select(m => m.Platform).Distinct().Order(StringComparer.Ordinal).ToList();
-        return new ShaderIndex(Convert.ToHexStringLower(content.GetHashAndReset()), platforms, shaders, maps);
+        // each object holds one shader at least: a lower bound of what the plan leaves out, on whichever platform it plans
+        var why = string.Join(", ", refusals.Select(r => $"{r.Value} {r.Key}").Append(unreadable > 0 ? $"{unreadable} unreadable" : null).OfType<string>());
+        List<UnreadLibrary>? unread = refused + unreadable == 0 ? null
+            : [.. (platforms.Count > 0 ? platforms : ["PCD3D_SM5"]).Select(p => new UnreadLibrary($"{refused + unreadable} Shader objects", p, why, refused + unreadable))];
+        return new ShaderIndex(Convert.ToHexStringLower(content.GetHashAndReset()), platforms, shaders, maps, Unread: unread);
     }
 
     /// <summary>Re-reads each requested shader's object and sinks its containers; one whose bytes changed since (game patched)

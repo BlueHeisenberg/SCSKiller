@@ -4,8 +4,8 @@ using SCSKiller.Core.App;
 namespace SCSKiller.Ui.Models;
 
 /// <summary>The real quit (the tray's Quit, or the close button when it quits). With a compile running, the compile stops
-/// gracefully and the app exits once the warm has exited, however long the driver's cache write takes (scskiller_warm
-/// bounds it: 600 s after its last line, a warm that ignores the stop is ended after 30 s). Quit again meanwhile
+/// gracefully and the app exits once the warm has exited (scskiller_warm bounds the driver's cache write: 600 s after its
+/// last line, a warm that ignores the stop is ended after 30 s), at most <see cref="Limit"/> later. Quit again meanwhile
 /// ("Quit now (loses unsaved cache)") exits at once: the warm job kills the warm.</summary>
 public sealed class QuitFlow
 {
@@ -22,15 +22,49 @@ public sealed class QuitFlow
         return Quitting = true;
     }
 
-    /// <summary>Stops the running compile and waits for its warm to exit or for a second <see cref="Begin"/>.
-    /// <paramref name="stopping"/> runs first, only when there is a compile to wait for.</summary>
-    public async Task StopAsync(IScsKiller core, Action stopping)
+    /// <summary>The longest a quit waits for a compile that doesn't stop: the warm's 600 s, 30 s for one that ignores the stop
+    /// and 90 s more. Past it the app exits and the warm job ends the warm.</summary>
+    public static readonly TimeSpan Limit = TimeSpan.FromSeconds(720);
+    static readonly TimeSpan AfterMerge = TimeSpan.FromSeconds(10);   // the item's own end
+
+    /// <summary>Stops the running compile and waits for its warm to exit, for a second <see cref="Begin"/> or for
+    /// <see cref="Limit"/>. Past the limit it still waits for a merge that runs, none starts after it, then at most
+    /// <see cref="AfterMerge"/>. <paramref name="stopping"/> runs first, only when there is a compile to wait for.</summary>
+    public async Task StopAsync(IScsKiller core, Action stopping, IProgress<string>? log = null)
     {
         if (!core.Compiling) return;   // a removed item's warm too: it is still saving
         now = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         stopping();
         StopAll(core);
-        await Task.WhenAny(Task.Run(async () => { while (core.Compiling) await Task.Delay(250); }), now.Task);
+        await Task.WhenAny(Task.Run(() => Stopped(core, log)), now.Task);
+    }
+
+    static async Task Stopped(IScsKiller core, IProgress<string>? log)
+    {
+        var (clock, limit, told) = (System.Diagnostics.Stopwatch.StartNew(), LimitNow(), false);
+        for (var until = limit; core.Compiling; await Task.Delay(250))
+        {
+            if (clock.Elapsed < limit) continue;
+            if (core.EndFolds())
+            {
+                if (!told) log?.Report("quit: a compile is still going into its game's cache, waiting for it");
+                (told, until) = (true, clock.Elapsed + AfterMerge);
+            }
+            else if (clock.Elapsed >= until)
+            {
+                log?.Report(FormattableString.Invariant($"quit: the compile hasn't stopped after {clock.Elapsed.TotalSeconds:0} s, quitting without it"));
+                return;
+            }
+        }
+    }
+
+    static TimeSpan LimitNow()
+    {
+#if SCSK_TEST_HOOKS
+        // SCSKILLER_TEST_QUIT_WAIT_S=<s>: a shorter limit (E2E)
+        if (int.TryParse(Environment.GetEnvironmentVariable("SCSKILLER_TEST_QUIT_WAIT_S"), out var s) && s > 0) return TimeSpan.FromSeconds(Math.Min(s, Limit.TotalSeconds));
+#endif
+        return Limit;
     }
 
     public static QueueItem? Running(IScsKiller core) => core.Queue.FirstOrDefault(Format.Running);

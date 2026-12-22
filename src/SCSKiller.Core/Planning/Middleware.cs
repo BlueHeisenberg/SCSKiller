@@ -111,7 +111,9 @@ public static class Middleware
     /// <summary>The known middleware DLLs in the game exe's folder (not below it); none for anti-cheat games.
     /// <paramref name="unfinished"/>: told why when the anti-cheat check couldn't finish (a read error, its time budget),
     /// which lists none either.</summary>
-    public static List<MiddlewareDll> Detect(Game game, Action<string>? unfinished = null)
+    public static List<MiddlewareDll> Detect(Game game, Action<string>? unfinished = null) => Planner.FromFiles(() => DetectIn(game, unfinished));
+
+    static List<MiddlewareDll> DetectIn(Game game, Action<string>? unfinished)
     {
         string? why = null;
         var antiCheat = GameFiles.DetectAntiCheat(game, late: () => why = "the anti-cheat check of its folder ran out of time",
@@ -204,7 +206,9 @@ public static class Middleware
 
     /// <summary>Hashes the file and every embedded container (read-only; cached per path and the file's size, write time
     /// and content sample, as <see cref="App.KeyFiles"/> tells a file).</summary>
-    public static MiddlewareImage Scan(string path)
+    public static MiddlewareImage Scan(string path) => Planner.FromFiles(() => ScanFile(path));
+
+    static MiddlewareImage ScanFile(string path)
     {
         var fi = new FileInfo(path);
         var key = (fi.FullName.ToLowerInvariant(), App.KeyFiles.Stamp(fi.FullName) ?? "");
@@ -664,11 +668,12 @@ public sealed class MiddlewarePacks(string dir)
     /// its blobs (a rehydrated hash-only recording whose DLL shaders the install reader couldn't give): written from the DLL</param>
     /// <param name="DropFromMain">keys of entries scskiller.db has without their blobs that the DLL can't give either:
     /// counted as skipped; the caller removes them from its work copy so they aren't replayed as failures</param>
+    /// <param name="Entered">the <paramref name="Written"/> entries, for the caller to write behind its last item</param>
     public sealed record MaterializeResult(int Entries, int Written, int AlreadyRecorded, int Skipped, IReadOnlyDictionary<string, int> SkippedByDll,
-        int FilledFromDll = 0, IReadOnlySet<string>? DropFromMain = null);
+        int FilledFromDll = 0, IReadOnlySet<string>? DropFromMain = null, IReadOnlyList<Rec>? Entered = null);
 
     /// <summary>Writes the plan's pack entries ('M') into gen.db: each entry's shader containers read from this install's
-    /// copy of its DLL (read-only), then the entry. An entry is skipped when that copy doesn't hold one of its shaders (or
+    /// copy of its DLL (read-only), and gives the entries back. An entry is skipped when that copy doesn't hold one of its shaders (or
     /// its root signature: neither in the plan nor in the DLL), or when the DLL isn't there. A DLL whose shaders an entry
     /// needs that can't be read, or whose folder's anti-cheat check couldn't finish, throws an IOException. One already in scskiller.db
     /// is left to it when every blob it uses is there too; otherwise its missing blobs come from the DLL (the record stays
@@ -719,7 +724,6 @@ public sealed class MiddlewarePacks(string dir)
             pending.Add(e);
             done++;
         }
-        foreach (var e in pending) PsoDb.Write(gen, e.Tag, e.Payload); // after every blob, like templates
-        return new MaterializeResult(entries, done, recorded, skipped.Values.Sum(), skipped, filled, drop);
+        return new MaterializeResult(entries, done, recorded, skipped.Values.Sum(), skipped, filled, drop, pending);
     }
 }
