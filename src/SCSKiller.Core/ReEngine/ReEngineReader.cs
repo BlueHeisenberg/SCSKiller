@@ -190,7 +190,7 @@ public sealed class ReEngineReader(string dataDir, Func<string, byte[]?>? downlo
         var shaders = new ConcurrentDictionary<string, ShaderInfo>();
         var platformOf = new ConcurrentDictionary<string, string>();
         var perFile = new ConcurrentBag<(string Library, List<string> Shas, List<List<string>>? Pipes)>();
-        long bytes = 0, containers = 0, bad = 0;
+        long bytes = 0, containers = 0, bad = 0, left = 0;
         // ponytail: one decompressed material file per worker in memory (PRAGMATA: 5 MB average); cap the parallelism if a
         // title ships material files in the hundreds of MB
         Parallel.ForEach(files, ReaderLoops.Options(ct), f =>
@@ -217,7 +217,19 @@ public sealed class ReEngineReader(string dataDir, Func<string, byte[]?>? downlo
                 }
                 catch (Exception e) when (e is ArgumentException or IndexOutOfRangeException) { Interlocked.Increment(ref bad); }
             }
-            perFile.Add(($"{Path.GetFileName(f.Pak.Path)}|{f.Pak.Entries[f.Index].Hash:x16}", shas, Pipelines(data, at.Keys.ToHashSet())?.Select(x => x.Select(o => at[o]).ToList()).ToList()));
+            var offsets = at.Keys.ToHashSet();
+            var pipes = (NamedPipelines(data, offsets, out var others) ?? Pipelines(data, offsets))?.Select(x => x.Select(o => at[o]).ToList()).ToList();
+            if (others.Count > 0)
+            {
+                // the game creates a pipeline whose PS writes and reads nothing without it
+                foreach (var p in pipes!) p.RemoveAll(h => shaders.TryGetValue(h, out var s) && s is { Stage: Stage.Pixel, Outputs.Count: 0, Bindings.Count: 0 });
+                pipes.RemoveAll(p => p.Count == 0);
+                var kept = pipes.SelectMany(p => p).ToHashSet();
+                var gone = others.Select(o => at[o]).Where(h => !kept.Contains(h)).ToHashSet();
+                shas.RemoveAll(gone.Contains);   // or they would pair with each other as shaders no entry names
+                Interlocked.Add(ref left, gone.Count);
+            }
+            perFile.Add(($"{Path.GetFileName(f.Pak.Path)}|{f.Pak.Entries[f.Index].Hash:x16}", shas, pipes));
         });
         located[game.Id] = locs;
 
@@ -252,6 +264,12 @@ public sealed class ReEngineReader(string dataDir, Func<string, byte[]?>? downlo
                     maps.Add(new ShaderMap(CarvedReader.Sha1Hex($"{library}|{pool.Key}{kind}"), library, pool.Key, pool.ToList()));
         }
 
+        if (left > 0)
+        {
+            var mapped = maps.SelectMany(m => m.Shaders).ToHashSet();
+            foreach (var h in shaders.Keys.Where(h => !mapped.Contains(h))) shaders.TryRemove(h, out _);
+        }
+
         using var content = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
         var dlc = GameFiles.Find(dir, Dlc);
         foreach (var p in paks.All)
@@ -262,7 +280,7 @@ public sealed class ReEngineReader(string dataDir, Func<string, byte[]?>? downlo
         log?.Report($"{paks.All.Count} packages, {final.Count} files (probed in {probed:F1}s{(encrypted > 0 ? $", {encrypted} resource-encrypted skipped" : "")}): "
             + $"{files.Count} shader files{(unreadable > 0 ? $" ({unreadable} unreadable)" : "")}, {bytes / 1e9:F2} GB decompressed, {containers} containers -> {shaders.Count} shaders ("
             + string.Join(", ", shaders.Values.GroupBy(s => s.Stage).OrderByDescending(g => g.Count()).Select(g => $"{g.Count()} {g.Key}"))
-            + $"){(bad > 0 ? $", {bad} unparseable" : "")}, {shaders.Values.Count(s => s.RootSignature != null)} with a root signature; {tables} of {files.Count} files list their pipelines: "
+            + $"){(bad > 0 ? $", {bad} unparseable" : "")}{(left > 0 ? $", {left} only in tables this game doesn't use" : "")}, {shaders.Values.Count(s => s.RootSignature != null)} with a root signature; {tables} of {files.Count} files list their pipelines: "
             + $"{listed} -> {maps.Count(m => m.IsPipeline)} distinct{(unlinked > 0 ? $" ({unlinked} more whose stages don't link left out)" : "")}, {maps.Count(m => !m.IsPipeline)} pools ({sw.Elapsed.TotalSeconds:F1}s)");
         return new ShaderIndex(Convert.ToHexStringLower(content.GetHashAndReset()), maps.Select(m => m.Platform).Distinct().Order(StringComparer.Ordinal).ToList(),
             new Dictionary<string, ShaderInfo>(shaders), maps);
@@ -294,6 +312,42 @@ public sealed class ReEngineReader(string dataDir, Func<string, byte[]?>? downlo
             }
             if (pipe.Count > 0) pipes.Add(pipe);
         }
+        return pipes;
+    }
+
+    /// <summary>Monster Hunter Wilds' master materials: after 16 bytes (u32 magic, u16 tables, u16 n, u64) come 3, 4 or 5 tables
+    /// of n entries of 272 bytes: the file offset (u64) of the pipeline's name, then the seven slots of <see cref="Pipelines"/>.
+    /// Each table lists the same pipelines, compiled another way. A recording on NVIDIA (6,447 shaders of the packages) took
+    /// every one from the fifth table; a file with fewer gives its second, the one with shader model 6.6 and native 16-bit
+    /// types. <paramref name="others"/>: every container a table names, for the caller to leave out those the pipelines returned
+    /// don't. Null when the file isn't laid out so: a name that isn't one, or a slot that isn't 0 or a container's offset.</summary>
+    internal static List<List<long>>? NamedPipelines(byte[] data, IReadOnlySet<long> containers, out HashSet<long> others)
+    {
+        const int header = 16, entry = 272;
+        others = [];
+        if (data.Length < header + entry || BinaryPrimitives.ReadUInt32LittleEndian(data) != 0x00464453) return null;
+        int tables = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(4)), n = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(6));
+        if (tables is < 3 or > 5 || n == 0 || header + (long)tables * n * entry > data.Length) return null;
+        var used = tables == 5 ? 4 : 1;
+        var pipes = new List<List<long>>();
+        var named = new HashSet<long>();
+        for (var i = 0; i < tables * n; i++)
+        {
+            var e = data.AsSpan(header + i * entry, 8 * 8);
+            var name = BinaryPrimitives.ReadUInt64LittleEndian(e);
+            if (name == 0 || name >= (ulong)data.Length || containers.Contains((long)name)) return null;
+            var pipe = new List<long>();
+            for (var slot = 0; slot < 7; slot++)
+            {
+                var off = (long)BinaryPrimitives.ReadUInt64LittleEndian(e[(8 + 8 * slot)..]);
+                if (off == 0) continue;
+                if (!containers.Contains(off)) return null;
+                named.Add(off);
+                if (slot != 1) pipe.Add(off);   // the VS once more
+            }
+            if (i / n == used && pipe.Count > 0) pipes.Add(pipe);
+        }
+        others = named;
         return pipes;
     }
 

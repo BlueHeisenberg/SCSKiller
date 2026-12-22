@@ -4,6 +4,10 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Added**
+
+- With NVIDIA, Monster Hunter Wilds compiles without a recording, only the pipelines its latest files list.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**
