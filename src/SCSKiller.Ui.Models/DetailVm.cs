@@ -361,6 +361,11 @@ public sealed class DetailVm(string id) : Bindable
     public string ClearCacheTip => BaInProgressAny ? BaBusyTip : HasCache ? $"Deletes this game's shader caches (the driver's{(Host.Platform.SystemShaderCache ? " and Windows'" : "")}, and the game's own if you choose) so its next run starts cold"
         : "SCSKiller learns this game's driver cache files the first time it compiles it or sees it running";
 
+    public bool ShowPlayedCheck => Host.Platform.SystemShaderCache && Host.Core.Vendor.Vendor == GpuVendor.Nvidia && ShowClearCache;
+    string? PlayedCheckWhyNot => BaInProgressAny ? BaBusyTip : ScsKiller.PlayedCheckWhyNot(s, Host.Core.Vendor.Gpu);
+    public bool CanCheckPlayed => PlayedCheckWhyNot == null;
+    public string PlayedCheckTip => PlayedCheckWhyNot ?? "After playing, shows how much of the compile the game used and what it compiled itself";
+
     // Rate this compile (CompatReport) and what players with a similar system reported (CompatFeed)
     string? ReportWhyNot => CompatReport.WhyNot(s, ScsKiller.PackGpu(Host.Core.Vendor.Vendor), Host.Core.LinuxReportsRefused);
     public bool CanReport => ReportWhyNot == null;

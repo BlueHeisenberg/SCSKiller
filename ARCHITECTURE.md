@@ -407,8 +407,14 @@ compiles.
   shader reading SV_ViewID gets the recording's, else its engine rule's (`vi.v1`), on every stage of its pipelines.
 - **Files:** `NVIDIA\DXCache\*.nvph`, named by a hash of the exe name (`NvidiaAppCache.HintKeys`) and a type that changes with the
   driver, matched on the hash alone, learned from the files the driver holds open (`NvidiaAppCache`). A driver update
-  deletes older D3D12 files. Files are pre-sized, not sparse. SCSKiller reads only their names, sizes and which
-  processes hold them, never their contents. A game whose 4 GiB file was 94-97% full lost hits on its own entries.
+  deletes older D3D12 files. Files are pre-sized, not sparse. SCSKiller goes by their names, sizes and which
+  processes hold them. It reads their entries (keys, types, times, code) only when the user clicks Check after playing, and
+  never writes to them. A game whose 4 GiB file was 94-97% full lost hits on its own entries.
+- **Check after playing:** `NvidiaCacheCheck` tells the compile's entries from the game's by their times against
+  `GameRecord.WarmedAt`. Final D3D12 code (type 0x41) keeps the time it was made, and a program asking for it renews its
+  0x11 entry, keyed 16 higher. D3D11 has 0x11 entries only, told apart by their place in the file. They and ray tracing
+  (0x21) go by what the file held at the compile's end (`GameRecord.WarmedFileUsed`). The layout is 617.42's. From 621
+  D3D12 pipelines are in D3DSCache, so the check is off for them.
 - **Unreached:** NVIDIA Aftermath with shader debug info makes the driver compile every pipeline under another key
   (GenerateShaderDebugInfo with crash dumps on, not its other flags or DRED's device flags: `selftest amwarm`). The warm
   starts Aftermath through the game's own DLL as the game does (`--aftermath`, `NvAftermath.Resolve`): as the recorder logged
