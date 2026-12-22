@@ -14068,7 +14068,7 @@ public sealed partial class ScsKiller : IScsKiller
     volatile bool _genMemoryRefused;   // a warm couldn't reach the plan in memory: its way doesn't change while the app runs
 
     const string KeptWorkStamp = "made-from.txt";
-    static readonly string[] KeptWorkFiles = ["recording.db", "scskiller.db", "scskiller_gen.db", Planner.SkippedFile];
+    static readonly string[] KeptWorkFiles = ["recording.db", "scskiller.db", "scskiller_gen.db", Planner.SkippedFile, Dx9.Dx9Plan.WorkFile];
 
     /// <summary>A stopped compile's work files, beside work\: while that folder exists a compile counts as running or left behind.</summary>
     string KeptWorkDir(string id) => Path.Combine(Store.GameDir(id), "kept-work");
