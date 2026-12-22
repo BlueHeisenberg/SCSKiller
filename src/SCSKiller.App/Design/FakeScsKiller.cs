@@ -671,6 +671,7 @@ public sealed class FakeScsKiller : IScsKiller
         GameChanged?.Invoke(g);
     }
     public void SetGameDxvkOverlayOff(string gameId, bool on) { }
+    public void SetGameDxvkFewCombos(string gameId, bool on) { }
     public void SetGameDxvkVac(string gameId, bool on) { }
     public void SetGameUseShared(string gameId, bool? on)
     {

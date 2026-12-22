@@ -187,7 +187,21 @@ static class StartDialogs
 
     /// <summary>Before a warm (<see cref="ScsKiller.OldPlansQuestion"/>): Delete and compile true, Keep it, Enter or Esc false, null when
     /// it wasn't shown or closed unanswered.</summary>
-    public static Task<bool?> AskBeforeWarmAsync((string Title, string Text, bool Compile) n, CancellationToken close)
+    public static Task<bool?> AskBeforeWarmAsync((string Title, string Text, bool Compile) n, CancellationToken close) =>
+        AskAsync(() => OldPlansDialog(n), r => r == ContentDialogResult.Primary, close);
+
+    internal static ContentDialog CombosDialog((string Title, string Text) n) => new()
+    {
+        Title = n.Title, Content = new TextBlock { Text = n.Text, TextWrapping = Avalonia.Media.TextWrapping.Wrap },
+        PrimaryButtonText = "Compile them up to about 3 GB", SecondaryButtonText = "Leave them out", DefaultButton = ContentDialogButton.Primary,
+    };
+
+    /// <summary>While a compile waits (<see cref="ScsKiller.CombosQuestion"/>): true leaves them out, false compiles up to the limit,
+    /// null when it wasn't shown or closed unanswered.</summary>
+    public static Task<bool?> AskCombosAsync((string Title, string Text) n, CancellationToken close) =>
+        AskAsync(() => CombosDialog(n), r => r switch { ContentDialogResult.Primary => false, ContentDialogResult.Secondary => true, _ => null }, close);
+
+    static Task<bool?> AskAsync(Func<ContentDialog> make, Func<ContentDialogResult, bool?> read, CancellationToken close)
     {
         var answer = new TaskCompletionSource<bool?>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!Host.Ui.TryEnqueue(async () =>
@@ -199,7 +213,7 @@ static class StartDialogs
                     answer.TrySetResult(null);
                     return;
                 }
-                var dialog = OldPlansDialog(n);
+                var dialog = make();
                 using (close.Register(() => Host.Ui.TryEnqueue(dialog.Hide)))
                 {
                     // a dialog open at the start, such as What's new, shows first: the wait for an answer runs meanwhile
@@ -210,7 +224,7 @@ static class StartDialogs
                         if (!close.IsCancellationRequested) shown = App.Main.TryShowDialog(dialog);
                     }
                     dialogShown |= shown != null;
-                    answer.TrySetResult(shown != null && await shown is var r && !close.IsCancellationRequested ? r == ContentDialogResult.Primary : null);   // Hide also ends it as None
+                    answer.TrySetResult(shown != null && await shown is var r && !close.IsCancellationRequested ? read(r) : null);   // Hide also ends it as None
                 }
             }
             catch (Exception e) { answer.TrySetException(e); }

@@ -171,6 +171,7 @@ public sealed record VendorCaps(
     string? VulkanKey = null,       // what the vendor's Vulkan pipeline cache is keyed on for a replay to reach it ("exe-name", "app-name", "content"); null = no Vulkan warm
     long? VulkanCacheCap = null,    // the bytes of a Vulkan warm a game reads back (NVIDIA on Linux: what one cache file indexes); null = no cap
     long? WarmCacheBudget = null,   // what a plan may fill where less than PerGameCacheCap (NVIDIA on Linux: the warm's files rewritten without a dictionary, beside the game's own); null = PerGameCacheCap
+    bool FewCombos = false,         // the game's page leaves out a Source game's shaders of many combinations (GameRecord.DxvkFewCombos, Dx9.Dx9Plan)
     long? PsoBytes = null);         // what one pipeline takes of that budget as the game's own compile measured it; null = PlanBuilder.PsoBytes
 
 /// <summary>What a vendor's driver caches of a DXR state object (selftest dxr, ARCHITECTURE.md). <see cref="WholeObject"/>: only an
@@ -465,6 +466,7 @@ public sealed record GameState(
     bool? RayTracingOverride = null,   // the game page's override of Settings.CompileRayTracing; null = the global setting
     bool? TraversalOverride = null,    // the game page's override of Settings.Traversal; null = the global setting
     bool? DxvkOverlayOff = null,       // DXVK's overlay hidden in this DirectX 9 game (GameRecord.DxvkOverlayOff); null = not one SCSKiller puts on DXVK, or its own dxvk.conf decides
+    bool? DxvkFewCombos = null,        // a Source game's shaders of many combinations left out (GameRecord.DxvkFewCombos); null = not one
     bool? DxvkVac = null,              // a VAC game DXVK goes into only when its page's switch is on (GameRecord.DxvkVac); null = not one
     bool LeftOutOfAddAll = false,      // the game page's "Leave out of Add all ready" (GameRecord.LeftOutOfAddAll)
     bool SharedHashes = true,          // the game page's "Use shared shader hashes" in effect (ScsKiller.SharedHashesOn)
@@ -945,6 +947,8 @@ public interface IScsKiller
     void SetGameLeftOutOfAddAll(string gameId, bool on);
     /// <summary>Hides or shows DXVK's overlay (FPS, the graphics card) in a DirectX 9 game SCSKiller runs on DXVK, from its next start.</summary>
     void SetGameDxvkOverlayOff(string gameId, bool on);
+    /// <summary>Leaves out a DirectX 9 Source game's shaders of many combinations, or compiles them up to <see cref="Dx9.Dx9Plan.MaxShaders"/>, from the next compile.</summary>
+    void SetGameDxvkFewCombos(string gameId, bool on);
     /// <summary>The user's word that DXVK may go into this VAC game, at their own risk; off takes it out again. No other anti-cheat has one.</summary>
     void SetGameDxvkVac(string gameId, bool on);
     /// <summary>The game page's "Use shared shader hashes": off, nothing is downloaded for the game and its plans leave the downloads out.</summary>

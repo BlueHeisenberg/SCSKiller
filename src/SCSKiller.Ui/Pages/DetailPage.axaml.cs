@@ -526,6 +526,13 @@ public sealed partial class DetailPage : UserControl, INavigable
         if (on != Vm.LeftOutOn) Set((vm, p) => vm.LeftOutPending = p, on, id => Host.Core.SetGameLeftOutOfAddAll(id, on));
     }
 
+    void OnDxvkCombosChanged(object? _, SelectionChangedEventArgs __)
+    {
+        var i = DxvkCombosBox.SelectedIndex;
+        if (i < 0 || i == Vm.DxvkCombosIndex) return;
+        Set((vm, p) => vm.DxvkCombosPending = p, i == 1, id => Host.Core.SetGameDxvkFewCombos(id, i == 1));
+    }
+
     void OnDxvkOverlayToggled(object? _, RoutedEventArgs __)
     {
         var on = DxvkOverlaySwitch.IsChecked == true;

@@ -21,6 +21,10 @@ public static class Dx9Plan
     /// 28,045), about 3 GB, which leaves room for what the game adds.</summary>
     public const int MaxShaders = 110_000;
 
+    /// <summary>A Source game with more shaders than <see cref="MaxShaders"/>, some of them of many combinations: what the game's
+    /// page and <see cref="App.ScsKiller.CombosQuestion"/> let the user choose about.</summary>
+    internal static bool OverLimit(ShaderIndex index) => index.Shaders.Count >= MaxShaders && index.Maps.Any(m => m.Library.EndsWith(Dx9Reader.Many, StringComparison.Ordinal));
+
     /// <summary>In a work folder: its plan is a DirectX 9 one, warmed by scskiller_warm9 (<see cref="WarmExe"/>).</summary>
     public const string WorkFile = "scskiller_d3d9.txt";
 
@@ -53,14 +57,17 @@ public static class Dx9Plan
 
     public static (Stage Stage, string Sha1) ParseItem(ReadOnlySpan<byte> payload) => ((Stage)BitConverter.ToUInt32(payload), Hex(payload.Slice(4, 20)));
 
-    /// <summary>The plan: vertex shaders then pixel shaders, each by SHA-1.</summary>
+    /// <summary>The plan: vertex shaders then pixel shaders, each by SHA-1; without the ones only a Source shader of many
+    /// combinations has when the game's page leaves those out (<see cref="VendorCaps.FewCombos"/>).</summary>
     public static Plan Build(Game game, ShaderIndex index, VendorCaps caps, string outDir, IProgress<string>? log)
     {
-        var shaders = index.Shaders.Values.Where(s => s.Stage is Stage.Vertex or Stage.Pixel)
+        var few = !caps.FewCombos || !index.Maps.Any(m => m.Library.EndsWith(Dx9Reader.Many, StringComparison.Ordinal)) ? null
+            : index.Maps.Where(m => !m.Library.EndsWith(Dx9Reader.Many, StringComparison.Ordinal)).SelectMany(m => m.Shaders).ToHashSet();
+        var shaders = index.Shaders.Values.Where(s => s.Stage is Stage.Vertex or Stage.Pixel && few?.Contains(s.Sha1) != false)
             .OrderBy(s => s.Stage).ThenBy(s => s.Sha1, StringComparer.Ordinal).ToList();
         Directory.CreateDirectory(outDir);
         var plan = new Plan(game.Id, index.ContentHash, Platform, caps.Profile, new PlanStats(0, shaders.Count, 0, 0, false, StageSets: shaders.Count,
-            UnreadLibraries: index.Unread?.Count ?? 0), Path.Combine(outDir, "plan.bin"));
+            UnreadLibraries: Math.Max(index.Unread?.Count ?? 0, few != null ? 1 : 0)), Path.Combine(outDir, "plan.bin"));
         PlanFile.Write(plan, shaders.Select(s => Item(s.Stage, s.Sha1)));
         log?.Report($"plan: {shaders.Count} DirectX 9 shaders ({string.Join(", ", shaders.GroupBy(s => s.ShaderModel).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Count()} {g.Key}"))}) "
             + $"through DXVK {DxvkD3D9.Version}, {new FileInfo(plan.FilePath).Length / 1024} KiB -> {plan.FilePath}");

@@ -234,6 +234,7 @@ public partial class App : Application
         var lastSizes = DateTime.MinValue;
         real.QueueChanged += q => { if (q.Stage == QueueStage.Done) Host.Ui.TryEnqueue(() => { if (!unseen) _ = StartDialogs.AskOldPlansAsync(real); }); };
         real.OldPlansQuestion = StartDialogs.AskBeforeWarmAsync;
+        real.CombosQuestion = StartDialogs.AskCombosAsync;
         Main.Activated += (_, _) =>
         {
             if (DateTime.UtcNow - lastSizes < TimeSpan.FromSeconds(10)) return;

@@ -21,7 +21,8 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 - A DirectX 9 game with VAC compiles only once you turn on "Use DXVK in this game" on its page, which warns of the risk of
   a ban each time. Games with any other anti-cheat never do.
 - DirectX 9: a Source game's shaders with thousands of combinations compile last, up to about 3 GB: NVIDIA's Vulkan cache
-  loses what is past 4 GB. The rest compile while you play.
+  loses what is past 4 GB. The rest compile while you play. When a game has more
+  than that, its first compile asks whether to do that or leave them all out, and its page can change it.
 - Borderlands 2's 60,000 shaders no longer have to fit in
   one 32-bit process.
 - A DirectX 9 game's page has "Hide the FPS and graphics card overlay", which DXVK shows in a corner of the game.

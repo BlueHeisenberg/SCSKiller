@@ -112,6 +112,9 @@ public sealed class Dx9Reader : IEngineReader
     /// <summary>Why a file whose containers ran past <see cref="DecodeBudget"/> is read in part.</summary>
     public const string OverBudget = "more than 4 GB to decode: the rest isn't read";
 
+    /// <summary>Ends the name of the map with an archive's shaders of many combinations, which <see cref="Dx9Plan.Build"/> may leave out.</summary>
+    internal const string Many = "|many";
+
     public ShaderIndex Index(Game game, EngineInfo engine, IProgress<string>? log, CancellationToken ct)
     {
         var sw = Stopwatch.StartNew();
@@ -124,7 +127,8 @@ public sealed class Dx9Reader : IEngineReader
         {
             var sha = Convert.ToHexStringLower(SHA1.HashData(bytes));
             if (locs.Count >= Dx9Plan.MaxShaders && !locs.ContainsKey(sha)) return;
-            if (!perFile.TryGetValue(path, out var list)) perFile[path] = list = [];
+            var from = container?.StartsWith(Dx9Unpack.LzmaMany, StringComparison.Ordinal) == true ? path + Many : path;
+            if (!perFile.TryGetValue(from, out var list)) perFile[from] = list = [];
             list.Add(sha);
             if (container != null) containers.Add((path, container));
             if (locs.TryAdd(sha, new Loc(path, container, off, bytes.Length))) shaders[sha] = Dx9Bytecode.Info(p, sha);
@@ -138,13 +142,14 @@ public sealed class Dx9Reader : IEngineReader
         using var content = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
         foreach (var (path, list) in perFile.OrderBy(p => p.Key, GameFiles.PathOrder))
         {
+            var many = path.EndsWith(Many, StringComparison.Ordinal);
             var rel = GameFiles.Rel(game.InstallDir, path);
-            content.AppendData(Encoding.UTF8.GetBytes(ContentStamps.Of(rel, path)));
+            if (!many) content.AppendData(Encoding.UTF8.GetBytes(ContentStamps.Of(rel, path)));
             maps.Add(new ShaderMap(CarvedReader.Sha1Hex(rel), rel, Platform, list.Distinct().ToList()));
         }
         located[game.Id] = locs;
         var notRead = unread.OrderBy(u => u.Key, GameFiles.PathOrder).Select(u => new UnreadLibrary(GameFiles.Rel(game.InstallDir, u.Key), Platform, string.Join("; ", u.Value), null)).ToList();
-        log?.Report($"{game.Name}: {engine.Version}, {perFile.Count} files with DirectX 9 shaders ({containers.Count} compressed containers), {read / 1e6:F0} MB read: "
+        log?.Report($"{game.Name}: {engine.Version}, {perFile.Keys.Count(p => !p.EndsWith(Many, StringComparison.Ordinal))} files with DirectX 9 shaders ({containers.Count} compressed containers), {read / 1e6:F0} MB read: "
             + $"{shaders.Count} shaders (" + string.Join(", ", shaders.Values.GroupBy(s => s.ShaderModel).OrderBy(g => g.Key, StringComparer.Ordinal).Select(g => $"{g.Count()} {g.Key}"))
             + $") ({sw.Elapsed.TotalSeconds:F1}s)" + (notRead.Count == 0 ? "; every container it found decoded"
                 : $"; {notRead.Count} files read in part: " + string.Join(", ", notRead.Select(u => $"{u.Library} ({u.Why})"))));
@@ -228,9 +233,9 @@ public sealed class Dx9Reader : IEngineReader
         {
             var any = false;
             using var handles = new Handles();
-            read = SourceShaders.Blocks(Path.GetDirectoryName(game.ExePath)!, (archive, off) =>
+            read = SourceShaders.Blocks(Path.GetDirectoryName(game.ExePath)!, (archive, off, many) =>
             {
-                var id = Dx9Unpack.Id(Dx9Unpack.Lzma, off);
+                var id = Dx9Unpack.Id(many ? Dx9Unpack.LzmaMany : Dx9Unpack.Lzma, off);
                 if (Dx9Unpack.Decode(handles.Of(archive), id) is { } bytes) any |= Dx9Carver.Carve(bytes, (o, p) => hit(archive, id, o, bytes.AsSpan(o, p.Length), p)) > 0;
             }, enough, ct, unread);
             if (any) return read;   // none: an older .vcs format, read as any other game's files

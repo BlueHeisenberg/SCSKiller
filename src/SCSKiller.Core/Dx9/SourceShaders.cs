@@ -46,9 +46,9 @@ static class SourceShaders
             .OrderBy(v => v.Archive, GameFiles.PathOrder).ThenBy(v => v.Offset).ToList();
     }
 
-    /// <summary>Calls <paramref name="block"/> with each LZMA block's archive and offset in it, until <paramref name="enough"/>;
+    /// <summary>Calls <paramref name="block"/> with each LZMA block's archive, offset in it and whether its shader is one of many combinations, until <paramref name="enough"/>;
     /// <paramref name="unread"/> hears of the files that didn't fit whole. Returns the bytes read.</summary>
-    public static long Blocks(string exeDir, Action<string, long> block, Func<bool> enough, CancellationToken ct, Action<string, string>? unread)
+    public static long Blocks(string exeDir, Action<string, long, bool> block, Func<bool> enough, CancellationToken ct, Action<string, string>? unread)
     {
         long read = 0;
         var many = new List<(Vcs File, byte[] Bytes, int Combos)>();
@@ -64,7 +64,7 @@ static class SourceShaders
             var combos = U(b, 20);
             if (combos == 0 || combos >= (b.Length - 28) / 8) continue;
             if (combos > ManyCombos) { many.Add((v, b, (int)combos)); continue; }
-            for (var k = 0; k < combos; k++) Combo(v, b, k);
+            for (var k = 0; k < combos; k++) Combo(v, b, k, false);
         }
         for (var k = 0; many.Any(m => k < m.Combos); k++)
             foreach (var m in many.Where(m => k < m.Combos))
@@ -76,14 +76,14 @@ static class SourceShaders
                         unread?.Invoke(g.Key, $"{g.Count()} shaders of many combinations read up to what the driver's cache holds, the rest compiled as the game uses them");
                     return read;
                 }
-                Combo(m.File, m.Bytes, k);
+                Combo(m.File, m.Bytes, k, true);
             }
         return read;
 
         static uint U(byte[] b, long at) => BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan((int)at));
 
         // one static combination's blocks: every dynamic one of it, which the game makes together
-        void Combo(Vcs v, byte[] b, int k)
+        void Combo(Vcs v, byte[] b, int k, bool isMany)
         {
             if (U(b, 28 + 8 * k) == uint.MaxValue) return;   // the table's end
             for (long at = U(b, 32 + 8 * k); at + 4 <= b.Length;)
@@ -92,7 +92,7 @@ static class SourceShaders
                 var size = head & 0x3FFFFFFF;
                 at += 4;
                 if (head == uint.MaxValue || head >> 30 != 1 || size > b.Length - at) break;
-                block(v.Archive, v.Offset + at);
+                block(v.Archive, v.Offset + at, isMany);
                 at += size;
             }
         }

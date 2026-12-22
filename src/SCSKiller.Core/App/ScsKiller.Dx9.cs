@@ -32,6 +32,43 @@ public sealed partial class ScsKiller
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
     }
 
+    /// <summary>The window's question once a compile read a game with more shaders than the driver's cache holds
+    /// (<see cref="Dx9Plan.OverLimit"/>), as <see cref="OldPlansQuestion"/>: true leaves out the ones of many combinations, false
+    /// compiles them up to the limit, null: not answered.</summary>
+    public Func<(string Title, string Text), CancellationToken, Task<bool?>>? CombosQuestion { get; set; }
+
+    public static (string Title, string Text) CombosText(string name) => ($"{name} has more shaders than the driver's cache holds",
+        "NVIDIA's cache for this game loses what is past 4 GB. A few of its shaders have thousands of combinations, of which the game uses "
+        + "few. All the others compile either way. You can change this later on the game's page.");
+
+    /// <summary>Asks <see cref="CombosQuestion"/> before the plan of a compile a person started, until the game has an answer. None, or
+    /// no window to ask in: the compile goes on up to the limit, and the next one asks again.</summary>
+    async Task AskCombos(Game game, GameRecord rec, EngineInfo engine, ShaderIndex index, CancellationToken ct)
+    {
+        if (!Dx9Reader.Is(engine) || rec.DxvkCombosChosen || !Dx9Plan.OverLimit(index) || CombosQuestion is not { } ask || Unseen()) return;
+        lock (_lock)
+            if (!_asksOldPlans.Contains(game.Id)) return;   // a compile no person just started
+        bool? few = null;
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        wait.CancelAfter(OldPlansWait);
+        ShowWait(QueueStage.Paused, OldPlansWaitNote);
+        try { few = await ask(CombosText(game.Name), wait.Token).WaitAsync(wait.Token); }
+        catch (Exception e) when (!ct.IsCancellationRequested) { Log?.Report($"{game.Name}: no answer about its shaders of many combinations: {e.Message}"); }
+        finally { EndWait(OldPlansWaitNote); }
+        ct.ThrowIfCancellationRequested();
+        Log?.Report($"{game.Name}: more than {Dx9Plan.MaxShaders:N0} shaders, the ones of many combinations {(few == true ? "left out" : "up to the limit")}{(few == null ? " (no answer)" : "")}");
+        if (few is not { } answer) return;
+        (rec.DxvkFewCombos, rec.DxvkCombosChosen) = (answer, true);
+        AppStore.Locked(Path.Combine(Store.GameDir(game.Id), "state.json"), () =>
+        {
+            var r = Store.LoadGame(game.Id);
+            (r.DxvkFewCombos, r.DxvkCombosChosen) = (answer, true);
+            Store.SaveGame(game.Id, r);
+        }, TimeSpan.FromSeconds(5));
+    }
+
+    bool? FewCombos(Game g, GameRecord rec, EngineInfo? engine) => OnDxvk(engine) && Dx9Games.SourceBin(g.ExePath) != null ? rec.DxvkFewCombos : null;
+
     bool OnDxvk(EngineInfo? engine) => OperatingSystem.IsWindows() && OwnDriver == GpuVendor.Nvidia && Dx9Reader.Is(engine) && engine!.Unsupported == null;
 
     /// <summary>A compiled DirectX 9 game whose DXVK is no longer in its folder (taken out by hand, by another program or an

@@ -249,10 +249,15 @@ public sealed class DetailVm(string id) : Bindable
     // a DirectX 9 game on DXVK: its overlay, and the user's own word on a VAC game
     public const string DxvkVacRisk = "Compiling puts DXVK's d3d9.dll in its folder. Valve doesn't say that is safe, and a VAC ban is permanent. "
         + "SCSKiller can't tell whether it will be noticed: the risk is yours. Playing offline or with -insecure is the safest.";
-    public bool HasDxvkCard => s.DxvkOverlayOff != null || HasDxvkVac;
+    public bool HasDxvkCard => s.DxvkOverlayOff != null || HasDxvkCombos || HasDxvkVac;
     public bool HasDxvkOverlay => s.DxvkOverlayOff != null;
     public bool? DxvkOverlayPending { get; set; }
     public bool DxvkOverlayOffOn => DxvkOverlayPending ?? s.DxvkOverlayOff == true;
+    public bool HasDxvkCombos => s.DxvkFewCombos != null;
+    public static IReadOnlyList<string> DxvkCombosChoices { get; } = ["Compile them up to about 3 GB", "Leave them out"];
+    public bool? DxvkCombosPending { get; set; }
+    public int DxvkCombosIndex => (DxvkCombosPending ?? s.DxvkFewCombos == true) ? 1 : 0;
+    public bool CanChangeDxvkCombos => DxvkCombosPending == null && !Queued;
     public bool HasDxvkVac => s.DxvkVac != null;
     public bool? DxvkVacPending { get; set; }
     public bool DxvkVacOn => DxvkVacPending ?? s.DxvkVac == true;

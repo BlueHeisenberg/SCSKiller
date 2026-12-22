@@ -560,6 +560,7 @@ keyed on the exe's file name, so the game is moved onto DXVK and the warm fills 
   shader takes 10 to 27 KB (Borderlands 2, Garry's Mod); the limit counts 27 and leaves about 1 GB for what the game adds.
   Only Source games came near it: a few of their `.vcs` files hold thousands of static combinations each (Garry's Mod:
   28,045 shaders without those 8 files, 274,481 with them), so theirs are read last, one combination of each file at a time.
+  The game's page leaves them out instead when asked (`GameRecord.DxvkFewCombos`, `VendorCaps.FewCombos`).
 - **Warm**. `scskiller_warm9.exe` of the game's bitness runs on that same DLL and the game's `dxvk.conf`, under the
   game's exe name. DXVK queues a shader's pipeline library to its compiler threads when the shader is made and builds it
   at its first draw at the latest, so each batch of 256 is made first, then each shader drawn once with a fixed partner,

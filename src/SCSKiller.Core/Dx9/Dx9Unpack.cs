@@ -18,6 +18,8 @@ namespace SCSKiller.Core.Dx9;
 public static class Dx9Unpack
 {
     public const string Zip = "zip", Zlib = "zlib", Ue3 = "ue3", Lzma = "lzma", Xnb = "xnb";
+    /// <summary>An <see cref="Lzma"/> block of a Source shader of many combinations (<see cref="SourceShaders.ManyCombos"/>).</summary>
+    public const string LzmaMany = "lzma-many";
 
     /// <summary>A container that decodes to more than this is left out (a shader archive is far smaller), but an Unreal Engine
     /// 3 chunk, read in parts of <see cref="PartBytes"/> (a fully compressed package is one chunk: a map's can be bigger).</summary>
@@ -145,7 +147,7 @@ public static class Dx9Unpack
             Zip => DecodeZip(h, fileLength, off, out end),
             Zlib => DecodeZlib(h, fileLength, off, out end),
             Ue3 => DecodeUe3(h, fileLength, off, 0, out end, out _, out _),
-            Lzma => DecodeLzma(h, fileLength, off, out end),
+            Lzma or LzmaMany => DecodeLzma(h, fileLength, off, out end),
             Xnb => DecodeXnb(h, fileLength, out _),
             _ => null,
         };
