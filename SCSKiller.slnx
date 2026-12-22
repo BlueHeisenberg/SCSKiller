@@ -7,5 +7,6 @@
     <Project Path="src/SCSKiller.Core/SCSKiller.Core.csproj" />
     <Project Path="src/SCSKiller.Ui.Models/SCSKiller.Ui.Models.csproj" />
     <Project Path="src/SCSKiller.Ui/SCSKiller.Ui.csproj" />
+    <Project Path="src/SCSKiller.Xna/SCSKiller.Xna.csproj" />
   </Folder>
 </Solution>

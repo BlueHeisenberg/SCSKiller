@@ -158,6 +158,8 @@ public sealed class SettingsVm : Bindable
 
     public bool? MaximumPlans { get => S.MaximumPlans; set { if (value is { } v && v != S.MaximumPlans) Save(S with { MaximumPlans = v }); } }
     public bool? CompileRayTracing { get => S.CompileRayTracing; set { if (value is { } v && v != S.CompileRayTracing) Save(S with { CompileRayTracing = v }); } }
+    public bool? Dx9Dxvk { get => S.Dx9Dxvk; set { if (value is { } v && v != S.Dx9Dxvk) Save(S with { Dx9Dxvk = v }); } }
+    public static bool ShowsDx9Dxvk { get; } = OperatingSystem.IsWindows();   // on Linux, Proton's DXVK runs DirectX 9 games already
     public bool? ShareRecordings { get => S.ShareRecordings; set { if (value is { } v && v != S.ShareRecordings) Save(S with { ShareRecordings = v }); } }
     public bool? ShareDiagnostics { get => S.ShareDiagnostics; set { if (value is { } v && v != S.ShareDiagnostics) Save(S with { ShareDiagnostics = v }); } }
     public bool? ActiveCheck

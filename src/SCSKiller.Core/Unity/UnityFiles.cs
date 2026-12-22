@@ -17,6 +17,8 @@ public static class UnityFiles
 
     /// <summary>Unity's ShaderCompilerPlatform "d3d11": the DXBC (or DXC-built DXIL) both the DX11 and DX12 players run.</summary>
     public const uint D3D11Platform = 4;
+    /// <summary>Unity's ShaderCompilerPlatform "d3d9" (up to 2017.x): Direct3D 9 token streams (Dx9.Dx9Bytecode).</summary>
+    public const uint D3D9Platform = 1;
 
     /// <summary>Reads <c>count</c> bytes at an offset of a file or of a bundle's uncompressed data (short at the end).</summary>
     public delegate byte[] ReadAt(long offset, int count);
@@ -226,23 +228,24 @@ public static class UnityFiles
     /// <summary>The compressed blob of a Shader object, found by its shape: <c>platforms</c> (u32 array), then
     /// <c>offsets</c>, <c>compressedLengths</c>, <c>decompressedLengths</c> (u32 arrays per platform before 2019.3, arrays of
     /// arrays after), then <c>compressedBlob</c> (u32 length + bytes). The first candidate whose d3d11 segments all
-    /// LZ4-decode to their stated size wins. Returns each d3d11 segment decompressed; null = no such blob (no d3d11 code).
+    /// LZ4-decode to their stated size wins. Returns each segment of <paramref name="platform"/> (d3d11's by default) decompressed;
+    /// null = no such blob (no code for it).
     /// ponytail: a shape scan over the object instead of the per-version SerializedShader layout (m_ParsedForm is ~100 fields
     /// that change every few versions); a false match must also decode as LZ4 to exact sizes. Parse m_ParsedForm per version
     /// if a game ever breaks it.</summary>
-    public static List<byte[]>? ShaderBlob(ReadOnlySpan<byte> o)
+    public static List<byte[]>? ShaderBlob(ReadOnlySpan<byte> o, uint platform = D3D11Platform)
     {
         for (var p = 0; p + 16 <= o.Length; p += 4)
         {
             var n = U(o, p);
             if (n is 0 or > 32) continue;
             foreach (var nested in (bool[])[true, false])
-                if (Shape(o, p, (int)n, nested) is var (segs, blobAt) && Decode(o, segs, blobAt) is { } d) return d;
+                if (Shape(o, p, (int)n, nested, platform) is var (segs, blobAt) && Decode(o, segs, blobAt) is { } d) return d;
         }
         return null;
     }
 
-    static (List<Segment>, int)? Shape(ReadOnlySpan<byte> o, int p, int n, bool nested)
+    static (List<Segment>, int)? Shape(ReadOnlySpan<byte> o, int p, int n, bool nested, uint platform)
     {
         var q = p + 4;
         if (q + 4 * n > o.Length) return null;
@@ -274,7 +277,7 @@ public static class UnityFiles
             {
                 uint off = arrays[0][i][j], cl = arrays[1][i][j], dl = arrays[2][i][j];
                 if ((long)off + cl > len || dl > 256u << 20) return null;
-                if (plats[i] == D3D11Platform && cl > 0) segs.Add(new Segment(plats[i], (int)off, (int)cl, (int)dl));
+                if (plats[i] == platform && cl > 0) segs.Add(new Segment(plats[i], (int)off, (int)cl, (int)dl));
             }
         return (segs, q);
     }
@@ -318,6 +321,37 @@ public static class UnityFiles
             if (apis.All(a => a is 2 or 17 or 18 or 21)) return apis;
         }
         return null;
+    }
+
+    /// <summary>Whether a Unity 5 build runs on DirectX 9: its BuildSettings' last list, as <see cref="GraphicsApis"/>, starts with 1.</summary>
+    internal static bool Dx9First(ReadOnlySpan<byte> buildSettings)
+    {
+        for (var n = 1; n <= 8 && 4 * (n + 1) <= buildSettings.Length; n++)
+        {
+            var at = buildSettings.Length - 4 * (n + 1);
+            if (U(buildSettings, at) != n) continue;
+            var all = true;
+            for (var i = 0; i < n; i++) all &= U(buildSettings, at + 4 + 4 * i) < 32;
+            if (all) return U(buildSettings, at + 4) == 1;
+        }
+        return false;
+    }
+
+    /// <summary>A Shader object of Unity 5.3 and 5.4: three texts (the second the shader's own source), the decoded and packed
+    /// lengths, and one LZ4 block with the programs of every platform. Null when it isn't laid out so.</summary>
+    internal static byte[]? WholeBlob(ReadOnlySpan<byte> o)
+    {
+        long p = 0;
+        for (var i = 0; i < 3; i++)
+        {
+            if (p + 12 > o.Length || U(o, (int)p) > o.Length - p - 12) return null;
+            p = p + 4 + U(o, (int)p) + 3 & ~3L;
+        }
+        if (p + 8 > o.Length) return null;
+        uint size = U(o, (int)p), packed = U(o, (int)p + 4);
+        if (size == 0 || packed == 0 || size > 256u << 20 || packed > o.Length - p - 8) return null;
+        var d = new byte[size];
+        return LZ4Codec.Decode(o.Slice((int)p + 8, (int)packed), d) == d.Length ? d : null;
     }
 
     static uint U(ReadOnlySpan<byte> s, int o) => BinaryPrimitives.ReadUInt32LittleEndian(s[o..]);

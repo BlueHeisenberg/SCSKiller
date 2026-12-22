@@ -171,6 +171,7 @@ public sealed record VendorCaps(
     string? VulkanKey = null,       // what the vendor's Vulkan pipeline cache is keyed on for a replay to reach it ("exe-name", "app-name", "content"); null = no Vulkan warm
     long? VulkanCacheCap = null,    // the bytes of a Vulkan warm a game reads back (NVIDIA on Linux: what one cache file indexes); null = no cap
     long? WarmCacheBudget = null,   // what a plan may fill where less than PerGameCacheCap (NVIDIA on Linux: the warm's files rewritten without a dictionary, beside the game's own); null = PerGameCacheCap
+    bool FewCombos = false,         // the user skips a Source game's shaders of many combinations (GameRecord.DxvkFewCombos, Dx9.Dx9Plan)
     long? PsoBytes = null);         // what one pipeline takes of that budget as the game's own compile measured it; null = PlanBuilder.PsoBytes
 
 /// <summary>What a vendor's driver caches of a DXR state object (selftest dxr, ARCHITECTURE.md). <see cref="WholeObject"/>: only an
@@ -464,6 +465,9 @@ public sealed record GameState(
     bool RtSkipped = false,            // its compiles leave ray tracing state objects and collections out (Settings.CompileRayTracing or RayTracingOverride)
     bool? RayTracingOverride = null,   // the game page's override of Settings.CompileRayTracing; null = the global setting
     bool? TraversalOverride = null,    // the game page's override of Settings.Traversal; null = the global setting
+    bool? DxvkOverlayOff = null,       // DXVK's overlay hidden in this DirectX 9 game (GameRecord.DxvkOverlayOff); null = not one SCSKiller puts on DXVK, or its own dxvk.conf decides
+    bool? DxvkFewCombos = null,        // a Source game's shaders of many combinations left out (GameRecord.DxvkFewCombos); null = not one
+    bool? DxvkVac = null,              // a VAC game DXVK goes into only when its page's switch is on (GameRecord.DxvkVac); null = not one
     bool LeftOutOfAddAll = false,      // the game page's "Leave out of Add all ready" (GameRecord.LeftOutOfAddAll)
     bool SharedHashes = true,          // the game page's "Use shared shader hashes" in effect (ScsKiller.SharedHashesOn)
     bool? SharedChoice = null,         // ...set for this game (GameRecord.NoSharedHashes, SharedHashesOn); null = Settings.UseCommunityDb
@@ -711,7 +715,8 @@ public sealed record Settings(int Threads, WarmPriority Priority, DriverUpdateMo
     bool CompactUi = false,   // the Library's summary as two slim tiles instead of the cards
     DateTimeOffset? SupportFirstUse = null,   // the first window shown with this field known: an update starts the count like a new install (SupportPopup)
     int SupportAsks = 0,   // times the support popup showed; SupportPopup.MaxAsks once answered
-    DateTimeOffset? SupportAskedAt = null);   // the last time it showed
+    DateTimeOffset? SupportAskedAt = null,   // the last time it showed
+    bool Dx9Dxvk = true);   // NVIDIA on Windows: a DirectX 9 game compiles through DXVK, whose d3d9.dll SCSKiller puts beside its exe (Dx9.DxvkD3D9); off takes SCSKiller's copies out
 
 /// <summary>Merging: a finished warm's dbs go into the game's D3DSCache folder (NVIDIA from 621), its progress in the bytes its checks and inserts read.</summary>
 public enum QueueStage { Waiting, Indexing, Planning, Materializing, Warming, Merging, Paused, Done, Failed, Stopped, Saving, Finishing }
@@ -940,6 +945,10 @@ public interface IScsKiller
     void SetGameCacheCap(string gameId, int? gb);
     /// <summary>Whether "Add all ready" skips the game; adding it by hand still works.</summary>
     void SetGameLeftOutOfAddAll(string gameId, bool on);
+    /// <summary>Hides or shows DXVK's overlay (FPS, the graphics card) in a DirectX 9 game SCSKiller runs on DXVK, from its next start.</summary>
+    void SetGameDxvkOverlayOff(string gameId, bool on);
+    /// <summary>The user's word that DXVK may go into this VAC game, at their own risk; off takes it out again. No other anti-cheat has one.</summary>
+    void SetGameDxvkVac(string gameId, bool on);
     /// <summary>The game page's "Use shared shader hashes": off, nothing is downloaded for the game and its plans leave the downloads out.</summary>
     void SetGameUseShared(string gameId, bool? on);   // null = Settings.UseCommunityDb
     /// <summary>Why the game can't start a before and after recording now, one line; null = it can.</summary>

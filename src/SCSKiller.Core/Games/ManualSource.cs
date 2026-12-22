@@ -247,24 +247,28 @@ public sealed class ManualSource(AppStore store) : IGameSource, ILeavesOut
     /// &lt;Project&gt;\Binaries; REDengine's, above bin\x64), the process that creates the D3D12 device found as for the
     /// stores (<see cref="GameFiles.GameExe"/>, <see cref="GameFiles.FindExe"/>: a launcher stub becomes its Shipping exe), and a name. ArgumentException
     /// with the message to show for a pick that is no 64-bit program, sits at a drive's root, or launches one of several
-    /// exes SCSKiller can't tell apart.</summary>
+    /// exes SCSKiller can't tell apart. On Windows a 32-bit pick in an install without anti-cheat resolves too: to the game's exe
+    /// when it runs DirectX 9 (<see cref="Dx9Game"/>: Deadpool's DP.exe), as the stores' 32-bit games are, and a launcher to
+    /// the exe it starts, 64-bit or DirectX 9.</summary>
     public static ManualEntry Resolve(string picked, bool found = false)
     {
         var pick = Path.GetFullPath(picked);
         var file = Path.GetFileName(pick);
         if (!pick.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) throw new ArgumentException($"{file} isn't a program: pick the game's .exe file.");
         if (!File.Exists(pick)) throw new ArgumentException($"{pick} doesn't exist.");
-        CheckX64(pick, file);
+        var x86 = Is32(pick, file);
         var root = InstallRoot(pick, climb: false);
         // the exe is resolved in the exe's own install root: a climbed one may hold another project's Shipping exe
         var top = found ? root : InstallRoot(pick, climb: true);
         if (Path.GetPathRoot(root) == root) throw new ArgumentException($"{file} is at the root of a drive: SCSKiller needs the game in a folder of its own.");
         // as discovery: no import table is read in an install with anti-cheat
         var clean = GameFiles.DetectAntiCheat(new Game("", "", Store.Manual, top, pick)) == AntiCheat.None;
-        var graphics = clean ? GameFiles.ImportsGraphics(pick) : null;
+        if (x86 && (!OperatingSystem.IsWindows() || !clean)) throw new ArgumentException(ThirtyTwoBit(file));
+        var graphics = clean ? GameFiles.ImportsGraphics(pick, old: x86) : null;
         var exe = graphics == true || GameFiles.IsShipping(pick) ? GameFiles.GameExe(root, pick) : GameFiles.FindExe(root, GameFiles.Rel(root, pick)) ?? pick;
         if (Same(exe, pick) && graphics == false && !GameFiles.IsShipping(pick))   // a launcher FindExe kept: the one exe of the install that loads D3D, if there is one
-            switch (GameFiles.GraphicsExes(root).Where(f => !Same(f, pick) && X64(f)).ToList())   // a 32-bit launcher is never the game
+            // a 32-bit launcher is never the game: a 32-bit exe is one only when it runs DirectX 9
+            switch (GameFiles.GraphicsExes(root, old: x86).Where(f => !Same(f, pick) && (X64(f) || x86 && Dx9Game(f, top))).ToList())
             {
                 case [var one]: exe = one; break;
                 case { Count: > 1 } several:
@@ -272,7 +276,8 @@ public sealed class ManualSource(AppStore store) : IGameSource, ILeavesOut
                         + string.Join(", ", several.Take(4).Select(Path.GetFileName)) + (several.Count > 4 ? "…" : "")
                         + ". Pick the one that opens the game's window.");
             }
-        if (!Same(exe, pick)) CheckX64(exe, Path.GetFileName(exe));   // what is added is the game's exe, not the pick
+        // what is added is the game's exe, not the pick
+        if ((Same(exe, pick) ? x86 : Is32(exe, Path.GetFileName(exe))) && !(clean && Dx9Game(exe, top))) throw new ArgumentException(ThirtyTwoBit(Path.GetFileName(exe)));
         if (found && clean && GameSign(exe) == null) throw new ArgumentException($"nothing in the folder of {Path.GetFileName(exe)} looks like a game");
         return new ManualEntry(exe, top, NameOf(exe, pick, top));
     }
@@ -313,11 +318,28 @@ public sealed class ManualSource(AppStore store) : IGameSource, ILeavesOut
 
     static bool X64(string path)
     {
-        try { CheckX64(path, Path.GetFileName(path)); return true; }
+        try { return !Is32(path, Path.GetFileName(path)); }
         catch (ArgumentException) { return false; }
     }
 
-    static void CheckX64(string path, string file)
+    /// <summary>A 32-bit exe SCSKiller compiles: on Windows, one that runs DirectX 9 (<see cref="Dx9.Dx9Reader.ApiOf"/>, which
+    /// also takes one that runs DirectX 10 or 11 beside it), whose DirectX 9 warm comes in a 32-bit build. Not a launcher:
+    /// one that imports no graphics API beside an exe that does (ApiOf reads the API from that one).</summary>
+    static bool Dx9Game(string exe, string installDir)
+    {
+        if (!OperatingSystem.IsWindows() || Dx9.Dx9Reader.ApiOf(new Game("", "", Store.Manual, installDir, exe)) == null) return false;
+        if (GameFiles.ImportsGraphics(exe, old: true) != false) return true;
+        try { return !GameFiles.EnumerateFiles(Path.GetDirectoryName(exe)!, "*.exe").Any(f => !Same(f, exe) && GameFiles.ImportsGraphics(f, old: true) == true); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
+    }
+
+    static string ThirtyTwoBit(string file) => OperatingSystem.IsWindows()
+        ? $"{file} is a 32-bit program: SCSKiller compiles 64-bit games, and 32-bit ones only when they run DirectX 9 and have no anti-cheat."
+        : $"{file} is a 32-bit program: SCSKiller compiles 64-bit DirectX 12 games.";
+
+    /// <summary>True for a 32-bit (i386) program, false for an x64 one; ArgumentException with the message to show for
+    /// anything else.</summary>
+    static bool Is32(string path, string file)
     {
         PEHeaders h;
         try
@@ -328,10 +350,10 @@ public sealed class ManualSource(AppStore store) : IGameSource, ILeavesOut
         catch (BadImageFormatException) { throw new ArgumentException($"{file} isn't a Windows program."); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw new ArgumentException($"Couldn't read {file}: {e.Message}"); }
         if (h.IsDll || h.PEHeader == null) throw new ArgumentException($"{file} isn't a Windows program.");
+        if (h.CoffHeader.Machine == Machine.I386) return true;
         if (h.CoffHeader.Machine != Machine.Amd64 || h.PEHeader.Magic != PEMagic.PE32Plus)
-            throw new ArgumentException(h.CoffHeader.Machine == Machine.I386
-                ? $"{file} is a 32-bit program: SCSKiller compiles 64-bit DirectX 12 games."
-                : $"{file} isn't an x64 program: SCSKiller compiles 64-bit DirectX 12 games.");
+            throw new ArgumentException($"{file} isn't an x64 program: SCSKiller compiles 64-bit DirectX 12 games.");
+        return false;
     }
 
     /// <summary>The folder suggested as the game's (the user confirms or changes it): Unreal's, holding Engine\ and the project

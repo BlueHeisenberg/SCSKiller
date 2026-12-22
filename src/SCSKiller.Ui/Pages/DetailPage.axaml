@@ -379,6 +379,28 @@
 
             <!-- last compile and recording: side by side, stacked on a narrow window -->
             <c:FlowPanel Spacing="12" MinItemWidth="{DynamicResource TextFit.340}">
+                <Border Classes="Card" Padding="20,18" IsVisible="{Binding HasDxvkCard}">
+                    <StackPanel Spacing="12">
+                        <TextBlock Text="DirectX 9 on DXVK" Classes="Section" />
+                        <StackPanel Spacing="12" IsVisible="{Binding HasDxvkVac}">
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                <TextBlock Text="Use DXVK in this game" Classes="BodyStrong" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                <ToggleSwitch x:Name="DxvkVacSwitch" Grid.Column="1" IsChecked="{Binding DxvkVacOn, Mode=OneWay}" IsEnabled="{Binding CanToggleDxvkVac}"
+                                              IsCheckedChanged="OnDxvkVacToggled" AutomationProperties.Name="Use DXVK in this game" />
+                            </Grid>
+                            <c:InfoBar IsClosable="False" Severity="Warning" Title="This game uses VAC"
+                                       Message="{x:Static m:DetailVm.DxvkVacRisk}" />
+                        </StackPanel>
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" IsVisible="{Binding HasDxvkOverlay}">
+                            <StackPanel Spacing="2">
+                                <TextBlock Text="Hide the FPS and graphics card overlay" Classes="BodyStrong" TextWrapping="Wrap" />
+                                <TextBlock Text="DXVK shows them in a corner of the game. Changes the next time it starts." Classes="Secondary" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="DxvkOverlaySwitch" Grid.Column="1" IsChecked="{Binding DxvkOverlayOffOn, Mode=OneWay}"
+                                          IsCheckedChanged="OnDxvkOverlayToggled" AutomationProperties.Name="Hide the FPS and graphics card overlay" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
                 <Border Classes="Card" Padding="20,18" IsVisible="{Binding HasCompileCard}">
                     <StackPanel Spacing="12">
                         <StackPanel Spacing="4">

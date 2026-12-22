@@ -246,6 +246,17 @@ public sealed class DetailVm(string id) : Bindable
     // AMD's careful compile: a switch in the compile card, off while the game is queued (a running compile keeps its schedule)
     public bool HasCareful => s.Careful != null && CanCompile;
     public bool? CarefulPending { get; set; }
+    // a DirectX 9 game on DXVK: its overlay, and the user's own word on a VAC game
+    public const string DxvkVacRisk = "Compiling puts DXVK's d3d9.dll in its folder. Valve doesn't say that is safe, and a VAC ban is permanent. "
+        + "SCSKiller can't tell whether it will be noticed: the risk is yours. Playing offline or with -insecure is the safest.";
+    public bool HasDxvkCard => s.DxvkOverlayOff != null || HasDxvkVac;
+    public bool HasDxvkOverlay => s.DxvkOverlayOff != null;
+    public bool? DxvkOverlayPending { get; set; }
+    public bool DxvkOverlayOffOn => DxvkOverlayPending ?? s.DxvkOverlayOff == true;
+    public bool HasDxvkVac => s.DxvkVac != null;
+    public bool? DxvkVacPending { get; set; }
+    public bool DxvkVacOn => DxvkVacPending ?? s.DxvkVac == true;
+    public bool CanToggleDxvkVac => DxvkVacPending == null && !Queued;
     public bool LeftOutOn => LeftOutPending ?? s.LeftOutOfAddAll;
     public bool? LeftOutPending { get; set; }
     public bool SharedOn => SharedPending ?? s.SharedHashes;

@@ -327,6 +327,13 @@
                                                Style="{StaticResource Caption}" TextWrapping="Wrap" />
                                 </StackPanel>
                             </CheckBox>
+                            <CheckBox IsChecked="{x:Bind Vm.Dx9Dxvk, Mode=TwoWay}" AutomationProperties.Name="Compile DirectX 9 games through DXVK">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="Compile DirectX 9 games through DXVK" TextWrapping="Wrap" />
+                                    <TextBlock Text="NVIDIA: a DirectX 9 game gets DXVK&apos;s d3d9.dll beside its exe and runs on Vulkan, so its shaders can be compiled ahead. Never in games with anti-cheat or VAC. Off: SCSKiller takes its DXVK out again."
+                                               Style="{StaticResource Caption}" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </CheckBox>
                         </StackPanel>
                     </Border>
                 </Grid>

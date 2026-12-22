@@ -4,6 +4,28 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**New on Windows**
+
+- DirectX 9 games compile on NVIDIA. SCSKiller reads the game's DirectX 9 shaders from its files, packed or compressed
+  ones included, from engines such as Unreal Engine 2, 2.5 (BioShock) and 3, Source, Gamebryo, Unity, XNA, MT
+  Framework and Evolution (The Darkness II). It then switches the game to DXVK (Vulkan) by putting DXVK's d3d9.dll
+  beside its exe, and compiles each shader into NVIDIA's Vulkan shader cache. It never does this in games with
+  anti-cheat, and never replaces a d3d9.dll that is already there, such as a mod's. A game that ships its own
+  DXVK compiles on it as it is. "Compile DirectX 9 games through DXVK" in Settings is on by default. Turning it off
+  takes SCSKiller's DXVK out of the games again, and so does uninstalling SCSKiller. A 32-bit game that runs DirectX 9
+  or a later DirectX, such as Batman: Arkham City (DirectX 11) or BioShock (DirectX 10), compiles its DirectX 9 mode,
+  and its page says to play it with the later DirectX off. Add a game takes a 32-bit DirectX 9 game by its exe too,
+  such as Deadpool. When some of a DirectX 9 game's shader files can't be read, its page says so.
+- DirectX 9: ClusterTruck, Terraria and Garry's Mod compile too. DXVK goes where each of them loads d3d9.dll from, as in
+  other Source games.
+- A DirectX 9 game with VAC compiles only once you turn on "Use DXVK in this game" on its page, which warns of the risk of
+  a ban each time. Games with any other anti-cheat never do.
+- DirectX 9: a Source game's shaders with thousands of combinations compile last, up to about 3 GB: NVIDIA's Vulkan cache
+  loses what is past 4 GB. The rest compile while you play. When a game has more than that, each compile you start asks
+  whether to do that or skip them all.
+- Borderlands 2's 60,000 shaders no longer have to fit in one 32-bit process.
+- A DirectX 9 game's page has "Hide the FPS and graphics card overlay", which DXVK shows in a corner of the game.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**

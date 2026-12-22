@@ -560,10 +560,11 @@ public static partial class GameFiles
         string.Join('|', files.Select(f => new FileInfo(f) is { Exists: true } i ? $"{i.Length}:{i.LastWriteTimeUtc.Ticks}"
             : new DirectoryInfo(f) is { Exists: true } d ? $"d:{d.LastWriteTimeUtc.Ticks}" : "-"));
 
-    /// <summary>The exes near the install root (as <see cref="FindExe"/> looks) that import a graphics API.</summary>
-    internal static IEnumerable<string> GraphicsExes(string installDir) => EnumerateFiles(installDir, "*.exe", Deep)
+    /// <summary>The exes near the install root (as <see cref="FindExe"/> looks) that import a graphics API, with <paramref name="old"/>
+    /// DirectX 9 or 10 too.</summary>
+    internal static IEnumerable<string> GraphicsExes(string installDir, bool old = false) => EnumerateFiles(installDir, "*.exe", Deep)
         .Where(f => !NotTheGame.Any(s => Path.GetRelativePath(installDir, f).Contains(s, StringComparison.OrdinalIgnoreCase)) && !IsEngineFolder(installDir, f) && !InStaging(installDir, f) && !IsHelper(f))
-        .Where(f => ImportsGraphics(f) == true);
+        .Where(f => ImportsGraphics(f, old) == true);
 
     /// <summary><paramref name="path"/> (below <paramref name="dir"/>) is in a Wine prefix, a folder holding
     /// drive_c/windows/system32, whose DLLs are Wine's, not the game's. A prefix that holds <paramref name="exe"/> (dir itself

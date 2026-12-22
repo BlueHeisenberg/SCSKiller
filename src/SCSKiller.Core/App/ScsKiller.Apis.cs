@@ -16,7 +16,7 @@ public sealed partial class ScsKiller
         nameof(GameRecord.WarmKeysFile), nameof(GameRecord.Pending), nameof(GameRecord.PlanPerStage), nameof(GameRecord.PlanMaximumCapped),
         nameof(GameRecord.PlanCacheBudget), nameof(GameRecord.PlanPsoBytes), nameof(GameRecord.PlanD3DSCacheCharged), nameof(GameRecord.WarmedPerStage), nameof(GameRecord.WarmedDelivery), nameof(GameRecord.PlanMiddleware), nameof(GameRecord.PlanCommunity),
         nameof(GameRecord.PlanOfficial), nameof(GameRecord.PlanSteam), nameof(GameRecord.PlanMaps), nameof(GameRecord.PlanEngine),
-        nameof(GameRecord.PlanFiltering), nameof(GameRecord.PlanRayTracing), nameof(GameRecord.PlanCacheCapGB),
+        nameof(GameRecord.PlanFiltering), nameof(GameRecord.PlanRayTracing), nameof(GameRecord.PlanFewCombos), nameof(GameRecord.PlanCacheCapGB),
         nameof(GameRecord.WarmedD3DSCache), nameof(GameRecord.WarmedD3DSCacheBytes), nameof(GameRecord.WarmedD3DSCacheAt), nameof(GameRecord.D3DSCacheDamaged),
         nameof(GameRecord.D3DSCacheStamp), nameof(GameRecord.D3DSCacheStampAt), nameof(GameRecord.D3DSCacheStampFolder), nameof(GameRecord.D3DSCacheLaunch),
         nameof(GameRecord.D3DSCacheLaunchAt), nameof(GameRecord.D3DSCacheFoldKeys), nameof(GameRecord.HitCheck), nameof(GameRecord.HitCheckAt),
@@ -29,7 +29,7 @@ public sealed partial class ScsKiller
         nameof(GameRecord.PsoPerSecond), nameof(GameRecord.PsoPerSecondDriver), nameof(GameRecord.WarmedKeys), nameof(GameRecord.WarmedParts), nameof(GameRecord.MissedTwice), nameof(GameRecord.KeysMissedAt), nameof(GameRecord.GameParts), nameof(GameRecord.WarmedFiles),
         nameof(GameRecord.WarmedFileBytes), nameof(GameRecord.WarmedFileUsed), nameof(GameRecord.WarmedFileIds), nameof(GameRecord.WarmedSteamParcId), nameof(GameRecord.WarmedSteamParcBytes), nameof(GameRecord.WarmedVulkanDevices), nameof(GameRecord.WarmedExeName),
         nameof(GameRecord.WarmedAftermath), nameof(GameRecord.AftermathRetry), nameof(GameRecord.AftermathPlainHits), nameof(GameRecord.AftermathLost),
-        nameof(GameRecord.WarmedAgsApp), nameof(GameRecord.WarmedRayTracing), nameof(GameRecord.WarmedCareful), nameof(GameRecord.FirstLaunch),
+        nameof(GameRecord.WarmedAgsApp), nameof(GameRecord.WarmedRayTracing), nameof(GameRecord.WarmedFewCombos), nameof(GameRecord.WarmedCareful), nameof(GameRecord.FirstLaunch),
         nameof(GameRecord.UnreachedWarm), nameof(GameRecord.UnreachedRecheckedAt), nameof(GameRecord.UnreachedLifted), nameof(GameRecord.CompileFailedBuild), nameof(GameRecord.CompileFailedWhy),
     ];
 
