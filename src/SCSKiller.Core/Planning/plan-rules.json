@@ -953,7 +953,8 @@
         "xbox:Microsoft.Avowed_8wekyb3d8bbwe": {"version": 536, "features": 8, "apis": 3, "dumpFlags": 1},
         "xbox:Microsoft.Fairlightbasegame_8wekyb3d8bbwe": {"version": 539, "features": 8, "apis": 3, "dumpFlags": 1},
         "steam:3010850": {"version": 539, "features": 8, "apis": 3, "dumpFlags": 1},
-        "steam:4078430": {"version": 535, "features": 10, "apis": 3, "dumpFlags": 1}
+        "steam:4078430": {"version": 535, "features": 10, "apis": 3, "dumpFlags": 1},
+        "exe:borderlands4.exe": {"version": 538, "features": 10, "apis": 1, "dumpFlags": 0}
       }
     }
   ]

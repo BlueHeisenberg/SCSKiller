@@ -80,7 +80,7 @@ public static class NvAftermath
     public static (AftermathInit? Init, bool Inferred) Resolve(Game g, EngineInfo? e, LogFacts facts, string? dll, bool shared = false)
     {
         if (dll == null) return (null, false);
-        var init = facts.Without ? null : facts.Init ?? Rule(g.Id);
+        var init = facts.Without ? null : facts.Init ?? Rule(g);
         // a config guess needs the DLL's own API version: an old one (1.x) has no crash dumps call to make
         var inferred = init == null && (Inferred(e, facts) || (ConfigGuess(e, facts) || Shared(e, facts, shared)) && ApiVersion(dll) != null);
         if (inferred) init = new AftermathInit(0x217, facts.Features ?? 0xa, 3, 1);
@@ -111,7 +111,7 @@ public static class NvAftermath
     {
         { Without: true } => false,
         { Init: { } init } => init.ChangesKey,
-        var f => Rule(g.Id) is { } rule ? rule.ChangesKey : Inferred(e, f) || ConfigGuess(e, f) || Shared(e, f, shared),
+        var f => Rule(g) is { } rule ? rule.ChangesKey : Inferred(e, f) || ConfigGuess(e, f) || Shared(e, f, shared),
     };
 
     /// <summary>The 'N' record a recording carries <paramref name="f"/> in (<see cref="Planning.HashOnly.AftermathTarget"/>): all
@@ -137,11 +137,15 @@ public static class NvAftermath
 
     /// <param name="e">an Unreal config turning Aftermath off (<see cref="EngineInfo.AftermathOff"/>) rules the retry out</param>
     public static AftermathInit? Retry(Game g, EngineInfo? e, LogFacts facts, string? dll) =>
-        dll == null || Rule(g.Id) != null || e is { AftermathOff: true } || facts is not { Without: false, Init: null, Loaded: true } ? null
+        dll == null || Rule(g) != null || e is { AftermathOff: true } || facts is not { Without: false, Init: null, Loaded: true } ? null
             : new AftermathInit(ApiVersion(dll) ?? 0x217, facts.Features ?? 0xa, 3, 1);
 
-    public static AftermathInit? Rule(string gameId) =>
-        Planning.RulesFile.Current.Rules.Select(r => r.Aftermath?.GetValueOrDefault(gameId)).OfType<AftermathInit>().FirstOrDefault();
+    /// <summary>The plan rules' entry for the game: by its id, else by its exe's name (<see cref="Planning.RulesFile.ExeKey"/>).</summary>
+    public static AftermathInit? Rule(Game g)
+    {
+        var rules = Planning.RulesFile.Current.Rules;
+        return new[] { g.Id, Planning.RulesFile.ExeKey(g) }.SelectMany(k => rules.Select(r => r.Aftermath?.GetValueOrDefault(k))).OfType<AftermathInit>().FirstOrDefault();
+    }
 
     /// <summary>GFSDK_Aftermath_Version_API of a DLL: 0x200 + the minor of its file version 2.x (measured: 2.23 takes 0x217, 2.27 0x21b).</summary>
     public static uint? ApiVersion(string dll)
