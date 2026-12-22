@@ -4,6 +4,10 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Added**
+
+- With NVIDIA, Resident Evil 4 compiles without a recording, each pipeline as its files list it.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**

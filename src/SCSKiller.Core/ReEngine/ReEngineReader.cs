@@ -269,16 +269,16 @@ public sealed class ReEngineReader(string dataDir, Func<string, byte[]?>? downlo
     }
 
     /// <summary>A master material's pipelines ("SDF\0" version 4, PRAGMATA's, and 5, RE Village's: every recorded pipeline is one
-    /// of them): after a header (u32 magic, u16 version, u16 n; 32 bytes in version 4, 24 in 5) come 4n entries (272 bytes in
-    /// version 4, 264 in 5), each starting with the file offsets (u64) of its VS, the VS again, HS or MS, DS or AS, GS, PS and
-    /// CS containers, 0 for none. Each entry naming any is one pipeline, as container offsets. Null when the file isn't laid
-    /// out so: a slot that isn't 0 or a container's offset.</summary>
+    /// of them; 3, Resident Evil 4's): after a header (u32 magic, u16 version, u16 n; 32 bytes in version 4, 24 in 3 and 5) come
+    /// 4n entries, 3n in version 3 (272 bytes in version 4, 264 in 3 and 5), each starting with the file offsets (u64) of its
+    /// VS, the VS again, HS or MS, DS or AS, GS, PS and CS containers, 0 for none. Each entry naming any is one pipeline, as
+    /// container offsets. Null when the file isn't laid out so: a slot that isn't 0 or a container's offset.</summary>
     internal static List<List<long>>? Pipelines(byte[] data, IReadOnlySet<long> containers)
     {
         if (data.Length < 32 || BinaryPrimitives.ReadUInt32LittleEndian(data) != 0x00464453) return null;
-        var (header, entry) = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(4)) switch { 4 => (32, 272), 5 => (24, 264), _ => (0, 0) };
+        var (header, entry, tables) = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(4)) switch { 3 => (24, 264, 3), 4 => (32, 272, 4), 5 => (24, 264, 4), _ => (0, 0, 0) };
         if (header == 0) return null;
-        var n = 4L * BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(6));
+        var n = (long)tables * BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(6));
         if (header + n * entry > data.Length) return null;
         var pipes = new List<List<long>>();
         for (var i = 0; i < n; i++)
