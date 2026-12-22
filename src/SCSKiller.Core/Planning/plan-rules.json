@@ -138,6 +138,24 @@
       }
     },
     {
+      "id": "ue-tfd",
+      "requires": ["rs.stock.v1"],
+      "match": {"family": "Unreal", "from": "5.2", "to": "5.2", "fork": "GAME_TheFirstDescendant"},
+      "rootSignature": {
+        "stock": {
+          "stages": ["PS", "VS", "GS", "MS", "AS"],
+          "maxSrvs": 64,
+          "maxSamplers": 32,
+          "uavStages": ["PS", "CS"],
+          "tablesWhenUsed": true,
+          "ags": true,
+          "diagnostic": true,
+          "heapFlags": true
+        },
+        "staticSamplers": {"register": 0, "space": 1000}
+      }
+    },
+    {
       "id": "ue-5.4",
       "requires": ["rs.stock.v1"],
       "match": {"family": "Unreal", "from": "5.4", "to": "5.4"},

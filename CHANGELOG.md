@@ -4,6 +4,11 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Windows: The First Descendant's graphics shaders compile with the sampler tables of 32 its engine uses. They were
+  compiled with 16, so the game compiled most of them again. Compile it again.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**
