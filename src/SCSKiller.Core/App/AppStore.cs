@@ -86,6 +86,7 @@ public sealed class GameRecord
     public string? ResumeAgs { get; set; }                   // ...registering this AGS app name ("" = none; another name's cache lacks them); null = an earlier build's
     public string? ResumeDelivery { get; set; }              // ...leaving out what this Advanced Shader Delivery served (D3DSCache.Delivery.Stamp); null = none
     public bool ResumeAftermath { get; set; }                // ...starting NVIDIA Aftermath as the game does (its shader debug info is another key)
+    public bool ResumeXess { get; set; }                     // ...starting XeSS as the game does (another key too)
     public bool ResumeLeftOut { get; set; }                  // ...leaving out what earlier warms compiled (CompiledItems): its item numbers count in that set
     public bool ResumeUnnamed { get; set; }                  // ...a process of its segments died and was retried (WarmResult.DiedUnnamed): only the last segment goes on record
     public Dictionary<string, string>? ResumeFileIds { get; set; }   // ...and where the driver's files decide it, the file id of each it wrote to (null: not known, only the last segment goes on record)
@@ -186,6 +187,7 @@ public sealed class GameRecord
     public DateTimeOffset? LaunchedExeSeenAt { get; set; }  // when LaunchedExeName was seen: a later sighting replaces it
     public string? WarmedExeName { get; set; }              // the name the last complete warm staged; null = the install's file name
     public bool WarmedAftermath { get; set; }               // NVIDIA: the last complete warm started Aftermath as the game does (NvAftermath.Of)
+    public bool WarmedXess { get; set; }                    // NVIDIA: the last complete warm started XeSS as the game does (NvXess.DllFor)
     public string? AftermathRetry { get; set; }             // NVIDIA: "<driver id>|<exe>" of the last complete warm that tried Aftermath after a miss (NvAftermath.Retry): once per driver and exe, a guessed one (0xa) "<build>|<exe>": once per build
     public long? AftermathPlainHits { get; set; }           // ...a guessed one: the hits of the plain compile's first launch, which its own first launch must beat; null once judged
     public bool AftermathLost { get; set; }                 // ...it didn't: the next compile is plain (until a complete one)
@@ -281,7 +283,7 @@ public sealed record D3DSCacheFill(string Exe, DateTimeOffset At);
 
 /// <summary>What stopped or failed compiles' created PSOs (<see cref="ScsKiller.StoppedFile"/>) went into: the driver (ScsKiller.DriverId),
 /// the game's shaders (ShaderIndex.ContentHash), and the staged exe name, layer (ReShadeInstall.Fingerprint) and AGS app ("" = none),
-/// each in the cache's key. Only compiles without NVIDIA Aftermath or Advanced Shader Delivery keep one. <paramref name="Bytes"/>:
+/// each in the cache's key. Only compiles without NVIDIA Aftermath, XeSS or Advanced Shader Delivery keep one. <paramref name="Bytes"/>:
 /// the game's D3DSCache dbs' lengths at <paramref name="At"/>, when a fold put every staged db in (<paramref name="Folded"/>);
 /// before the last stop's fold, the earlier fold's, which that fold checks before it takes the new ones.</summary>
 public sealed record StoppedCreated(string Driver, string Index, string Exe, string? Layer, string Ags,

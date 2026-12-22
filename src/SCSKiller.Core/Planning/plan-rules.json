@@ -955,6 +955,15 @@
         "steam:3010850": {"version": 539, "features": 8, "apis": 3, "dumpFlags": 1},
         "steam:4078430": {"version": 535, "features": 10, "apis": 3, "dumpFlags": 1}
       }
+    },
+    {
+      "id": "nv-xess",
+      "requires": ["nv.aftermath.v1", "nv.xess.v1"],
+      "match": {"family": "Any"},
+      "aftermath": {
+        "exe:beastofreincarnation-win64-shipping.exe": {"version": 530, "features": 10, "apis": 1, "dumpFlags": 0}
+      },
+      "xess": ["exe:beastofreincarnation-win64-shipping.exe"]
     }
   ]
 }

@@ -425,6 +425,12 @@ compiles.
   apply. The first launch after a warm is judged, and enough of the warm's pipelines still compiling cold mark the game
   (`GameRecord.UnreachedWarm`, "the compile didn't help this game on NVIDIA") until a later warm completes.
   `Unsupported` and partly compiled come first.
+- **XeSS:** in some games, starting XeSS on the device puts every pipeline created after it under another key, with the same
+  compiled code. The warm starts it through the game's own `libxess.dll` (`--xess`, `NvXess`), only for the games of the
+  plan rules' `xess` (`nv.xess.v1`): shipping it doesn't tell (Gears of War: E-Day matches without it). Beast of
+  Reincarnation needs it and Aftermath's shader debug info together: with either missing, no key matches. A process that
+  dies starting them runs again without XeSS, then without Aftermath (`WarmResult.XessDropped`). A warm that didn't start
+  it while the next one would is Stale (`GameRecord.WarmedXess`).
 - The D3D12 runtime version isn't in the key. The warm runs on the game's Agility SDK when it ships one (`--d3d12`).
 - RayQuery compute PSOs are never full hits (`SessionLog.RayQueryFloorMs`).
 

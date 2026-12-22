@@ -115,6 +115,8 @@ public sealed class Warmer(IGpuVendorBackend vendor, string? warmExe = null) : I
 
     /// <summary>How the game starts NVIDIA Aftermath (<see cref="NvAftermath.Of"/>); null or returning null: the warm doesn't.</summary>
     public Func<Game, AftermathInit?>? Aftermath { get; set; }
+    /// <summary>The game's XeSS DLL, which the warm starts as the game does (<see cref="NvXess.DllFor"/>); null or returning null: the warm doesn't.</summary>
+    public Func<Game, string?>? Xess { get; set; }
 
     /// <summary>A folder holding a copy of the game's layer (ReShade's dll, its ini, the add-ons), staged next to the warm's
     /// exe (scskiller_warm --layer) so the layer changes the warm's pipelines as it changes the game's; null or returning
@@ -192,6 +194,7 @@ public sealed class Warmer(IGpuVendorBackend vendor, string? warmExe = null) : I
             if (DxvkDll(own, game.ExePath, options.CacheEnv != null) is { } d3d11) (ags, env) = ([.. ags, "--d3d11", host.WarmPath(d3d11)], VulkanEnv(Environment, options.CacheEnv));
             if (own == GpuVendor.Nvidia && Aftermath?.Invoke(game) is { } am)
                 ags = [.. ags, .. AftermathArgs(own, am, NvAftermath.DllFor(game) is { } amDll ? host.WarmPath(amDll) : null)];
+            if (own == GpuVendor.Nvidia && Xess?.Invoke(game) is { } xess) ags = [.. ags, "--xess", host.WarmPath(xess)];
             // read here: a packaged (Xbox) child doesn't get this process's environment
             if (options.D3DSCacheNoFlush && System.Environment.GetEnvironmentVariable("SCSKILLER_WARM_NO_FLUSH_HOOK") is { Length: > 0 })
                 Log?.Report($"{game.Name}: D3DSCache flushes stay on, so the compile runs at normal speed: turned off (SCSKILLER_WARM_NO_FLUSH_HOOK)");
@@ -477,7 +480,8 @@ sealed class FullRun(WarmResult result) : IWarmRun
 /// with the crash keys found so far; Done and StartAt then count the whole warm's items
 /// (<see cref="WarmPasses.Overall"/>), so a stopped careful warm resumes in its pass. A process started with --aftermath that
 /// fails or dies before its first item (the game's Aftermath may fault or hang there) is run again without it, once, from the
-/// warm's first item (<see cref="WarmResult.AftermathDropped"/>).</summary>
+/// warm's first item (<see cref="WarmResult.AftermathDropped"/>). So is one started with --xess, first without that
+/// (<see cref="WarmResult.XessDropped"/>).</summary>
 sealed class WarmRun : IWarmRun
 {
     static readonly TimeSpan CacheSampleInterval = TimeSpan.FromSeconds(5), ReportEvery = TimeSpan.FromMilliseconds(250), OutputHeldAfter = TimeSpan.FromSeconds(30);
@@ -628,6 +632,7 @@ sealed class WarmRun : IWarmRun
             bool betweenPasses = false;   // stopped after a pass ended: the next one resumes from its first item
             bool resumable = false;       // gave up at a clean point: the driver's recoveries, or the host's halt
             bool dropped = false;         // run again without --aftermath
+            bool xessDropped = false;     // run again without --xess
             string? full = null;          // the host's halt for want of room: what ran is the compile
             string? stage = null;         // the last process's staging folder (its stage event)
             for (var n = 1; ; n++)
@@ -703,14 +708,16 @@ sealed class WarmRun : IWarmRun
                     }
                     continue;
                 }
-                var am = Array.IndexOf(extra ?? [], "--aftermath");
-                if (am >= 0 && !_stopping && _ended == null && (error != null || done is { Event: "retry", Reason: "died", Isolate: null, Skip: null }) && (last?.Done ?? from) <= from)
+                // XeSS starts after Aftermath, so it is left out first
+                var (xess, am) = (Array.IndexOf(extra ?? [], "--xess"), Array.IndexOf(extra ?? [], "--aftermath"));
+                if ((xess >= 0 || am >= 0) && !_stopping && _ended == null && (error != null || done is { Event: "retry", Reason: "died", Isolate: null, Skip: null }) && (last?.Done ?? from) <= from)
                 {
-                    log?.Report($"{game.Name}: the compile stopped while starting NVIDIA Aftermath ({error ?? "the warm process died"}): compiling without it");
+                    log?.Report($"{game.Name}: the compile stopped while starting {(xess >= 0 ? "XeSS" : "NVIDIA Aftermath")} ({error ?? "the warm process died"}): compiling without it");
                     lock (_lock)
                     {
-                        (extra, dropped, error) = ([.. extra![..am], .. extra[(am + 4)..]], true, null);   // AftermathArgs: the option, its DLL, --aftermath-init, its values
-                        // what ran before filled the Aftermath key only: the plain key starts from the first item
+                        if (xess >= 0) (extra, xessDropped, error) = ([.. extra![..xess], .. extra[(xess + 2)..]], true, null);
+                        else (extra, dropped, error) = ([.. extra![..am], .. extra[(am + 4)..]], true, null);   // AftermathArgs: the option, its DLL, --aftermath-init, its values
+                        // what ran before filled the key with it only: the key without it starts from the first item
                         (pass, n, carried, carriedSkips, carriedKnown, lastCarried, removals, knownSkips, note, created, passed, passedOver, crashers) = (0, 0, 0, 0, 0, false, 0, 0, null, false, 0, 0, 0);
                         skip.Clear();
                         _p = Launch(0, 0, skip, []);
@@ -844,7 +851,7 @@ sealed class WarmRun : IWarmRun
             return new WarmResult(outcome, Whole(reached), passes?.Total ?? total, failed, clock.Elapsed, growth,
                 Path.Combine(stage ?? Path.Combine(workDir, "stage"), "scskiller.log"), outcome == WarmOutcome.Failed ? _host.Explain(error) : null,
                 Crashed: crashed.Count > 0 ? crashed : null, DriverSkipped: skips, Resumable: resumable && outcome == WarmOutcome.Failed,
-                AftermathDropped: dropped, CacheKeysAdded: added.Count > 0 ? added : null, Full: outcome == WarmOutcome.Completed ? full : null,
+                AftermathDropped: dropped, XessDropped: xessDropped, CacheKeysAdded: added.Count > 0 ? added : null, Full: outcome == WarmOutcome.Completed ? full : null,
                 Invalid: last?.Invalid ?? 0, Unsupported: last?.Unsupported ?? 0, D3DSCacheNoFlush: done is { Event: "done", NoFlush: true }, Cached: cached,
                 Known: Math.Min(known, skips), Culprits: culprits.Count > 0 ? culprits : null, Unnamed: unnamed || _ended != null || unclean, Unclean: (unclean && _ended == null || _ended == Warmer.StalledError) && !_stopping, DiedAt: diedAt, DiedUnnamed: unnamed,   // each Linux Vulkan process replays the whole archive: the last one's count is the run's
                 Stderr: outcome == WarmOutcome.Failed && !stderr.IsEmpty ? [.. stderr.TakeLast(20)] : null);

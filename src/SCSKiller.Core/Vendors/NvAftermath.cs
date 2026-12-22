@@ -26,16 +26,18 @@ public static class NvAftermath
     /// <summary>The game's Aftermath DLL: next to its exe, else anywhere in the install (<see cref="Find"/>; Unreal loads it
     /// from Engine\Binaries\ThirdParty\NVIDIA\NVaftermath, some games from a folder below it). Null when none. Kept per exe
     /// while its size and write time stay and the DLL found is still there.</summary>
-    public static string? DllFor(Game g)
+    /// <param name="name">another library the game starts from its install (<see cref="NvXess.DllName"/>)</param>
+    public static string? DllFor(Game g, string name = DllName)
     {
         try
         {
             var exe = new FileInfo(g.ExePath);
             var stamp = $"{g.InstallDir}|{(exe.Exists ? $"{exe.Length}:{exe.LastWriteTimeUtc.Ticks}" : "-")}";
-            if (Dlls.TryGetValue(g.ExePath, out var c) && c.Stamp == stamp && (c.Dll == null || File.Exists(c.Dll))) return c.Dll;
-            var beside = Path.Combine(Path.GetDirectoryName(g.ExePath)!, DllName);
-            var dll = File.Exists(beside) ? beside : Find(g.InstallDir);
-            Dlls[g.ExePath] = (stamp, dll);
+            var key = $"{g.ExePath}|{name}";
+            if (Dlls.TryGetValue(key, out var c) && c.Stamp == stamp && (c.Dll == null || File.Exists(c.Dll))) return c.Dll;
+            var beside = Path.Combine(Path.GetDirectoryName(g.ExePath)!, name);
+            var dll = File.Exists(beside) ? beside : Find(g.InstallDir, name);
+            Dlls[key] = (stamp, dll);
             return dll;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
@@ -50,9 +52,9 @@ public static class NvAftermath
     /// <summary>A walk stops after this many files and folders.</summary>
     internal const int MaxEntries = 200_000;
 
-    /// <summary><see cref="DllName"/> (the x64 build: the warm loads it) under <paramref name="dir"/>, the fewest folders
+    /// <summary><paramref name="name"/> (the x64 build: the warm loads it) under <paramref name="dir"/>, the fewest folders
     /// down; null when none within <see cref="MaxEntries"/>.</summary>
-    internal static string? Find(string dir)
+    internal static string? Find(string dir, string name = DllName)
     {
         if (!Directory.Exists(dir)) return null;
         var entries = 0;
@@ -60,7 +62,7 @@ public static class NvAftermath
         foreach (var path in new FileSystemEnumerable<string?>(dir, (ref FileSystemEntry e) => entries > MaxEntries ? null : e.ToFullPath(), Search)
                  {
                      ShouldIncludePredicate = (ref FileSystemEntry e) => ++entries > MaxEntries
-                         || !e.IsDirectory && (e.Attributes & FileAttributes.ReparsePoint) == 0 && e.FileName.Equals(DllName, StringComparison.OrdinalIgnoreCase),
+                         || !e.IsDirectory && (e.Attributes & FileAttributes.ReparsePoint) == 0 && e.FileName.Equals(name, StringComparison.OrdinalIgnoreCase),
                      ShouldRecursePredicate = (ref FileSystemEntry e) => (e.Attributes & FileAttributes.ReparsePoint) == 0,
                  })
             return path;
@@ -80,7 +82,7 @@ public static class NvAftermath
     public static (AftermathInit? Init, bool Inferred) Resolve(Game g, EngineInfo? e, LogFacts facts, string? dll, bool shared = false)
     {
         if (dll == null) return (null, false);
-        var init = facts.Without ? null : facts.Init ?? Rule(g.Id);
+        var init = facts.Without ? null : facts.Init ?? Rule(g);
         // a config guess needs the DLL's own API version: an old one (1.x) has no crash dumps call to make
         var inferred = init == null && (Inferred(e, facts) || (ConfigGuess(e, facts) || Shared(e, facts, shared)) && ApiVersion(dll) != null);
         if (inferred) init = new AftermathInit(0x217, facts.Features ?? 0xa, 3, 1);
@@ -111,7 +113,7 @@ public static class NvAftermath
     {
         { Without: true } => false,
         { Init: { } init } => init.ChangesKey,
-        var f => Rule(g.Id) is { } rule ? rule.ChangesKey : Inferred(e, f) || ConfigGuess(e, f) || Shared(e, f, shared),
+        var f => Rule(g) is { } rule ? rule.ChangesKey : Inferred(e, f) || ConfigGuess(e, f) || Shared(e, f, shared),
     };
 
     /// <summary>The 'N' record a recording carries <paramref name="f"/> in (<see cref="Planning.HashOnly.AftermathTarget"/>): all
@@ -137,11 +139,15 @@ public static class NvAftermath
 
     /// <param name="e">an Unreal config turning Aftermath off (<see cref="EngineInfo.AftermathOff"/>) rules the retry out</param>
     public static AftermathInit? Retry(Game g, EngineInfo? e, LogFacts facts, string? dll) =>
-        dll == null || Rule(g.Id) != null || e is { AftermathOff: true } || facts is not { Without: false, Init: null, Loaded: true } ? null
+        dll == null || Rule(g) != null || e is { AftermathOff: true } || facts is not { Without: false, Init: null, Loaded: true } ? null
             : new AftermathInit(ApiVersion(dll) ?? 0x217, facts.Features ?? 0xa, 3, 1);
 
-    public static AftermathInit? Rule(string gameId) =>
-        Planning.RulesFile.Current.Rules.Select(r => r.Aftermath?.GetValueOrDefault(gameId)).OfType<AftermathInit>().FirstOrDefault();
+    /// <summary>The plan rules' entry for the game: by its id, else by its exe's name (<see cref="Planning.RulesFile.ExeKey"/>).</summary>
+    public static AftermathInit? Rule(Game g)
+    {
+        var rules = Planning.RulesFile.Current.Rules;
+        return new[] { g.Id, Planning.RulesFile.ExeKey(g) }.SelectMany(k => rules.Select(r => r.Aftermath?.GetValueOrDefault(k))).OfType<AftermathInit>().FirstOrDefault();
+    }
 
     /// <summary>GFSDK_Aftermath_Version_API of a DLL: 0x200 + the minor of its file version 2.x (measured: 2.23 takes 0x217, 2.27 0x21b).</summary>
     public static uint? ApiVersion(string dll)

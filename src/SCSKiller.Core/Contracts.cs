@@ -363,7 +363,7 @@ public enum WarmOutcome { Completed, Stopped, Failed }
 /// <param name="Culprits">record keys of the items this compile skipped for hanging or faulting the driver (or its process
 /// dying on them alone), not what builds on them; null = none</param>
 public sealed record WarmResult(WarmOutcome Outcome, long Done, long Total, long Failed, TimeSpan Elapsed, long CacheGrowthBytes, string LogPath, string? Error,
-    long Skipped = 0, IReadOnlyCollection<string>? Crashed = null, long DriverSkipped = 0, bool Resumable = false, bool AftermathDropped = false,
+    long Skipped = 0, IReadOnlyCollection<string>? Crashed = null, long DriverSkipped = 0, bool Resumable = false, bool AftermathDropped = false, bool XessDropped = false,
     IReadOnlyCollection<string>? CacheKeysAdded = null,   // cache keys of files Core added during the run, no warm process having had them open (NVIDIA on Linux: GlCacheNoDict)
     string? Full = null, long Invalid = 0, long Unsupported = 0,
     bool D3DSCacheNoFlush = false,   // the warm's last process skipped d3dscache.dll's flushes (WarmOptions.D3DSCacheNoFlush and its hook went in)

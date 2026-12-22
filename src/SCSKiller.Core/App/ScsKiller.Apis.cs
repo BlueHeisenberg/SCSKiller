@@ -28,7 +28,7 @@ public sealed partial class ScsKiller
         nameof(GameRecord.WarmedGameVersion), nameof(GameRecord.WarmedLayer), nameof(GameRecord.WarmedIndexStamp), nameof(GameRecord.BytesPerPso),
         nameof(GameRecord.PsoPerSecond), nameof(GameRecord.PsoPerSecondDriver), nameof(GameRecord.WarmedKeys), nameof(GameRecord.WarmedParts), nameof(GameRecord.MissedTwice), nameof(GameRecord.KeysMissedAt), nameof(GameRecord.GameParts), nameof(GameRecord.WarmedFiles),
         nameof(GameRecord.WarmedFileBytes), nameof(GameRecord.WarmedFileUsed), nameof(GameRecord.WarmedFileIds), nameof(GameRecord.WarmedSteamParcId), nameof(GameRecord.WarmedSteamParcBytes), nameof(GameRecord.WarmedVulkanDevices), nameof(GameRecord.WarmedExeName),
-        nameof(GameRecord.WarmedAftermath), nameof(GameRecord.AftermathRetry), nameof(GameRecord.AftermathPlainHits), nameof(GameRecord.AftermathLost),
+        nameof(GameRecord.WarmedAftermath), nameof(GameRecord.AftermathRetry), nameof(GameRecord.AftermathPlainHits), nameof(GameRecord.AftermathLost), nameof(GameRecord.WarmedXess),
         nameof(GameRecord.WarmedAgsApp), nameof(GameRecord.WarmedRayTracing), nameof(GameRecord.WarmedCareful), nameof(GameRecord.FirstLaunch),
         nameof(GameRecord.UnreachedWarm), nameof(GameRecord.UnreachedRecheckedAt), nameof(GameRecord.UnreachedLifted), nameof(GameRecord.CompileFailedBuild), nameof(GameRecord.CompileFailedWhy),
     ];

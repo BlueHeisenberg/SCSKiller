@@ -1834,7 +1834,7 @@ public sealed partial class ScsKiller : IScsKiller
         // a warm that will start NVIDIA Aftermath as the game does isn't judged by one that didn't
         var aftermathRetry = nvidia && !rec.WarmedAftermath && AftermathOf(g, rec, engine).Retry;
         // a verdict on one driver's cache says nothing about the next one's: a new driver recompiles as any game does
-        var unreached = IsUnreached(rec) && nvidia && !driverStale && !partlyCompiled && !AftermathChanged(g, rec, engine) && !aftermathRetry;
+        var unreached = IsUnreached(rec) && nvidia && !driverStale && !partlyCompiled && !AftermathChanged(g, rec, engine) && !XessChanged(g, rec) && !aftermathRetry;
         var trimmed = rec.WarmedAt != null ? Trimmed(g.Id, rec) : null;
         abandoned.ThrowIfCancellationRequested();
         // once per change: a driver that evicts at its cap (AMD) logs nothing itself
@@ -3243,6 +3243,7 @@ public sealed partial class ScsKiller : IScsKiller
         : r.AgsMissed && r.WarmedAgsApp != null ? AgsMissedReason(r)
         : r.WarmedAt != null && AgsFor(g, r, recover: true)?.App is { } ags && ags != r.WarmedAgsApp ? MissesGameReason
         : AftermathChanged(g, r, e) ? (r.WarmedAftermath ? (r.AftermathLost ? AftermathLostReason : "the last compile started NVIDIA Aftermath, the game no longer does") : AftermathOf(g, r, e).Retry ? AftermathRetryReason : AftermathReason)
+        : XessChanged(g, r) ? (r.WarmedXess ? "the last compile started XeSS, the next one doesn't" : XessReason)
         : LayerNow(g) is var layer && (layer == null ? r.WarmedLayer != null : !layer.Matches(r.WarmedLayer)) ? (layer == null ? "the HDR mod the last compile ran through is gone" : r.WarmedLayer == null ? NotThroughLayerReason : "the HDR mod changed since the compile")
         : r.WarmedExeName is { } other && !other.Equals(Path.GetFileName(g.ExePath), StringComparison.OrdinalIgnoreCase)
             ? $"the last compile filled the cache of {other}, but the game runs {Path.GetFileName(g.ExePath)}"
@@ -7024,6 +7025,14 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>The next warm would start Aftermath and the last complete one didn't, or the other way round.</summary>
     bool AftermathChanged(Game g, GameRecord r, EngineInfo? e) => r.WarmedAt != null && (Aftermath(g, r, e) != null) != r.WarmedAftermath;
 
+    /// <summary>NVIDIA on Windows (Proton isn't measured): the game's XeSS DLL when the next warm starts it (<see cref="NvXess.DllFor"/>);
+    /// null otherwise.</summary>
+    string? XessOf(Game g) => OwnDriver == GpuVendor.Nvidia && OperatingSystem.IsWindows() ? NvXess.DllFor(g) : null;
+
+    /// <summary>The next warm would start XeSS and the last complete one didn't, or the other way round.</summary>
+    bool XessChanged(Game g, GameRecord r) => r.WarmedAt != null && (XessOf(g) != null) != r.WarmedXess;
+
+    internal const string XessReason = "the game starts XeSS, which changes the driver's cache key, the last compile didn't";
     internal const string AftermathReason = "the game starts NVIDIA Aftermath with shader debug info, the last compile didn't";
     public const string AftermathRetryReason = "the next compile starts NVIDIA Aftermath as the game does";
     public const string AftermathLostReason = "NVIDIA Aftermath didn't help the last compile, the next one runs without it";
@@ -12075,6 +12084,7 @@ public sealed partial class ScsKiller : IScsKiller
             if (_planner is Planner planner) (planner.Log, planner.GenInMemory) = (Log, !_genMemoryRefused && (OperatingSystem.IsWindows() || OperatingSystem.IsLinux()) && !rtOnly && game.Store != SCSKiller.Core.Store.Xbox && !GameFiles.Is32Bit(game.ExePath));   // its middleware-pack line
             AgsRegistration? agsUsed = null;
             AftermathInit? aftermathUsed = null;
+            string? xessUsed = null;
             var (aftermathRetry, aftermathGuess) = (false, false);
             (Plan Plan, byte[]? Hold, long AmdLeftOut)? statics = null;   // once a compile: its pass 1 runs GPU processes
             Task<int> Materialize() => Lowered(Threads(), Low(), () =>
@@ -12123,7 +12133,7 @@ public sealed partial class ScsKiller : IScsKiller
             if (toppedUp != null && (FullReplayReason(game, rec, engine, Snapshot(), compiling: true) != null || CompiledItems.Load(compiledFile) == null || ColdAgain(id, rec) == null))
                 await Materialize();   // what it left out can't stay out after all
             (string Dir, string Fingerprint, string WriteTime)? layer = null;   // a copy of the game's ReShade layer, made as each warm process starts
-            if (_warmer is Warmer warmer) (warmer.Log, warmer.Ags, warmer.Layer, warmer.Aftermath) = (Log, g => agsUsed = AgsFor(g, rec, recover: true), (_, _) => layer?.Dir, g => { (aftermathUsed, aftermathRetry) = AftermathOf(g, rec, engine); aftermathGuess = aftermathRetry && AftermathGuess(g, rec, engine); return aftermathUsed; });
+            if (_warmer is Warmer warmer) (warmer.Log, warmer.Ags, warmer.Layer, warmer.Xess, warmer.Aftermath) = (Log, g => agsUsed = AgsFor(g, rec, recover: true), (_, _) => layer?.Dir, g => xessUsed = XessOf(g), g => { (aftermathUsed, aftermathRetry) = AftermathOf(g, rec, engine); aftermathGuess = aftermathRetry && AftermathGuess(g, rec, engine); return aftermathUsed; });
             // the plan's own too: a synthesized compute stream has the record key of the game's create (UE 5.6, NVIDIA)
             if (toppedUp != null) toppedUp.WriteRayQueryKeys(RayQueryKeysPath(id));
             else SessionLog.WriteRayQueryKeys([Path.Combine(work, "scskiller.db"), Path.Combine(work, "scskiller_gen.db")], RayQueryKeysPath(id), GenRam.Blobs(work));
@@ -12335,7 +12345,14 @@ public sealed partial class ScsKiller : IScsKiller
                     (rec.ResumeAt, rec.ResumeItems, rec.ResumeSeconds, rec.ResumeFailed) = (0, 0, 0, 0);
                     Store.SaveGame(id, rec);
                 }
-                if (stoppedUsed && StoppedKeyChanged(rec.StoppedCreated, driverId, exe, layer?.Fingerprint, ags, aftermath,
+                var xess = XessOf(game) != null;
+                if (rec.ResumeAt > 0 && rec.ResumeXess != xess)
+                {
+                    Log?.Report($"{game.Name}: the stopped compile ran {(rec.ResumeXess ? "with" : "without")} XeSS: starting over");
+                    (rec.ResumeAt, rec.ResumeItems, rec.ResumeSeconds, rec.ResumeFailed) = (0, 0, 0, 0);
+                    Store.SaveGame(id, rec);
+                }
+                if (stoppedUsed && StoppedKeyChanged(rec.StoppedCreated, driverId, exe, layer?.Fingerprint, ags, aftermath, xess,
                         OperatingSystem.IsWindows() && D3DSCache.Delivered(game.ExePath) != null) is { } otherKey)
                 {
                     DropStopped(id, rec);
@@ -12499,9 +12516,9 @@ public sealed partial class ScsKiller : IScsKiller
                 Finishing(true, exited != null ? TimeSpan.Zero : FinishingAfter);   // straight after Saving, which it replaces
                 await attribution;   // a sample may be running: its keys count (cacheKeys is read below)
                 cacheKeys.UnionWith(result.CacheKeysAdded ?? []);
-                if (result.AftermathDropped && options.StartAt > 0)
+                if ((result.AftermathDropped || result.XessDropped) && options.StartAt > 0)
                 {
-                    // the warm started over without Aftermath (WarmRun): the stopped segments filled the other key
+                    // the warm started over without Aftermath or XeSS (WarmRun): the stopped segments filled the other key
                     (options, resumedFrom) = (options with { StartAt = 0 }, resumedCount);
                     (rec.ResumeAt, rec.ResumeItems, rec.ResumeSeconds, rec.ResumeFailed, rec.ResumeDriverSkipped, rec.ResumeInvalid, rec.ResumeUnsupported, rec.ResumeKnown) = (0, 0, 0, 0, 0, 0, 0, 0);
                     File.Delete(stoppedFailed);
@@ -12563,7 +12580,7 @@ public sealed partial class ScsKiller : IScsKiller
                     // without the work's hash the resume point couldn't be checked: none
                     (rec.ResumeAt, rec.ResumeItems, rec.ResumeSeconds, rec.ResumeFailed, rec.ResumeGpu, rec.ResumeLayer, rec.ResumeExe, rec.ResumeAgs) = (workOrder != null || vulkan ? result.Done : 0, items, seconds, result.Failed, driverId, layer?.Fingerprint, exe, ags);
                     (rec.ResumeDriverSkipped, rec.ResumeKnown, rec.ResumeLeftOut, rec.ResumeAftermath, rec.ResumeWork) = (result.DriverSkipped, result.Known, compiled != null, aftermathUsed != null && !result.AftermathDropped, workOrder);
-                    (rec.ResumeInvalid, rec.ResumeUnsupported) = (result.Invalid, result.Unsupported);
+                    (rec.ResumeInvalid, rec.ResumeUnsupported, rec.ResumeXess) = (result.Invalid, result.Unsupported, xessUsed != null && !result.XessDropped);
                     rec.ResumeDelivery = delivery;
                     rec.ResumeUnnamed = options.StartAt > 0 && rec.ResumeUnnamed || result.DiedUnnamed;
                     // the estimate's rate until a complete warm on this driver measures one; a run ending on a retry doesn't say
@@ -12613,7 +12630,7 @@ public sealed partial class ScsKiller : IScsKiller
                 void KeepStoppedCreated()
                 {
                     if (!KeepsD3DSCache() || vulkan || carefulPasses > 0 || driverId == null || indexed == null || result.Unnamed
-                        || aftermathUsed != null || result.AftermathDropped || delivery != null || compiled != null && !stoppedUsed || !ColdWarm(rec, driverId)
+                        || aftermathUsed != null || result.AftermathDropped || xessUsed != null || result.XessDropped || delivery != null || compiled != null && !stoppedUsed || !ColdWarm(rec, driverId)
                         || File.Exists(Path.Combine(work, VulkanPlan.WorkFile))) return;
                     var key = new StoppedCreated(driverId, indexed, exe, layer?.Fingerprint, ags);
                     try
@@ -12745,6 +12762,7 @@ public sealed partial class ScsKiller : IScsKiller
                             : rec.WarmedAftermath ? SameKey(rec.AftermathRetry, retryKey) ? rec.AftermathPlainHits : aftermathGuess ? 0 : null
                             : aftermathGuess ? rec.FirstLaunch?.Hits ?? 0 : null;
                         (rec.WarmedAftermath, rec.AftermathLost) = (aftermathOn, false);
+                        rec.WarmedXess = xessUsed != null && !result.XessDropped;
                         if (aftermathRetry) rec.AftermathRetry = retryKey;   // also when it was dropped: tried once
                         if (!wroteNothing) (rec.WarmedAgsApp, rec.AgsMissed) = (agsUsed?.App, rec.AgsMissed && agsUsed == null);   // after a miss, AGS returns only once the game's keys prove it
                         (rec.WarmedPlanItems, rec.WarmedPlanCount, rec.IdleHeldBack) = (rec.PlanItems, PlanItems(rec.Plan?.Stats), null);
@@ -14185,12 +14203,13 @@ public sealed partial class ScsKiller : IScsKiller
         && was.All(w => now.Any(d => d.Name.Equals(w.Key, StringComparison.OrdinalIgnoreCase) && d.Bytes >= w.Value && d.Made is { } made && made <= at.UtcDateTime));
 
     /// <summary>Why what <see cref="StoppedLeftOut"/> left out isn't in the cache this compile fills; null: it is.</summary>
-    static string? StoppedKeyChanged(StoppedCreated? s, string? driverId, string exe, string? layer, string ags, bool aftermath, bool delivered) =>
+    static string? StoppedKeyChanged(StoppedCreated? s, string? driverId, string exe, string? layer, string ags, bool aftermath, bool xess, bool delivered) =>
         s == null || s.Driver != driverId ? "the stopped compiles were for another driver"
         : !s.Exe.Equals(exe, StringComparison.OrdinalIgnoreCase) ? $"the stopped compiles were for {s.Exe}"
         : s.Layer != layer ? "the stopped compiles ran through another ReShade layer, or none"
         : s.Ags != ags ? "the stopped compiles were for another AGS app name"
         : aftermath ? "this compile runs with NVIDIA Aftermath, which may fall back to another cache key"
+        : xess ? "this compile runs with XeSS, which may fall back to another cache key"
         : delivered ? "Advanced Shader Delivery serves the game's pipelines"
         : null;
 

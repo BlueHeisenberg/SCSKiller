@@ -4,6 +4,11 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Windows: With NVIDIA, Beast of Reincarnation uses what SCSKiller compiled. The game starts NVIDIA Aftermath and XeSS
+  before it creates its shaders, and the compile now starts both the same way. Compile it again.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**

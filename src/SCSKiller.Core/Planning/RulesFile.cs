@@ -23,11 +23,15 @@ public sealed class RulesFile
     /// object config (<see cref="RtRule.Config"/>); rs.re.v1: RE Engine's construction with its parameters (<see cref="ReRule"/>);
     /// rs.re.v2: its <see cref="ReRule.DenyMesh"/>, <see cref="ReRule.CbvUavAbove"/> and <see cref="ReRule.BindlessSpaces"/>; rs.re.v3: its <see cref="ReRule.OtherCbvBase"/>;
     /// rs.samplers.v1: static samplers as raw descriptions; rs.stock.v2: <see cref="StockRule.DenyMesh"/>; rs.stock.v3: <see cref="StockRule.NvExtensionEverywhere"/>; rt.nv.v1: <see cref="RtRule.Nv"/>;
-    /// amd.ags.v1: <see cref="PlanRule.Ags"/>; amd.ags.v2: its <see cref="AgsRule.Registrations"/>; nv.aftermath.v1: <see cref="PlanRule.Aftermath"/>; vi.v1: <see cref="PlanRule.ViewInstancing"/>;
+    /// amd.ags.v1: <see cref="PlanRule.Ags"/>; amd.ags.v2: its <see cref="AgsRule.Registrations"/>; nv.aftermath.v1: <see cref="PlanRule.Aftermath"/>; nv.xess.v1: <see cref="PlanRule.Xess"/>; vi.v1: <see cref="PlanRule.ViewInstancing"/>;
     /// passnames.v1: <see cref="PlanRule.PassNames"/>; d3ds.identity.v1: an <see cref="IdentityRule"/>, alone.</summary>
-    public static readonly IReadOnlySet<string> Capabilities = new HashSet<string> { "rs.desc.v1", "rs.desc.v2", "rs.stock.v1", "rs.select.v1", "stagesets.v1", "rt.collection.v1", "rt.noconfig.v1", "rs.re.v1", "rs.re.v2", "rs.re.v3", "rs.samplers.v1", "rs.stock.v2", "rs.stock.v3", "rt.nv.v1", "amd.ags.v1", "amd.ags.v2", "nv.aftermath.v1", "vi.v1", "passnames.v1", IdentityCap };
+    public static readonly IReadOnlySet<string> Capabilities = new HashSet<string> { "rs.desc.v1", "rs.desc.v2", "rs.stock.v1", "rs.select.v1", "stagesets.v1", "rt.collection.v1", "rt.noconfig.v1", "rs.re.v1", "rs.re.v2", "rs.re.v3", "rs.samplers.v1", "rs.stock.v2", "rs.stock.v3", "rt.nv.v1", "amd.ags.v1", "amd.ags.v2", "nv.aftermath.v1", "nv.xess.v1", "vi.v1", "passnames.v1", IdentityCap };
 
     public const string IdentityCap = "d3ds.identity.v1";
+
+    /// <summary>A game's key by its exe's file name, "exe:game-win64-shipping.exe", beside its <see cref="Game.Id"/> in <see cref="PlanRule.Aftermath"/>
+    /// and <see cref="PlanRule.Xess"/>: NVIDIA keys its cache on that name, and a game the user added has no store id.</summary>
+    public static string ExeKey(Game g) => "exe:" + g.ExePath[(g.ExePath.LastIndexOfAny(['\\', '/']) + 1)..].ToLowerInvariant();
 
     /// <summary>ff7: <see cref="RootSig.BuildUe"/>; bindless / spaceBindless: the UE 4 forks' bindless tables; avalancheSrvs:
     /// SRV tables of 128 when a shader carries Avalanche's bindless marker (<see cref="RootSig.MaxSrvsFor"/>); dagor /
@@ -132,11 +136,11 @@ public sealed class RulesFile
             || m.Fork != null && !(m.Fork is { Length: > 0 and <= 64 } && m.Fork.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or ' '))
             || m.Games != null && (!Needs("rs.desc.v2") || m.Games.Length is 0 or > 16 || !m.Games.All(g => ContentFile.Text(g, 64) && g.Contains(':'))))
             return "bad match";
-        if (r.RootSignature == null && r.Rt == null && r.Ags == null && r.Aftermath == null && r.ViewInstancing == null && r.PassNames == null) return "no rule";
-        if (r.PassNames is { } pn && (!Needs("passnames.v1") || r.RootSignature != null || r.Rt != null || r.Ags != null || r.Aftermath != null || r.ViewInstancing != null
+        if (r.RootSignature == null && r.Rt == null && r.Ags == null && r.Aftermath == null && r.Xess == null && r.ViewInstancing == null && r.PassNames == null) return "no rule";
+        if (r.PassNames is { } pn && (!Needs("passnames.v1") || r.RootSignature != null || r.Rt != null || r.Ags != null || r.Aftermath != null || r.Xess != null || r.ViewInstancing != null
                 || pn.Count is 0 or > 4096 || !pn.All(p => p.Key is { Length: 8 } && p.Key.All(char.IsAsciiHexDigitLower) && p.Value is { Length: > 0 and <= 64 } && p.Value.All(c => char.IsAsciiLetterOrDigit(c) || c == '_'))))
             return "bad passNames";
-        if (r.ViewInstancing is { } vi && (!Needs("vi.v1") || r.RootSignature != null || r.Rt != null || r.Ags != null || r.Aftermath != null || !ContentFile.Text(vi.Note, 300)
+        if (r.ViewInstancing is { } vi && (!Needs("vi.v1") || r.RootSignature != null || r.Rt != null || r.Ags != null || r.Aftermath != null || r.Xess != null || !ContentFile.Text(vi.Note, 300)
                 || vi.Views is not { Length: >= 1 and <= 4 } || vi.Views.Any(v => v is not [< 16, < 2048]) || vi.Flags > 1
                 || vi.Libraries is { } libs && (libs.Length is 0 or > 256 || !libs.All(l => ContentFile.Text(l, 64)))))
             return "bad viewInstancing";
@@ -152,6 +156,9 @@ public sealed class RulesFile
         if (r.Aftermath is { } am && (!Needs("nv.aftermath.v1") || r.RootSignature != null || r.Rt != null || r.Ags != null || am.Count == 0
                 || !am.All(p => ContentFile.Text(p.Key, 64) && p.Key.Contains(':') && p.Value is { Version: > 0, Features: > 0 })))
             return "bad aftermath";
+        if (r.Xess is { } xess && (!Needs("nv.xess.v1") || r.RootSignature != null || r.Rt != null || r.Ags != null || xess.Length is 0 or > 4096
+                || !xess.All(g => ContentFile.Text(g, 128) && g.Contains(':'))))
+            return "bad xess";
         if (r.StageSets != null && (!Needs("stagesets.v1") || r.StageSets.Length == 0 || !r.StageSets.All(s => Stages(s)))) return "bad stageSets";
         if (r.RootSignature is { } rs)
         {
@@ -312,13 +319,16 @@ public sealed record IdentityWhen(string Read, string? Exe = null, string? Packa
 /// collection rule. <paramref name="Verified"/>: confirmed by a real game whatever confirmed-engines.json says.
 /// <paramref name="Ags"/>: AMD AGS app names for every game, whatever the match (<see cref="Vendors.AmdAppCache.AgsKey"/>); unset, it is
 /// left out of <see cref="RulesFile.Hash"/>'s serialization. <paramref name="Aftermath"/>: how each game (by id) starts NVIDIA
-/// Aftermath, whatever the match (<see cref="Vendors.NvAftermath.Of"/>), left out the same way. <paramref name="ViewInstancing"/>:
+/// Aftermath, whatever the match (<see cref="Vendors.NvAftermath.Of"/>), left out the same way. <paramref name="Xess"/>: the games
+/// whose warm starts their XeSS on NVIDIA, whatever the match (<see cref="Vendors.NvXess"/>), left out the same way. Both name a
+/// game by its id or its exe (<see cref="RulesFile.ExeKey"/>). <paramref name="ViewInstancing"/>:
 /// the view instancing the engine creates its SV_ViewID shaders with, left out the same way. <paramref name="PassNames"/>: render
 /// pass hash (8 lowercase hex digits) -> the name as the exe spells it, for passes whose name the exe holds in no readable form
 /// (<see cref="BlackSpace.BlackSpaceReader"/>), left out the same way.</summary>
 public sealed record PlanRule(string Id, string[] Requires, RuleMatch Match, RootSigRule? RootSignature = null, string[][]? StageSets = null,
     RtRule? Rt = null, bool Verified = false, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] AgsRule? Ags = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] Dictionary<string, Vendors.AftermathInit>? Aftermath = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] string[]? Xess = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] ViRule? ViewInstancing = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] Dictionary<string, string>? PassNames = null);
 

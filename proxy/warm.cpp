@@ -12,6 +12,7 @@
 //                  [--pass K] [--layer <folder>]
 //                  [--d3d12 <the game's Agility SDK folder>] [--d3d11 <the game's d3d11.dll>] [--vulkan]
 //                  [--aftermath <the game's GFSDK_Aftermath_Lib.x64.dll> --aftermath-init <version>,<features>,<apis>,<dump flags>]
+//                  [--xess <the game's libxess.dll>]
 //                  [--out <file>] [--err <file>] [--stop-file <path>] [--alive-file <path> --alive-turns N] [--d3dscache-noflush 1]
 //                  [--asd-name <name> --asd-engine <name> --asd-version <version>,<engine version> --asd-psdb <family>=<db>...]
 //
@@ -34,7 +35,9 @@
 // reads (ARCHITECTURE.md "DXVK"). --aftermath (hex values, as the game passes them): the child starts NVIDIA Aftermath
 // as the game does, crash dumps (apis 0: none) before its device and DX12_Initialize on it, since with crash dumps on its
 // GenerateShaderDebugInfo (0x8) puts every pipeline under another driver cache key; if that fails it says why on stderr
-// and compiles without it. --out, --err: stdout and stderr go to these files (created anew), for a caller that can't read
+// and compiles without it. --xess: the child starts XeSS on its device as Unreal's plugin does when a game opens, since in
+// some games that puts every later pipeline under another NVIDIA cache key; if that fails it says why on stderr and
+// compiles without it. --out, --err: stdout and stderr go to these files (created anew), for a caller that can't read
 // this process's output (Proton's launcher drops it), and --out's last line is {"event":"exit","code":N}. --stop-file:
 // once it exists the child stops as on the stop event. --alive-file: once its write time has stayed the same for
 // --alive-turns of the 100 ms turns below (a caller that died stops touching it), the child stops. It is ended only if it
@@ -156,6 +159,7 @@ struct Opts {
     std::wstring d3d11;          // the game's d3d11.dll (DXVK)
     std::wstring aftermath;      // the game's GFSDK_Aftermath_Lib.x64.dll
     uint32_t am[4] = {};         // version, feature flags, crash dump apis, crash dump flags
+    std::wstring xess;           // the game's libxess.dll
     UINT sdk = 0;                // set by the parent for its child: the staged D3D12Core.dll's SDK version
     int pass = -1;
     bool ds_noflush = false;
@@ -212,6 +216,7 @@ static bool parse(int argc, wchar_t** argv, int i, Opts& o) {
             }
             end = nullptr;
         }
+        else if (k == L"--xess") o.xess = v;
         else if (k == L"--stop-file") o.stop_file = v;
         else if (k == L"--alive-file") o.alive_file = v;
         else if (k == L"--alive-turns") o.alive_turns = (int)wcstol(v.c_str(), &end, 10);
@@ -837,6 +842,21 @@ static std::wstring aftermath_init(const Opts& o, ID3D12Device* dev) {
     return init ? am_result("DX12_Initialize", init(o.am[0], o.am[1], dev)) : o.aftermath + L" has no GFSDK_Aftermath_DX12_Initialize";
 }
 
+// XeSS (xess_d3d12.h) as Unreal's plugin starts it: a context, then its pipelines, built before this returns. The context is
+// never destroyed: it lives as long as the game's. xess_result_t: 0 success, above it a warning.
+static std::wstring xess_start(const Opts& o, ID3D12Device* dev) {
+    HMODULE m = LoadLibraryExW(o.xess.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);  // by path, as --aftermath
+    if (!m) return L"loading " + o.xess + L" failed (error " + std::to_wstring(GetLastError()) + L")";
+    auto create = (int (*)(ID3D12Device*, void**))GetProcAddress(m, "xessD3D12CreateContext");
+    auto build = (int (*)(void*, ID3D12PipelineLibrary*, bool, uint32_t))GetProcAddress(m, "xessD3D12BuildPipelines");
+    if (!create || !build) return o.xess + L" has no xessD3D12CreateContext or xessD3D12BuildPipelines";
+    void* context = nullptr;
+    int r = create(dev, &context);
+    if (r < 0 || !context) return L"xessD3D12CreateContext returned " + std::to_wstring(r);
+    r = build(context, nullptr, true, 0);
+    return r < 0 ? L"xessD3D12BuildPipelines returned " + std::to_wstring(r) : L"";
+}
+
 // runs as <game exe name>; exit 0 = done printed, 1 = error printed, 3 = retry printed (a new process goes on from there)
 static std::atomic<bool> g_ds_noflush{false};
 static void* g_ds_flush;
@@ -1040,6 +1060,15 @@ static int child(DWORD parent_pid, const Opts& o) {
         if (am_why.empty()) am_why = aftermath_init(o, dev);
         if (am_why.empty()) err_printf(L"NVIDIA Aftermath started as the game starts it (version 0x%x, feature flags 0x%x)\n", o.am[0], o.am[1]);
         else err_printf(L"NVIDIA Aftermath: %ls, compiling without it\n", am_why.c_str());
+    }
+    if (!o.xess.empty() && dev) {  // after Aftermath, before the first pipeline
+        // XeSS creates pipelines of its own on the device, and the proxy starts the warm at the first one it sees: the
+        // workers wait until XeSS is done, or what they create meanwhile goes under the key without it
+        control(PAUSE);
+        std::wstring why = xess_start(o, dev);
+        control(RUN);
+        if (why.empty()) err_printf(L"XeSS started as the game starts it\n");
+        else err_printf(L"XeSS: %ls, compiling without it\n", why.c_str());
     }
 
     uint64_t p[4];  // done, total, failed, finished
@@ -1510,7 +1539,7 @@ static int parent(int argc, wchar_t** argv, bool vulkan) {
               "                      [--died-alone i,j,...]\n"
               "                      [--ags <amd_ags_x64.dll> --ags-app <name> --ags-engine <name> [--ags-version <hex>,<hex>]]\n"
               "                      [--pass K] [--layer <folder>] [--d3d12 <folder>] [--d3d11 <dll>] [--vulkan]\n"
-              "                      [--aftermath <dll> --aftermath-init <version>,<features>,<apis>,<dump flags>]\n"
+              "                      [--aftermath <dll> --aftermath-init <version>,<features>,<apis>,<dump flags>] [--xess <dll>]\n"
               "                      [--out <file>] [--err <file>] [--stop-file <path>] [--alive-file <path> --alive-turns N]\n"
               "                      [--d3dscache-noflush 1]\n", stderr);
         return fail(L"bad arguments");
