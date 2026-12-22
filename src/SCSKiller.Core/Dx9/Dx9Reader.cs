@@ -39,8 +39,8 @@ public sealed class Dx9Reader : IEngineReader
 
     public static bool Is(EngineInfo? e) => e?.Family == Family;
 
-    /// <summary>2: big Unreal Engine 3 chunks read in parts, and the containers that don't decode listed (ShaderIndex.Unread).</summary>
-    public int ReaderVersion(EngineInfo engine) => 2;
+    /// <summary>3: a Source game's shaders of many combinations, up to <see cref="Dx9Plan.MaxShaders"/>. 2: big Unreal Engine 3 chunks read in parts, and the containers that don't decode listed (ShaderIndex.Unread).</summary>
+    public int ReaderVersion(EngineInfo engine) => 3;
 
     public EngineInfo? Detect(Game game)
     {
@@ -123,11 +123,12 @@ public sealed class Dx9Reader : IEngineReader
         var read = Walk(game, detect: false, (path, container, off, bytes, p) =>
         {
             var sha = Convert.ToHexStringLower(SHA1.HashData(bytes));
+            if (locs.Count >= Dx9Plan.MaxShaders && !locs.ContainsKey(sha)) return;
             if (!perFile.TryGetValue(path, out var list)) perFile[path] = list = [];
             list.Add(sha);
             if (container != null) containers.Add((path, container));
             if (locs.TryAdd(sha, new Loc(path, container, off, bytes.Length))) shaders[sha] = Dx9Bytecode.Info(p, sha);
-        }, () => false, ct, (path, why) =>
+        }, () => locs.Count >= Dx9Plan.MaxShaders, ct, (path, why) =>
         {
             if (!unread.TryGetValue(path, out var list)) unread[path] = list = [];
             list.Add(why);

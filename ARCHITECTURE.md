@@ -548,11 +548,18 @@ keyed on the exe's file name, so the game is moved onto DXVK and the warm fills 
   bytes, when the setting "Compile DirectX 9 games through DXVK" goes off, when anti-cheat or VAC shows up, or on
   uninstall.
 - **Games that load `d3d9.dll` from elsewhere** (`Dx9Games`). A Source game's goes in `bin`, `bin\win64` or `bin\x64`,
-  beside the DLL that imports it, and `SourceShaders` reads only its `.vcs` files, without those of more than 1,000
-  combinations. In a VAC game nothing goes in until its page's switch is on (`GameRecord.DxvkVac`). Terraria's XNA asks Windows for `d3d9.dll`, so
+  beside the DLL that imports it, and `SourceShaders` reads only its `.vcs` files, those of more than 1,000
+  combinations last and until the plan holds `Dx9Plan.MaxShaders` (NVIDIA's Vulkan cache indexes 4 GB). In a VAC game nothing goes in until its page's switch is on (`GameRecord.DxvkVac`). Terraria's XNA asks Windows for `d3d9.dll`, so
   `SCSKillerXna.dll` (`src/SCSKiller.Xna`), which the game's `.exe.config` names as its AppDomainManager, loads DXVK's first.
   A `dxvk.conf` SCSKiller writes beside the exe turns DXVK's overlay on until the game's page hides it. All of it goes when
   DXVK does, and a file that isn't SCSKiller's is never touched.
+- **How much is compiled** (`Dx9Plan.MaxShaders`, 110,000 shaders, about 3 GB). NVIDIA's Vulkan cache keeps each entry's
+  place in its file as 32 bits, so 4 GB at most. Measured on Windows (RTX 5060 Ti, driver 617.42) with Black Mesa's
+  1,189,010 shaders: 29.3 GB written, 4.43 GB left once Steam merged its files at the game's start, 248,042 entries, the
+  last 6,800 or so with places that had wrapped past 4 GB. Whether Steam or the driver dropped the rest isn't known. A
+  shader takes 10 to 27 KB (Borderlands 2, Garry's Mod); the limit counts 27 and leaves about 1 GB for what the game adds.
+  Only Source games came near it: a few of their `.vcs` files hold thousands of static combinations each (Garry's Mod:
+  28,045 shaders without those 8 files, 274,481 with them), so theirs are read last, one combination of each file at a time.
 - **Warm**. `scskiller_warm9.exe` of the game's bitness runs on that same DLL and the game's `dxvk.conf`, under the
   game's exe name. DXVK queues a shader's pipeline library to its compiler threads when the shader is made and builds it
   at its first draw at the latest, so each batch of 256 is made first, then each shader drawn once with a fixed partner,

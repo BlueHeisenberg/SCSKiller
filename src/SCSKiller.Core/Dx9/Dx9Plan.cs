@@ -16,6 +16,11 @@ public static class Dx9Plan
     /// <summary>A plan and gen db item: u32 stage (1 VS, 2 PS), the shader's SHA-1 (PsoDb.D3D11Item's layout).</summary>
     public const char Tag = '7';
 
+    /// <summary>The most shaders a game compiles: NVIDIA's Vulkan cache indexes 4 GB of a file, and what is past it is lost
+    /// (Black Mesa's 1,189,010: 29 GB written, about a quarter kept). At 27 KB each, the most measured (Garry's Mod: 720 MB for
+    /// 28,045), about 3 GB, which leaves room for what the game adds.</summary>
+    public const int MaxShaders = 110_000;
+
     /// <summary>In a work folder: its plan is a DirectX 9 one, warmed by scskiller_warm9 (<see cref="WarmExe"/>).</summary>
     public const string WorkFile = "scskiller_d3d9.txt";
 

@@ -2697,7 +2697,8 @@ public sealed partial class ScsKiller : IScsKiller
         : RuleUnconfirmed(s) ? " the shader combinations found in the game" + (recordOn ? ". A recording confirms them." : "") : " all the shader combinations found in this game";
 
     /// <summary>The coverage headline's sentence while some of the game's shader libraries don't read (<see cref="PlanStats.UnreadLibraries"/>); null otherwise.</summary>
-    public static string? CoverageUnread(GameState s) => s.Plan is { UnreadLibraries: > 0 } ? "Some of its shader files can't be read yet." : null;
+    public static string? CoverageUnread(GameState s) => s.Plan is { UnreadLibraries: > 0 } p ? Dx9.Dx9Reader.Is(s.Engine) && p.StageSets >= Dx9.Dx9Plan.MaxShaders
+        ? "It has more shaders than the driver's cache holds: the rest compile while you play." : "Some of its shader files can't be read yet." : null;
 
     /// <summary>The game page's shader count: a DirectX 11-only plan's own (<see cref="PlanStats.D3D11Shaders"/>), else every
     /// platform's in the game files.</summary>
