@@ -464,6 +464,8 @@ public sealed record GameState(
     bool RtSkipped = false,            // its compiles leave ray tracing state objects and collections out (Settings.CompileRayTracing or RayTracingOverride)
     bool? RayTracingOverride = null,   // the game page's override of Settings.CompileRayTracing; null = the global setting
     bool? TraversalOverride = null,    // the game page's override of Settings.Traversal; null = the global setting
+    bool? DxvkOverlayOff = null,       // DXVK's overlay hidden in this DirectX 9 game (GameRecord.DxvkOverlayOff); null = not one SCSKiller puts on DXVK, or its own dxvk.conf decides
+    bool? DxvkVac = null,              // a VAC game DXVK goes into only when its page's switch is on (GameRecord.DxvkVac); null = not one
     bool LeftOutOfAddAll = false,      // the game page's "Leave out of Add all ready" (GameRecord.LeftOutOfAddAll)
     bool SharedHashes = true,          // the game page's "Use shared shader hashes" in effect (ScsKiller.SharedHashesOn)
     bool? SharedChoice = null,         // ...set for this game (GameRecord.NoSharedHashes, SharedHashesOn); null = Settings.UseCommunityDb
@@ -941,6 +943,10 @@ public interface IScsKiller
     void SetGameCacheCap(string gameId, int? gb);
     /// <summary>Whether "Add all ready" skips the game; adding it by hand still works.</summary>
     void SetGameLeftOutOfAddAll(string gameId, bool on);
+    /// <summary>Hides or shows DXVK's overlay (FPS, the graphics card) in a DirectX 9 game SCSKiller runs on DXVK, from its next start.</summary>
+    void SetGameDxvkOverlayOff(string gameId, bool on);
+    /// <summary>The user's word that DXVK may go into this VAC game (Garry's Mod); off takes it out again.</summary>
+    void SetGameDxvkVac(string gameId, bool on);
     /// <summary>The game page's "Use shared shader hashes": off, nothing is downloaded for the game and its plans leave the downloads out.</summary>
     void SetGameUseShared(string gameId, bool? on);   // null = Settings.UseCommunityDb
     /// <summary>Why the game can't start a before and after recording now, one line; null = it can.</summary>

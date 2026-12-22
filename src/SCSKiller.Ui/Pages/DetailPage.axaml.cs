@@ -526,6 +526,18 @@ public sealed partial class DetailPage : UserControl, INavigable
         if (on != Vm.LeftOutOn) Set((vm, p) => vm.LeftOutPending = p, on, id => Host.Core.SetGameLeftOutOfAddAll(id, on));
     }
 
+    void OnDxvkOverlayToggled(object? _, RoutedEventArgs __)
+    {
+        var on = DxvkOverlaySwitch.IsChecked == true;
+        if (on != Vm.DxvkOverlayOffOn) Set((vm, p) => vm.DxvkOverlayPending = p, on, id => Host.Core.SetGameDxvkOverlayOff(id, on));
+    }
+
+    void OnDxvkVacToggled(object? _, RoutedEventArgs __)
+    {
+        var on = DxvkVacSwitch.IsChecked == true;
+        if (on != Vm.DxvkVacOn) Set((vm, p) => vm.DxvkVacPending = p, on, id => Host.Core.SetGameDxvkVac(id, on));
+    }
+
     void OnSharedToggled(object? _, RoutedEventArgs __)
     {
         var on = SharedSwitch.IsChecked == true;

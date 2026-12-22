@@ -27,8 +27,9 @@ public static class DxvkD3D9
     public const string ForeignReason = "another d3d9.dll is beside its exe (a mod's or the game's own): SCSKiller doesn't replace it with DXVK";
     public const string MissingReason = "DXVK's d3d9.dll isn't next to the app (native\\dxvk): reinstall SCSKiller";
 
-    /// <summary>The d3d9.dll path beside <paramref name="exe"/> (as Windows finds it: case-insensitive on Linux too).</summary>
-    public static string Beside(string exe) => GameFiles.Find(Path.GetDirectoryName(Path.GetFullPath(exe))!, Dll);
+    /// <summary>The d3d9.dll path beside <paramref name="exe"/>, or where the game loads it from (<see cref="Dx9Games.DllDir"/>),
+    /// as Windows finds it: case-insensitive on Linux too.</summary>
+    public static string Beside(string exe) => GameFiles.Find(Dx9Games.DllDir(exe), Dll);
 
     public static Kind Of(string exe)
     {
@@ -63,10 +64,10 @@ public static class DxvkD3D9
         Of(game.ExePath) is Kind.Ours or Kind.OtherDxvk ? Beside(game.ExePath) : Of(game.ExePath) == Kind.None ? Bundled(GameFiles.Is32Bit(game.ExePath)) : null;
 
     /// <summary>The game's dxvk.conf beside its exe, which DXVK reads from the folder it starts in: the warm stages it so it
-    /// builds what the game builds; null when there is none.</summary>
+    /// builds what the game builds; null when there is none, or it is SCSKiller's, which only turns the overlay on.</summary>
     public static string? Config(Game game)
     {
-        try { return Path.GetDirectoryName(Path.GetFullPath(game.ExePath)) is { } dir && GameFiles.Find(dir, "dxvk.conf") is var c && File.Exists(c) ? c : null; }
+        try { return Path.GetDirectoryName(Path.GetFullPath(game.ExePath)) is { } dir && GameFiles.Find(dir, Dx9Games.Conf) is var c && File.Exists(c) && !Dx9Games.OurConf(c) ? c : null; }
         catch (Exception e) when (e is ArgumentException or NotSupportedException or IOException) { return null; }
     }
 
@@ -75,7 +76,7 @@ public static class DxvkD3D9
     {
         Kind.Foreign => ForeignReason,
         Kind.None when Bundled(GameFiles.Is32Bit(game.ExePath)) == null => MissingReason,
-        _ => null,
+        _ => Dx9Games.Blocker(game.ExePath),
     };
 
     /// <summary>Puts the shipped DLL of the game's bitness beside its exe when its folder has no d3d9.dll; returns the d3d9.dll
@@ -85,11 +86,13 @@ public static class DxvkD3D9
     public static string Install(Game game, Action<string>? log = null)
     {
         var kind = Of(game.ExePath);
+        try { Dx9Games.InstallLoader(game.ExePath); }
+        catch (InvalidOperationException e) { throw new InvalidOperationException($"{game.Name}: {e.Message}", e); }
         if (kind is Kind.Ours or Kind.OtherDxvk) return Beside(game.ExePath);
         if (kind == Kind.Foreign) throw new InvalidOperationException($"{game.Name}: {ForeignReason}");
         var x86 = GameFiles.Is32Bit(game.ExePath);
         var from = Bundled(x86) ?? throw new InvalidOperationException($"{game.Name}: {MissingReason}");
-        var to = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(game.ExePath))!, Dll);
+        var to = Path.Combine(Dx9Games.DllDir(game.ExePath), Dll);
         var tmp = $"{to}.{Guid.NewGuid():N}.scskiller-new";
         try
         {
@@ -104,19 +107,20 @@ public static class DxvkD3D9
             if (Of(game.ExePath) is Kind.Ours or Kind.OtherDxvk) return Beside(game.ExePath);   // another of our runs placed it
             throw new InvalidOperationException($"{game.Name}: DXVK couldn't be put beside its exe ({e.Message})", e);
         }
-        log?.Invoke($"{game.Name}: runs on DXVK {Version} ({(x86 ? "x32" : "x64")}\\d3d9.dll beside {Path.GetFileName(game.ExePath)}) from now on, so its DirectX 9 shaders compile into the driver's Vulkan cache");
+        log?.Invoke($"{game.Name}: runs on DXVK {Version} ({(x86 ? "x32" : "x64")}\\d3d9.dll in {Path.GetDirectoryName(to)}) from now on, so its DirectX 9 shaders compile into the driver's Vulkan cache");
         return to;
     }
 
-    /// <summary>Takes SCSKiller's DLL out of <paramref name="dll"/>'s place when its bytes are still the release's. True when
+    /// <summary>Takes SCSKiller's DLL out of <paramref name="dll"/>'s place when its bytes are still the release's, and what went
+    /// with it (<see cref="Dx9Games.RemoveCompanions"/>). True when
     /// nothing of SCSKiller's is left there (taken out, gone, or never ours); false with <paramref name="why"/> when it is held.</summary>
     public static bool Remove(string dll, out string? why)
     {
         why = null;
         try
         {
-            if (!File.Exists(dll) || !IsOurs(dll)) return true;
-            File.Delete(dll);
+            if (File.Exists(dll) && IsOurs(dll)) File.Delete(dll);
+            Dx9Games.RemoveCompanions(Dx9Games.ExeDir(Path.GetDirectoryName(dll)!));
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)

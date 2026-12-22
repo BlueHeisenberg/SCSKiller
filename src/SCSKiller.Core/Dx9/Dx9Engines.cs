@@ -32,7 +32,7 @@ public static class Dx9Engines
         var exeDir = Path.GetDirectoryName(game.ExePath) ?? root;
         bool Has(string pattern) => Any(root, pattern);
         bool Beside(string pattern) => Any(exeDir, pattern, Top);
-        if (Unity.UnityReader.Find(game) != null || AnyDir(exeDir, "*_Data") && Beside("*.exe") && Any(exeDir, "mainData")) return "Unity";
+        if (Unity.UnityReader.Find(game) != null || Unity.UnityReader.OldDx9Data(game) != null || AnyDir(exeDir, "*_Data") && Beside("*.exe") && Any(exeDir, "mainData")) return "Unity";
         if (Has("*.upk") || Cooked(root)) return "Unreal Engine 3";
         // Irrational's Vengeance (BioShock, BioShock 2): baked packages under ContentBaked\pc
         if (AnyDir(root, "ContentBaked") && (Has("*.blk") || Has("*.bsm"))) return "Unreal Engine 2.5";

@@ -238,10 +238,28 @@ public sealed class UnityReader : IEngineReader
                 {
                     ct.ThrowIfCancellationRequested();
                     List<byte[]>? segs;
-                    try { segs = ShaderBlob(src.Read(o.Start, (int)o.Size), D3D9Platform); }
+                    try { segs = D3D9Code(src.Read(o.Start, (int)o.Size)); }
                     catch (Exception e) when (e is IOException or InvalidDataException) { continue; } // a bad bundle block
                     for (var i = 0; i < (segs?.Count ?? 0); i++) yield return (src.Path, src.Node, o.Start, o.Size, i, segs![i]);
                 }
+    }
+
+    static List<byte[]>? D3D9Code(byte[] o) => WholeBlob(o) is { } all ? [all] : ShaderBlob(o, D3D9Platform);
+
+    /// <summary>The data folder of a Unity 5 game (its player is the exe itself: no UnityPlayer.dll) built to run on DirectX 9
+    /// first, as ClusterTruck; null for any other.</summary>
+    internal static string? OldDx9Data(Game game)
+    {
+        if (Path.GetDirectoryName(game.ExePath) is not { Length: > 0 } dir || File.Exists(GameFiles.Find(dir, "UnityPlayer.dll"))) return null;
+        var data = Path.Combine(dir, Path.GetFileNameWithoutExtension(game.ExePath) + "_Data");
+        if (!File.Exists(GameFiles.Find(data, "globalgamemanagers"))) return null;
+        try
+        {
+            using var src = Open(GameFiles.Find(data, "globalgamemanagers"), null);
+            return src?.File.UnityVersion.StartsWith("5.", StringComparison.Ordinal) == true
+                && src.File.Objects.FirstOrDefault(o => o.ClassId == BuildSettingsClass) is { } bs && Dx9First(src.Read(bs.Start, (int)bs.Size)) ? data : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { return null; }
     }
 
     /// <summary>One segment of <see cref="D3D9Segments"/> read again; null when its object no longer has it.</summary>
@@ -249,7 +267,7 @@ public sealed class UnityReader : IEngineReader
     {
         using var src = Open(path, node);
         if (src == null) return null;
-        try { return ShaderBlob(src.Read(start, (int)size), D3D9Platform) is { } segs && segment < segs.Count ? segs[segment] : null; }
+        try { return D3D9Code(src.Read(start, (int)size)) is { } segs && segment < segs.Count ? segs[segment] : null; }
         catch (Exception e) when (e is IOException or InvalidDataException) { return null; }
     }
 

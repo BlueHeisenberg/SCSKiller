@@ -95,6 +95,10 @@ foreach ($arch in @(@($build, "x64"), @($build86, "x32"))) {
     New-Item -ItemType Directory -Force (Join-Path $native ("dxvk\" + $arch[1])) | Out-Null
     Copy-Item $dxvk (Join-Path $native ("dxvk\" + $arch[1]))
 }
+# what loads DXVK in Terraria, whose XNA never looks for d3d9.dll beside the game (Dx9\Dx9Games.cs)
+Run $dotnet (@("build", (Join-Path $repo "src\SCSKiller.Xna\SCSKiller.Xna.csproj"), "-c", $Configuration, "-o", (Join-Path $build "xna")))
+New-Item -ItemType Directory -Force (Join-Path $native "dxvk\xna") | Out-Null
+Copy-Item (Join-Path $build "xna\SCSKillerXna.dll") (Join-Path $native "dxvk\xna")
 if ($NativeOnly) { KeyScan @($native); Write-Host "dist\SCSKiller\native only"; return }
 
 # 2. app + CLI
@@ -205,7 +209,7 @@ foreach ($n in @(
 #    runtimeconfig.json listing includedFrameworks rather than a shared framework
 $expected = "SCSKiller.exe", "oodle-data-shared.dll", "zlib-ng2.dll", "vcruntime140.dll", "VC-REDIST.txt", "cli\scskiller.exe", "cli\scskillerw.exe", "cli\vcruntime140.dll",
     "cli\oodle-data-shared.dll", "cli\zlib-ng2.dll", "native\scskiller_warm.exe", "native\segheap\scskiller_warm.exe", "native\d3d12.dll", "native\amd_ags_x64.dll", "native\scskiller_ags.dll", "native\fossilize-replay.exe",
-    "native\VkLayer_scskiller.dll", "native\d3d9.dll", "native\x86\d3d9.dll", "native\scskiller_warm9.exe", "native\x86\scskiller_warm9.exe", "native\dxvk\x64\d3d9.dll", "native\dxvk\x32\d3d9.dll", "native\preload\winmm.dll", "native\preload\version.dll", "native\preload\dinput8.dll",
+    "native\VkLayer_scskiller.dll", "native\d3d9.dll", "native\x86\d3d9.dll", "native\scskiller_warm9.exe", "native\x86\scskiller_warm9.exe", "native\dxvk\x64\d3d9.dll", "native\dxvk\x32\d3d9.dll", "native\dxvk\xna\SCSKillerXna.dll", "native\preload\winmm.dll", "native\preload\version.dll", "native\preload\dinput8.dll",
     "hostfxr.dll", "coreclr.dll", "cli\hostfxr.dll", "cli\coreclr.dll", "Microsoft.WindowsAppRuntime.dll",
     "Microsoft.WindowsAppRuntime.Insights.Resource.dll", "libSkiaSharp.dll", "libHarfBuzzSharp.dll", "av_libglesv2.dll",
     "THIRD-PARTY-NOTICES.md", "LICENSE", "LICENSE-EXCEPTION.txt", "notices\dotnet-THIRD-PARTY-NOTICES.txt",

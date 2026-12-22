@@ -323,6 +323,37 @@ public static class UnityFiles
         return null;
     }
 
+    /// <summary>Whether a Unity 5 build runs on DirectX 9: its BuildSettings' last list, as <see cref="GraphicsApis"/>, starts with 1.</summary>
+    internal static bool Dx9First(ReadOnlySpan<byte> buildSettings)
+    {
+        for (var n = 1; n <= 8 && 4 * (n + 1) <= buildSettings.Length; n++)
+        {
+            var at = buildSettings.Length - 4 * (n + 1);
+            if (U(buildSettings, at) != n) continue;
+            var all = true;
+            for (var i = 0; i < n; i++) all &= U(buildSettings, at + 4 + 4 * i) < 32;
+            if (all) return U(buildSettings, at + 4) == 1;
+        }
+        return false;
+    }
+
+    /// <summary>A Shader object of Unity 5.3 and 5.4: three texts (the second the shader's own source), the decoded and packed
+    /// lengths, and one LZ4 block with the programs of every platform. Null when it isn't laid out so.</summary>
+    internal static byte[]? WholeBlob(ReadOnlySpan<byte> o)
+    {
+        long p = 0;
+        for (var i = 0; i < 3; i++)
+        {
+            if (p + 12 > o.Length || U(o, (int)p) > o.Length - p - 12) return null;
+            p = p + 4 + U(o, (int)p) + 3 & ~3L;
+        }
+        if (p + 8 > o.Length) return null;
+        uint size = U(o, (int)p), packed = U(o, (int)p + 4);
+        if (size == 0 || packed == 0 || size > 256u << 20 || packed > o.Length - p - 8) return null;
+        var d = new byte[size];
+        return LZ4Codec.Decode(o.Slice((int)p + 8, (int)packed), d) == d.Length ? d : null;
+    }
+
     static uint U(ReadOnlySpan<byte> s, int o) => BinaryPrimitives.ReadUInt32LittleEndian(s[o..]);
 
     /// <summary>Endian-aware cursor; reading past the end throws ArgumentOutOfRangeException.</summary>

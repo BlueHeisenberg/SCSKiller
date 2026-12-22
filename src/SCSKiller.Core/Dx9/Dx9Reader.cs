@@ -88,8 +88,9 @@ public sealed class Dx9Reader : IEngineReader
     /// other API (D3D9On12 is DirectX 12's).</summary>
     public static string? ApiOf(Game game)
     {
+        if (Dx9Games.IsGarrysMod(game.ExePath) || Dx9Games.IsTerraria(game.ExePath)) return DxvkBeside(game.ExePath) ? ApiDxvk : Api;
         string api;
-        try { api = UnityReader.Find(game) != null ? new UnityReader().Detect(game)?.GraphicsApi ?? "" : CarvedReader.Api(game); }
+        try { api = UnityReader.OldDx9Data(game) != null ? Api : UnityReader.Find(game) != null ? new UnityReader().Detect(game)?.GraphicsApi ?? "" : CarvedReader.Api(game); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { return null; }
         var dxvk = DxvkBeside(game.ExePath);
         // a DirectX 10 game's API reads "D3D11 (runs on DirectX 10)" (CarvedReader.Dx10)
@@ -97,11 +98,12 @@ public sealed class Dx9Reader : IEngineReader
         return api.StartsWith(Api, StringComparison.Ordinal) || api == "Vulkan (DXVK)" && dxvk || newer ? dxvk ? ApiDxvk : Api : null;
     }
 
-    /// <summary>A DXVK d3d9.dll beside <paramref name="exe"/>: the game's own, the player's or <see cref="DxvkD3D9"/>'s.</summary>
+    /// <summary>A DXVK d3d9.dll where <paramref name="exe"/> loads it from (<see cref="Dx9Games.DllDir"/>): the game's own, the
+    /// player's or <see cref="DxvkD3D9"/>'s.</summary>
     public static bool DxvkBeside(string exe)
     {
-        if (Path.GetDirectoryName(exe) is not { Length: > 0 } dir) return false;
-        var dll = GameFiles.Find(dir, "d3d9.dll");
+        if (Path.GetDirectoryName(exe) is not { Length: > 0 }) return false;
+        var dll = DxvkD3D9.Beside(exe);
         return File.Exists(dll) && ReShade.IsDxvk(dll);
     }
 
@@ -209,6 +211,7 @@ public sealed class Dx9Reader : IEngineReader
     static string? UnityData(Game game)
     {
         if (UnityReader.Find(game) is var (_, data)) return data;
+        if (UnityReader.OldDx9Data(game) is { } old) return old;
         if (Path.GetDirectoryName(game.ExePath) is not { } dir) return null;
         var own = Path.Combine(dir, Path.GetFileNameWithoutExtension(game.ExePath) + "_Data");
         return Directory.Exists(own) && File.Exists(GameFiles.Find(own, "mainData")) ? own : null;
@@ -220,6 +223,16 @@ public sealed class Dx9Reader : IEngineReader
     static long Walk(Game game, bool detect, Hit hit, Func<bool> enough, CancellationToken ct, Action<string, string>? unread = null)
     {
         long read = 0;
+        if (Dx9Games.IsGarrysMod(game.ExePath))   // its archives' .vcs files alone: the rest is maps, models and workshop content
+        {
+            using var handles = new Handles();
+            read = SourceShaders.Blocks(Path.GetDirectoryName(game.ExePath)!, (archive, off) =>
+            {
+                var id = Dx9Unpack.Id(Dx9Unpack.Lzma, off);
+                if (Dx9Unpack.Decode(handles.Of(archive), id) is { } bytes) Dx9Carver.Carve(bytes, (o, p) => hit(archive, id, o, bytes.AsSpan(o, p.Length), p));
+            }, enough, ct, unread);
+            return read;
+        }
         if (UnityData(game) is { } data)
             try
             {
@@ -243,6 +256,15 @@ public sealed class Dx9Reader : IEngineReader
         return read;
     }
 
+    /// <summary>The archives read, each opened once.</summary>
+    sealed class Handles : IDisposable
+    {
+        readonly Dictionary<string, Microsoft.Win32.SafeHandles.SafeFileHandle> open = [];
+        public Microsoft.Win32.SafeHandles.SafeFileHandle Of(string path) =>
+            open.TryGetValue(path, out var h) ? h : open[path] = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        public void Dispose() { foreach (var h in open.Values) h.Dispose(); }
+    }
+
     /// <summary>One file: its raw programs and its containers', window by window; returns the bytes read. <paramref name="unread"/>
     /// hears why its containers that don't decode don't, and when they ran past <see cref="DecodeBudget"/>.</summary>
     static long Scan(string path, byte[] buf, Hit hit, long budget, CancellationToken ct, Action<string, string>? unread = null)
@@ -250,6 +272,16 @@ public sealed class Dx9Reader : IEngineReader
         using var h = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var length = RandomAccess.GetLength(h);
         if (EvolutionCache.TocOf(path) is { } toc) return ScanEvolution(path, h, length, toc, hit, budget, ct);
+        if (path.EndsWith(".xnb", StringComparison.OrdinalIgnoreCase))
+        {
+            if (Dx9Unpack.DecodeXnb(h, length, out var why) is { } xnb)
+            {
+                var id = Dx9Unpack.Id(Dx9Unpack.Xnb, 0);
+                Dx9Carver.Carve(xnb, (o, p) => hit(path, id, o, xnb.AsSpan(o, p.Length), p));
+                return length;
+            }
+            if (why != null) { unread?.Invoke(path, why); return length; }
+        }
         var state = new Dx9Unpack.FileState(DecodeBudget);
         long read = 0, rawEnd = 0;
         for (long start = 0; start < length && read < budget;)
@@ -345,7 +377,7 @@ public sealed class Dx9Reader : IEngineReader
         return all.Where(First).OrderBy(f => f.FullName, GameFiles.PathOrder)
             .Concat(all.Where(f => !First(f) && Binary(f)).OrderBy(f => f.FullName, GameFiles.PathOrder))
             .Concat(all.Where(f => !First(f) && !Binary(f)).OrderBy(f => f.Length).ThenBy(f => f.FullName, GameFiles.PathOrder))
-            .Select(f => f.FullName);
+            .Select(f => f.FullName).Concat(Dx9Games.IsTerraria(game.ExePath) && Dx9Games.XnaFramework() is { } xna ? [xna] : []);
     }
 
     static bool InRedist(string root, string path) =>

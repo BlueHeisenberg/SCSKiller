@@ -25,6 +25,8 @@ public static class Dx9Plan
     public const string OffReason = "runs on DirectX 9: compiling it through DXVK is off in Settings";
     public const string AntiCheatReason = "runs on DirectX 9 and has anti-cheat or VAC: SCSKiller doesn't put DXVK's d3d9.dll in its folder";
 
+    public const string AskVacReason = "runs on DirectX 9 and uses VAC: turn on \"Use DXVK in this game\" on its page to compile it";
+
     /// <summary>The warm exe of a game's bitness, relative to native\.</summary>
     public static string WarmExe(bool x86) => x86 ? Path.Combine("x86", "scskiller_warm9.exe") : "scskiller_warm9.exe";
 

@@ -15,7 +15,8 @@
 // (stage, start, progress, done, error, exit), so the app drives it as it drives scskiller_warm.
 // The parent stages itself as <exe>, the DLL as d3d9.dll and dxvk.conf in a new work\stage-<pid>-<n>\ folder and runs the
 // staged copy (--child). A child that dies or hangs mid-batch is run again from the batch's start one shader at a time; the
-// shader it dies on then is skipped (driverSkipped) and the next child goes on past it.
+// shader it dies on then is skipped (driverSkipped) and the next child goes on past it. A 32-bit child ends after 16384
+// shaders and the next one goes on: DXVK keeps every library it built, and Borderlands 2's 60,000 don't fit in its memory.
 #define NOMINMAX
 #include <windows.h>
 #include <d3d9.h>
@@ -127,7 +128,7 @@ bool parse(int argc, wchar_t** argv, int first, Opts& o) {
 // counts there, and that it printed its last line.
 struct Shared {
     volatile LONG64 at, batch, done, failed, skipped;
-    volatile LONG final;
+    volatile LONG final, more;
 };
 
 std::wstring shared_name(DWORD parent) { return L"Local\\scskiller_warm9_" + std::to_wstring(parent); }
@@ -283,9 +284,9 @@ int child(DWORD parent, const Opts& o) {
     // The whole batch is created first: DXVK queues each shader's library to its compiler threads as it is made, so they
     // build the batch side by side on the CPU's cores. Each draw then finds its library built, or waits for it (or builds it,
     // when no worker got to it yet). A draw straight after each create had DXVK's submission thread build them one by one.
-    const long long batch_size = 256;
+    const long long batch_size = 256, child_size = sizeof(void*) == 4 ? 16384 : total;
     struct Draw { IDirect3DVertexShader9* vs; IDirect3DPixelShader9* ps; };
-    while (i < total) {
+    while (i < total && i - o.start < child_size) {
         if (stop && WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) { stopped = true; break; }
         const long long end = std::min(total, i < o.careful_to ? i + 1 : i + batch_size);
         sh->batch = i;
@@ -333,8 +334,10 @@ int child(DWORD parent, const Opts& o) {
                  (i - o.start) * 1000.0 / std::max<ULONGLONG>(1, now - t0));
         }
     }
-    emit("{\"event\":\"done\",\"done\":%lld,\"total\":%lld,\"failed\":%lld,\"driverSkipped\":%lld,\"seconds\":%.1f,\"stopped\":%s,\"crashed\":[]}", i, total, failed,
+    const bool more = i < total && !stopped;   // the next child's: its done line is the last
+    if (!more) emit("{\"event\":\"done\",\"done\":%lld,\"total\":%lld,\"failed\":%lld,\"driverSkipped\":%lld,\"seconds\":%.1f,\"stopped\":%s,\"crashed\":[]}", i, total, failed,
          skipped, (GetTickCount64() - t0) / 1000.0, stopped ? "true" : "false");
+    sh->more = more;
     sh->final = 1;
     // DXVK stops its workers and the driver writes its cache as the device goes
     q->Release(), decl->Release(), vs11->Release(), vs30->Release(), ps20->Release(), ps30->Release();
@@ -404,6 +407,7 @@ int parent(int argc, wchar_t** argv) {
         sh->failed = failed_base;
         sh->skipped = skipped_base;
         sh->final = 0;
+        sh->more = 0;
         std::wstring args = L"--child " + std::to_wstring(me) + L" --start " + std::to_wstring(start) + L" --careful-to " + std::to_wstring(careful_to) +
                             L" --failed-base " + std::to_wstring(failed_base) + L" --skipped-base " + std::to_wstring(skipped_base) +
                             L" --quiet-start " + (first ? L"0" : L"1");
@@ -441,6 +445,11 @@ int parent(int argc, wchar_t** argv) {
         DWORD code = 1;
         GetExitCodeProcess(pi.hProcess, &code);
         CloseHandle(pi.hProcess), CloseHandle(pi.hThread);
+        if (sh->final && sh->more) {
+            start = sh->done, failed_base = sh->failed, skipped_base = sh->skipped;
+            --restarts;   // not a crash
+            continue;
+        }
         if (sh->final) return code > 3 ? 0 : (int)code;   // a crash after its last line is in teardown: its line stands
         if (sh->at < 0) {
             wchar_t hex[16];

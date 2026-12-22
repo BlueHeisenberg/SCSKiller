@@ -44,6 +44,9 @@ target_link_libraries(scskiller_d3d9 delayimp)
 add_executable(scskiller_warm9 warm9.cpp version.rc)
 target_compile_definitions(scskiller_warm9 PRIVATE SCSK_RC_WARM9 UNICODE _UNICODE)
 target_include_directories(scskiller_warm9 PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+  target_link_options(scskiller_warm9 PRIVATE /LARGEADDRESSAWARE)  # 4 GB for the libraries DXVK keeps
+endif()
 
 # DXVK's d3d9.dll (DXVK 3.2.1, zlib licence), which a DirectX 9 game runs on to compile on NVIDIA (src/SCSKiller.Core/Dx9/
 # DxvkD3D9.cs pins the same hashes): the release tarball pinned by hash, then this build's bitness's d3d9.dll, also pinned,

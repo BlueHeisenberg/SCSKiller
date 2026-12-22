@@ -16,6 +16,10 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
   or a later DirectX, such as Batman: Arkham City (DirectX 11) or BioShock (DirectX 10), compiles its DirectX 9 mode,
   and its page says to play it with the later DirectX off. Add a game takes a 32-bit DirectX 9 game by its exe too,
   such as Deadpool. When some of a DirectX 9 game's shader files can't be read, its page says so.
+- DirectX 9: ClusterTruck, Terraria and Garry's Mod compile too. DXVK goes where each of them loads d3d9.dll from. Garry's
+  Mod uses VAC, so its page asks before DXVK goes into its folder. Borderlands 2's 60,000 shaders no longer have to fit in
+  one 32-bit process.
+- A DirectX 9 game's page has "Hide the FPS and graphics card overlay", which DXVK shows in a corner of the game.
 
 ## [1.4.10] - 2026-12-09
 

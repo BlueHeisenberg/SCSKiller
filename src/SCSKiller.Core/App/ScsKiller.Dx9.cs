@@ -10,13 +10,34 @@ public sealed partial class ScsKiller
     /// <summary>Why a DirectX 9 game isn't compiled, ahead of the plan's own check; null for any other game, or one that is.
     /// Anti-cheat or VAC (an unfinished check counts) keeps SCSKiller's DLL out of its folder: only a DXVK the game already
     /// runs on lets it compile, as nothing goes into the folder then.</summary>
-    string? Dx9Blocked(Game g, EngineInfo? engine, AntiCheat antiCheat, bool vac)
+    string? Dx9Blocked(Game g, GameRecord rec, EngineInfo? engine, AntiCheat antiCheat, bool vac)
     {
         if (!Dx9Reader.Is(engine)) return null;
         if (!Settings.Dx9Dxvk) return Dx9Plan.OffReason;
+        if (vac && antiCheat == AntiCheat.None && Dx9Games.IsGarrysMod(g.ExePath)) return rec.DxvkVac ? null : Dx9Plan.AskVacReason;
         if ((antiCheat != AntiCheat.None || vac) && DxvkD3D9.Of(g.ExePath) != DxvkD3D9.Kind.OtherDxvk) return Dx9Plan.AntiCheatReason;
         return null;
     }
+
+    /// <summary>Garry's Mod, whose player turned DXVK on for it on its page. VAC bans are permanent, so SCSKiller never decides
+    /// that alone, but the game is widely played on DXVK (Steam Deck, Linux).</summary>
+    static bool Dx9VacAccepted(Game g, GameRecord rec) => rec.DxvkVac && Dx9Games.IsGarrysMod(g.ExePath);
+
+    bool? VacAnswer(Game g, GameRecord rec, EngineInfo? engine) => OnDxvk(engine) && Dx9Games.IsGarrysMod(g.ExePath) ? rec.DxvkVac : null;
+
+    bool? OverlayOff(Game g, GameRecord rec, EngineInfo? engine)
+    {
+        if (!OnDxvk(engine)) return null;
+        try { return Dx9Games.ForeignConf(g.ExePath) || rec.Dxvk9Dll == null && DxvkD3D9.Of(g.ExePath) == DxvkD3D9.Kind.OtherDxvk ? null : rec.DxvkOverlayOff; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+    }
+
+    bool OnDxvk(EngineInfo? engine) => OperatingSystem.IsWindows() && OwnDriver == GpuVendor.Nvidia && Dx9Reader.Is(engine) && engine!.Unsupported == null;
+
+    /// <summary>A compiled DirectX 9 game whose DXVK is no longer in its folder (taken out by hand, by another program or an
+    /// update): it runs on DirectX 9, which reads nothing of the compile. Null otherwise.</summary>
+    string? DxvkGone(Game g, EngineInfo? engine) => OnDxvk(engine) && DxvkD3D9.Of(g.ExePath) == DxvkD3D9.Kind.None
+        ? "DXVK is no longer in its folder, so the game doesn't use the compile. Compile again to put it back" : null;
 
     /// <summary>Before a DirectX 9 compile: the game runs on DXVK from here on. Puts the shipped DLL beside the exe when its
     /// folder has none (after the anti-cheat and VAC check an install does, <see cref="RefuseAntiCheat"/>), and records
@@ -32,14 +53,14 @@ public sealed partial class ScsKiller
             case DxvkD3D9.Kind.Foreign:
                 throw new InvalidOperationException($"{game.Name}: {DxvkD3D9.ForeignReason}");
             case DxvkD3D9.Kind.Ours when rec.Dxvk9Dll != null:
-                return;
+                break;
             case DxvkD3D9.Kind.Ours:
                 RecordDxvk(id, rec, DxvkD3D9.Beside(game.ExePath));   // placed by a run whose record was lost: still SCSKiller's to take out
-                return;
+                break;
         }
-        RefuseAntiCheat(game, rec);
+        RefuseAntiCheat(game, rec, Dx9VacAccepted(game, rec));
         // recorded first: a crash between the two leaves a record whose removal finds nothing, never a DLL no record names
-        RecordDxvk(id, rec, Path.Combine(Path.GetDirectoryName(Path.GetFullPath(game.ExePath))!, DxvkD3D9.Dll));
+        RecordDxvk(id, rec, Path.Combine(Dx9Games.DllDir(game.ExePath), DxvkD3D9.Dll));
         string dll;
         try { dll = DxvkD3D9.Install(game, l => Log?.Report(l)); }
         catch (InvalidOperationException)
@@ -48,6 +69,9 @@ public sealed partial class ScsKiller
             throw;
         }
         if (!DxvkD3D9.IsOurs(dll)) RecordDxvk(id, rec, null);   // another DXVK appeared meanwhile: not SCSKiller's
+        else
+            try { Dx9Games.SetOverlay(game.ExePath, !rec.DxvkOverlayOff); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log?.Report($"{game.Name}: DXVK's overlay couldn't be set ({e.Message})"); }
     }
 
     void RecordDxvk(string id, GameRecord rec, string? dll)

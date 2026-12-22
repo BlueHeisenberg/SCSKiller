@@ -11,12 +11,13 @@ namespace SCSKiller.Core.Dx9;
 ///   - zip entries (deflate): Torque, Ogre, CryEngine 2 and many others' .zip/.pak/.pk3 archives, by local file header;
 ///   - zlib streams: MT Framework's .arc entries, Gamebryo's .bsa, and most in-house archives;
 ///   - Unreal Engine 3 compressed chunks (zlib or LZO blocks): cooked packages and their shader caches;
+///   - XNA's compressed .xnb content (LZX), when it is an effect (<see cref="DecodeXnb"/>, a whole file);
 ///   - Valve's LZMA blocks ("LZMA", sizes, properties): Source's .vcs shader files, loose or inside a .vpk (stored raw there).
 /// A container is named "&lt;kind&gt;@&lt;offset&gt;" (<see cref="Id"/>), which <see cref="Decode"/> takes to read it again; an
 /// Unreal Engine 3 chunk that decodes to more than <see cref="MaxOutput"/> is read in parts, "ue3@&lt;offset&gt;#&lt;part&gt;".</summary>
 public static class Dx9Unpack
 {
-    public const string Zip = "zip", Zlib = "zlib", Ue3 = "ue3", Lzma = "lzma";
+    public const string Zip = "zip", Zlib = "zlib", Ue3 = "ue3", Lzma = "lzma", Xnb = "xnb";
 
     /// <summary>A container that decodes to more than this is left out (a shader archive is far smaller), but an Unreal Engine
     /// 3 chunk, read in parts of <see cref="PartBytes"/> (a fully compressed package is one chunk: a map's can be bigger).</summary>
@@ -145,6 +146,7 @@ public static class Dx9Unpack
             Zlib => DecodeZlib(h, fileLength, off, out end),
             Ue3 => DecodeUe3(h, fileLength, off, 0, out end, out _, out _),
             Lzma => DecodeLzma(h, fileLength, off, out end),
+            Xnb => DecodeXnb(h, fileLength, out _),
             _ => null,
         };
     }
@@ -267,6 +269,38 @@ public static class Dx9Unpack
             return o.GetBuffer()[..(int)size];
         }
         catch (Exception e) when (e is not OperationCanceledException and not OutOfMemoryException) { return null; }   // the decoder's own errors on bad data
+    }
+
+    /// <summary>An .xnb file of XNA's with LZX content (flag 0x80): "XNB", platform, version, flags, the file's size, the
+    /// content's, then frames, each a big-endian u16 packed length for 32 KB, or 0xFF, u16 size, u16 packed. Null when it is
+    /// another kind of file, holds no effect (its first frame names its reader), or doesn't decode (<paramref name="why"/>).</summary>
+    internal static byte[]? DecodeXnb(SafeFileHandle h, long fileLength, out string? why)
+    {
+        why = null;
+        if (Read(h, 0, 14, fileLength) is not { } hd || !hd.AsSpan(0, 3).SequenceEqual("XNB"u8) || (hd[5] & 0xC0) != 0x80) return null;
+        long size = U32(hd, 10);
+        if (size is 0 or > MaxOutput || Read(h, 0, fileLength, fileLength) is not { } b) return null;
+        try
+        {
+            var output = new byte[size];
+            var lzx = new Lzx();
+            int at = 14, o = 0;
+            while (o < size)
+            {
+                int whole = 0x8000, packed;
+                if (at + 5 > b.Length) throw new InvalidDataException("cut");
+                if (b[at] == 0xFF) { whole = b[at + 1] << 8 | b[at + 2]; packed = b[at + 3] << 8 | b[at + 4]; at += 5; }
+                else { packed = b[at] << 8 | b[at + 1]; at += 2; }
+                whole = (int)Math.Min(whole, size - o);
+                if (packed == 0 || whole == 0 || packed > b.Length - at) throw new InvalidDataException("bad frame");
+                lzx.Frame(b, at, packed, output, o, whole);
+                at += packed;
+                if (o == 0 && output.AsSpan(0, Math.Min(whole, 4096)).IndexOf("EffectReader"u8) < 0) return null;
+                o += whole;
+            }
+            return output;
+        }
+        catch (Exception e) when (e is InvalidDataException or IndexOutOfRangeException) { why = "an XNA effect SCSKiller can't decode"; return null; }
     }
 
     /// <summary>Up to <paramref name="cap"/> bytes of a decoder; what it gave before failing (clean false) when that is
