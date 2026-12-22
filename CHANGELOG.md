@@ -4,6 +4,11 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Windows: With NVIDIA, FSR's pipelines compile after the game's own instead of before them, which could leave the whole
+  compile unused, as in Stellar Blade. Clear the game's cache and compile it again.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**

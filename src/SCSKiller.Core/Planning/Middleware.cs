@@ -664,11 +664,19 @@ public sealed class MiddlewarePacks(string dir)
     /// its blobs (a rehydrated hash-only recording whose DLL shaders the install reader couldn't give): written from the DLL</param>
     /// <param name="DropFromMain">keys of entries scskiller.db has without their blobs that the DLL can't give either:
     /// counted as skipped; the caller removes them from its work copy so they aren't replayed as failures</param>
+    /// <param name="Last">of <paramref name="Written"/>, the entries the caller writes itself, after the game's own pipelines
+    /// (<see cref="GoesLast"/>): their blobs are in gen.db already</param>
     public sealed record MaterializeResult(int Entries, int Written, int AlreadyRecorded, int Skipped, IReadOnlyDictionary<string, int> SkippedByDll,
-        int FilledFromDll = 0, IReadOnlySet<string>? DropFromMain = null);
+        int FilledFromDll = 0, IReadOnlySet<string>? DropFromMain = null, IReadOnlyList<Rec>? Last = null);
+
+    /// <summary>A pack of this DLL compiles after the game's own pipelines. NVIDIA's driver cache key can depend on what a process creates
+    /// first: Stellar Blade's 392,058 pipelines, compiled after FidelityFX's 112, went under keys the game never asks for. A
+    /// game creates an upscaler's pipelines when it turns it on, after its own. XeSS's stay in front: Unreal's plugin
+    /// starts it as the game opens.</summary>
+    static bool GoesLast(string dll) => Middleware.Classify(dll, null)?.Vendor != "intel";
 
     /// <summary>Writes the plan's pack entries ('M') into gen.db: each entry's shader containers read from this install's
-    /// copy of its DLL (read-only), then the entry. An entry is skipped when that copy doesn't hold one of its shaders (or
+    /// copy of its DLL (read-only), then the entry, but for those the caller writes last. An entry is skipped when that copy doesn't hold one of its shaders (or
     /// its root signature: neither in the plan nor in the DLL), or when the DLL isn't there. A DLL whose shaders an entry
     /// needs that can't be read, or whose folder's anti-cheat check couldn't finish, throws an IOException. One already in scskiller.db
     /// is left to it when every blob it uses is there too; otherwise its missing blobs come from the DLL (the record stays
@@ -690,7 +698,7 @@ public sealed class MiddlewarePacks(string dir)
         int entries = 0, done = 0, recorded = 0, filled = 0;
         var skipped = new SortedDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var drop = new HashSet<string>();
-        var pending = new List<Rec>();
+        var (pending, last) = (new List<Rec>(), new List<Rec>());
         foreach (var m in mRecords)
         {
             entries++;
@@ -716,10 +724,10 @@ public sealed class MiddlewarePacks(string dir)
             }
             foreach (var (h, b) in bytes) if (written.Add(h)) WriteBlob(gen, h, b);
             if (recordedHere) { recorded++; filled++; continue; }
-            pending.Add(e);
+            (GoesLast(dll) ? last : pending).Add(e);
             done++;
         }
         foreach (var e in pending) PsoDb.Write(gen, e.Tag, e.Payload); // after every blob, like templates
-        return new MaterializeResult(entries, done, recorded, skipped.Values.Sum(), skipped, filled, drop);
+        return new MaterializeResult(entries, done, recorded, skipped.Values.Sum(), skipped, filled, drop, last);
     }
 }

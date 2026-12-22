@@ -402,6 +402,9 @@ compiles.
   and is recorded (`'N'`) and replayed. So are NVAPI's pipeline creation flags, which are global and used only by ray
   tracing state objects: each state object takes the flags last set by any thread, and the warm never creates two at once
   under different flags.
+- **Order:** what a process creates first can change the key of what it creates next. Without a recording the D3D12
+  runtime's two PSOs go first (`Middleware.WriteRuntimeFirst`), and middleware packs, FidelityFX's among them, go after the
+  game's own pipelines, but for XeSS's (`MiddlewarePacks.GoesLast`).
 - **Granularity:** per stage, on shader and whole root signature only (`StateIndependentCache`, `PerStageCache`).
   Fixed-function state, formats and input layout aren't in the key, so synthesized state hits. View instancing is: a
   shader reading SV_ViewID gets the recording's, else its engine rule's (`vi.v1`), on every stage of its pipelines.

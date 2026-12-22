@@ -554,6 +554,7 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
         reader.ReadShaders(game, engine, shaders, (h, b) => { lock (gen) { WriteBlob(gen, h, b); written.Add(h); if (rtLibs.Contains(h)) rtBytes[h] = b; Steps.Value?.Invoke("shaders read from the game", ++pulled, shaders.Count); } }, ct); // missing ones: skipped below
         // middleware pack entries: shader bytes from this install's copy of the DLL, entries it lacks a shader of are skipped
         var packed = body.Where(r => r.Tag == 'M').ToList();
+        IReadOnlyList<Rec> packsLast = [];
         if (packed.Count > 0)
         {
             MiddlewarePacks.MaterializeResult m;
@@ -564,7 +565,8 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
                 finally { foreach (var file in new[] { mainDb, Path.Combine(workDir, "scskiller_gen.db"), Path.Combine(workDir, SkippedFile) }) File.Delete(file); }
                 throw;
             }
-            Log?.Report($"middleware packs: {m.Written} of {m.Entries} entries written, {m.AlreadyRecorded} already in the recording"
+            packsLast = m.Last ?? [];
+            Log?.Report($"middleware packs: {m.Written} of {m.Entries} entries written{(packsLast.Count > 0 ? $" ({packsLast.Count} after the game's own)" : "")}, {m.AlreadyRecorded} already in the recording"
                 + (m.FilledFromDll > 0 ? $" ({m.FilledFromDll} with their shaders from the DLL)" : "")
                 + (m.Skipped > 0 ? $", {m.Skipped} skipped (shader not in this install's {string.Join(", ", m.SkippedByDll.Select(s => $"{s.Key} ({s.Value})"))})" : ""));
             skipped += m.Skipped - (m.DropFromMain?.Count ?? 0); // the recorded ones are counted with the recording below
@@ -701,6 +703,7 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
             Write(gen, 'R', so);
             if (nv is { } x) { var r = new NvState(new Rec('R', so).Key, x.Slot, x.Space, 2, x.Options).ToRec(); Write(gen, r.Tag, r.Payload); }
         }
+        foreach (var r in packsLast) Write(gen, r.Tag, r.Payload);
         foreach (var r in tail.Where(r => tailKeys.Contains(r.Key))) Write(gen, r.Tag, r.Payload);
         if (movedCount > 0) Log?.Report($"{game.Name}: {leftOut.Count:N0} community ray tracing state objects left out (the plan's collections compile their libraries), {tailKeys.Count:N0} compiled last");
         File.WriteAllText(Path.Combine(workDir, SkippedFile), $"{skipped} {needsRecording}");
