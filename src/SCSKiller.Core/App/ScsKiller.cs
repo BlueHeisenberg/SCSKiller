@@ -906,7 +906,7 @@ public sealed partial class ScsKiller : IScsKiller
             else if (was.GetValueOrDefault(g.Id) is { } listed && listed.Game == g && !IsUnchecked(listed))
             {
                 var rec = Store.LoadGame(g.Id);
-                states.Add(listed with { Playing = IsPlaying(g.Id), NewShadersOverride = rec.NewShaders, RtSkipped = !RayTracing(rec), RayTracingOverride = rec.RayTracing, TraversalOverride = rec.Traversal, LeftOutOfAddAll = rec.LeftOutOfAddAll, DxvkOverlayOff = OverlayOff(g, rec, listed.Engine), DxvkVac = VacAnswer(g, rec, listed.Engine), SharedHashes = SharedHashesOn(g.Id, free: true), SharedChoice = SharedChoice(rec), CacheCapGB = rec.CacheCapGB, PlanCacheCapGB = rec.PlanCacheCapGB, ExeChosen = rec.ChosenExe != null });
+                states.Add(listed with { Playing = IsPlaying(g.Id), NewShadersOverride = rec.NewShaders, RtSkipped = !RayTracing(rec), RayTracingOverride = rec.RayTracing, TraversalOverride = rec.Traversal, LeftOutOfAddAll = rec.LeftOutOfAddAll, DxvkOverlayOff = OverlayOff(g, rec, listed.Engine), DxvkVac = VacAnswer(g, rec, listed.Engine, listed.Vac), SharedHashes = SharedHashesOn(g.Id, free: true), SharedChoice = SharedChoice(rec), CacheCapGB = rec.CacheCapGB, PlanCacheCapGB = rec.PlanCacheCapGB, ExeChosen = rec.ChosenExe != null });
                 driverStale.Add(rec.WarmedAt != null && !CurrentDriver(gpu, rec.WarmedDriverId, rec.WarmedDriverVersion));
             }
             else
@@ -1722,7 +1722,7 @@ public sealed partial class ScsKiller : IScsKiller
             rec = Store.LoadGame(g.Id);   // what the removal left
         }
         // SCSKiller's DXVK in a folder anti-cheat turned up in since (an unfinished check isn't a sighting): out, as an install would refuse it
-        if (rec.Dxvk9Dll != null && (vac && !Dx9VacAccepted(g, rec) || antiCheat != AntiCheat.None && !_unknown.ContainsKey(g.Id)) && TakeOutDxvk(g.Id, g.Name, vac ? "VAC found" : "anti-cheat found"))
+        if (rec.Dxvk9Dll != null && (vac && !rec.DxvkVac || antiCheat != AntiCheat.None && !_unknown.ContainsKey(g.Id)) && TakeOutDxvk(g.Id, g.Name, vac ? "VAC found" : "anti-cheat found"))
             rec = Store.LoadGame(g.Id);
         // anti-cheat seen: off the AGS app-name path for good (a risk session is let through separately, AgsEligible). VAC isn't
         // latched: AgsEligible checks it live, and Vac.Is also counts a Steam game whose data can't be read at that moment
@@ -1941,7 +1941,7 @@ public sealed partial class ScsKiller : IScsKiller
                 LastWarmUnbuilt = rec.LastWarmUnbuilt, LastWarmInvalid = rec.LastWarmInvalid, LastWarmUnsupported = rec.LastWarmUnsupported,
                 LastWarmTried = rec.LastWarmTried ?? rec.WarmedPlanCount, WarmedRoomLeft = rec.WarmedRoomLeft, LastWarmFailedBy = rec.LastWarmFailedBy,
                 Careful = cap != null ? new CarefulCompile(rec.Careful, rec.FirstLaunch?.Compiled, careful, recorded) : null,
-                DxvkOverlayOff = OverlayOff(g, rec, engine), DxvkVac = VacAnswer(g, rec, engine),
+                DxvkOverlayOff = OverlayOff(g, rec, engine), DxvkVac = VacAnswer(g, rec, engine, vac),
                 NewShadersOverride = rec.NewShaders, RtSkipped = rtSkipped, RayTracingOverride = rec.RayTracing, TraversalOverride = rec.Traversal, LeftOutOfAddAll = rec.LeftOutOfAddAll, SharedHashes = SharedHashesOn(g.Id, free: true), SharedChoice = SharedChoice(rec), CacheCapGB = rec.CacheCapGB, PlanCacheCapGB = rec.PlanCacheCapGB,
                 ApiOverride = rec.ApiOverride, ApiDetected = apiDetected, ExeChosen = rec.ChosenExe != null,
                 RecordedSinceWarm = pending.Recorded, NewOnly = status == GameStatus.Stale && !pending.Unknown && WarmChanged(g, rec, engine, gpuNow) == null, CommunityDbPsos = entry?.Psos ?? 0, PsoPerSecond = RateOn(rec, gpuNow.Id),

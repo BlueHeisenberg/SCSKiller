@@ -547,9 +547,9 @@ keyed on the exe's file name, so the game is moved onto DXVK and the warm fills 
   and a mod's `d3d9.dll` blocks the compile. SCSKiller takes its own copy out, only while it still holds the release's
   bytes, when the setting "Compile DirectX 9 games through DXVK" goes off, when anti-cheat or VAC shows up, or on
   uninstall.
-- **Games that load `d3d9.dll` from elsewhere** (`Dx9Games`). Garry's Mod's goes in `bin\win64`, beside the DLL that imports
-  it; it uses VAC, so nothing goes in until its page's switch is on (`GameRecord.DxvkVac`), and `SourceShaders` reads only
-  its archives' `.vcs` files, without those of more than 1,000 combinations. Terraria's XNA asks Windows for `d3d9.dll`, so
+- **Games that load `d3d9.dll` from elsewhere** (`Dx9Games`). A Source game's goes in `bin`, `bin\win64` or `bin\x64`,
+  beside the DLL that imports it, and `SourceShaders` reads only its `.vcs` files, without those of more than 1,000
+  combinations. In a VAC game nothing goes in until its page's switch is on (`GameRecord.DxvkVac`). Terraria's XNA asks Windows for `d3d9.dll`, so
   `SCSKillerXna.dll` (`src/SCSKiller.Xna`), which the game's `.exe.config` names as its AppDomainManager, loads DXVK's first.
   A `dxvk.conf` SCSKiller writes beside the exe turns DXVK's overlay on until the game's page hides it. All of it goes when
   DXVK does, and a file that isn't SCSKiller's is never touched.

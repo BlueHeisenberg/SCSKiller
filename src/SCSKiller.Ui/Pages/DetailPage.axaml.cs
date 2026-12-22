@@ -532,10 +532,20 @@ public sealed partial class DetailPage : UserControl, INavigable
         if (on != Vm.DxvkOverlayOffOn) Set((vm, p) => vm.DxvkOverlayPending = p, on, id => Host.Core.SetGameDxvkOverlayOff(id, on));
     }
 
-    void OnDxvkVacToggled(object? _, RoutedEventArgs __)
+    async void OnDxvkVacToggled(object? _, RoutedEventArgs __)
     {
         var on = DxvkVacSwitch.IsChecked == true;
-        if (on != Vm.DxvkVacOn) Set((vm, p) => vm.DxvkVacPending = p, on, id => Host.Core.SetGameDxvkVac(id, on));
+        if (on == Vm.DxvkVacOn) return;
+        var vm = Vm;
+        if (on)
+        {
+            vm.DxvkVacPending = true;   // the switch stays on until the dialog is answered
+            vm.Refresh();
+            var ok = await App.ConfirmAsync($"Use DXVK in {vm.Name} at your own risk?", Text($"{vm.Name} uses VAC. " + DetailVm.DxvkVacRisk), "Use DXVK");
+            vm.DxvkVacPending = null;
+            if (!ok) { vm.Refresh(); return; }
+        }
+        Set((v, p) => v.DxvkVacPending = p, on, id => Host.Core.SetGameDxvkVac(id, on));
     }
 
     void OnSharedToggled(object? _, RoutedEventArgs __)

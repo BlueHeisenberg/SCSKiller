@@ -74,7 +74,7 @@ stutter only, not traversal or streaming stutter, and a shader it couldn't find 
 
 - **NVIDIA and AMD**, DirectX 12 games, and DirectX 11 games on NVIDIA.
 - **DirectX 9 games on NVIDIA**, through DXVK: SCSKiller reads the game's shaders from its files, runs the game on
-  DXVK's Vulkan, and compiles them ahead. Never in games with anti-cheat or VAC.
+  DXVK's Vulkan, and compiles them ahead. Never in games with anti-cheat, and in one with VAC only if you accept the risk on its page.
 - **Finds your games** in Steam, Epic Games, EA app, GOG, Ubisoft Connect, Xbox (PC), Battle.net, PURPLE, HoYoPlay,
   Gaijin and the Riot Client, plus games you add yourself.
 - **Puts games known to stutter on top**, with the reason, and marks games whose engine prepares its shaders itself.

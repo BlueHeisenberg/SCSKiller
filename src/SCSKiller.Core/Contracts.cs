@@ -945,7 +945,7 @@ public interface IScsKiller
     void SetGameLeftOutOfAddAll(string gameId, bool on);
     /// <summary>Hides or shows DXVK's overlay (FPS, the graphics card) in a DirectX 9 game SCSKiller runs on DXVK, from its next start.</summary>
     void SetGameDxvkOverlayOff(string gameId, bool on);
-    /// <summary>The user's word that DXVK may go into this VAC game (Garry's Mod); off takes it out again.</summary>
+    /// <summary>The user's word that DXVK may go into this VAC game, at their own risk; off takes it out again. No other anti-cheat has one.</summary>
     void SetGameDxvkVac(string gameId, bool on);
     /// <summary>The game page's "Use shared shader hashes": off, nothing is downloaded for the game and its plans leave the downloads out.</summary>
     void SetGameUseShared(string gameId, bool? on);   // null = Settings.UseCommunityDb

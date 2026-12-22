@@ -10,7 +10,7 @@ namespace SCSKiller.Core.Dx9;
 /// scskiller_warm9 (staged under the game's exe name, on the same DLL) fills (<see cref="Dx9Plan"/>).
 /// SCSKiller only ever puts it beside an exe whose folder has no d3d9.dll, and takes it out only while its bytes are still the
 /// release's: a d3d9.dll the game ships, a mod's, or a DXVK the user put there is never touched. Its own place is recorded
-/// (GameRecord.Dxvk9Dll) so an uninstall finds it without a scan. Never in a folder with anti-cheat or VAC: the caller checks
+/// (GameRecord.Dxvk9Dll) so an uninstall finds it without a scan. Never in a folder with anti-cheat, and in a VAC game's only when its page's switch is on: the caller checks
 /// (ScsKiller.RefuseAntiCheat) before <see cref="Install"/>.</summary>
 public static class DxvkD3D9
 {
@@ -120,7 +120,7 @@ public static class DxvkD3D9
         try
         {
             if (File.Exists(dll) && IsOurs(dll)) File.Delete(dll);
-            Dx9Games.RemoveCompanions(Dx9Games.ExeDir(Path.GetDirectoryName(dll)!));
+            foreach (var dir in Dx9Games.ExeDirs(Path.GetDirectoryName(dll)!)) Dx9Games.RemoveCompanions(dir);
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)

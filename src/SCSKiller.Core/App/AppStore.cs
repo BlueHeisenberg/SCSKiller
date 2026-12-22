@@ -133,7 +133,7 @@ public sealed class GameRecord
     public string? RecorderExe { get; set; }                 // the game's exe while a recorder is installed: uninstall finds it without a scan
     public string? Dxvk9Dll { get; set; }                    // DXVK's d3d9.dll SCSKiller put beside the exe of a DirectX 9 game (Dx9.DxvkD3D9): taken out by hash, by the setting or an uninstall
     public bool DxvkOverlayOff { get; set; }                 // the game page's "Hide the FPS and graphics card overlay" (Dx9.Dx9Games.SetOverlay)
-    public bool DxvkVac { get; set; }                        // the user accepted DXVK in this VAC game (Dx9.Dx9Games.IsGarrysMod)
+    public bool DxvkVac { get; set; }                        // the user accepted the risk of DXVK in this VAC game, on its page (ScsKiller.SetGameDxvkVac)
     public string? RecorderInstallDir { get; set; }          // and its install root, for the running check
     public string? VulkanLayer { get; set; }                 // the Vulkan recorder's manifest registered for this game (VulkanLayer); null = none
     public string? VulkanLayerSha { get; set; }              // ...and the SHA-256 of the layer's copy beside it

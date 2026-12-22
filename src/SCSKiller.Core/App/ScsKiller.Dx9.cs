@@ -14,16 +14,16 @@ public sealed partial class ScsKiller
     {
         if (!Dx9Reader.Is(engine)) return null;
         if (!Settings.Dx9Dxvk) return Dx9Plan.OffReason;
-        if (vac && antiCheat == AntiCheat.None && Dx9Games.IsGarrysMod(g.ExePath)) return rec.DxvkVac ? null : Dx9Plan.AskVacReason;
-        if ((antiCheat != AntiCheat.None || vac) && DxvkD3D9.Of(g.ExePath) != DxvkD3D9.Kind.OtherDxvk) return Dx9Plan.AntiCheatReason;
+        if (!vac && antiCheat == AntiCheat.None || DxvkD3D9.Of(g.ExePath) == DxvkD3D9.Kind.OtherDxvk) return null;
+        if (antiCheat != AntiCheat.None) return Dx9Plan.AntiCheatReason;
+        if (!rec.DxvkVac) return Dx9Plan.AskVacReason;
         return null;
     }
 
-    /// <summary>Garry's Mod, whose player turned DXVK on for it on its page. VAC bans are permanent, so SCSKiller never decides
-    /// that alone, but the game is widely played on DXVK (Steam Deck, Linux).</summary>
-    static bool Dx9VacAccepted(Game g, GameRecord rec) => rec.DxvkVac && Dx9Games.IsGarrysMod(g.ExePath);
-
-    bool? VacAnswer(Game g, GameRecord rec, EngineInfo? engine) => OnDxvk(engine) && Dx9Games.IsGarrysMod(g.ExePath) ? rec.DxvkVac : null;
+    /// <summary>The page's switch for a VAC game: a ban is permanent, so SCSKiller never puts DXVK in one by itself, only once
+    /// the user turned it on there, warned each time. Null: not a VAC game, or it has a DXVK of its own already.</summary>
+    bool? VacAnswer(Game g, GameRecord rec, EngineInfo? engine, bool vac) =>
+        vac && OnDxvk(engine) && (rec.Dxvk9Dll != null || DxvkD3D9.Of(g.ExePath) != DxvkD3D9.Kind.OtherDxvk) ? rec.DxvkVac : null;
 
     bool? OverlayOff(Game g, GameRecord rec, EngineInfo? engine)
     {
@@ -58,7 +58,7 @@ public sealed partial class ScsKiller
                 RecordDxvk(id, rec, DxvkD3D9.Beside(game.ExePath));   // placed by a run whose record was lost: still SCSKiller's to take out
                 break;
         }
-        RefuseAntiCheat(game, rec, Dx9VacAccepted(game, rec));
+        RefuseAntiCheat(game, rec, vacAccepted: rec.DxvkVac);
         // recorded first: a crash between the two leaves a record whose removal finds nothing, never a DLL no record names
         RecordDxvk(id, rec, Path.Combine(Dx9Games.DllDir(game.ExePath), DxvkD3D9.Dll));
         string dll;

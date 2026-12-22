@@ -3,7 +3,7 @@ using SCSKiller.Core.Games;
 
 namespace SCSKiller.Core.Dx9;
 
-/// <summary>Garry's Mod's shaders: Source's .vcs files (version 6) in its archives, each with every combination of one shader's
+/// <summary>A Source game's shaders: its .vcs files (version 6), in its archives or loose, each with every combination of one shader's
 /// options in LZMA blocks. A shader with thousands of static combinations holds a million programs between a dozen files,
 /// of which a game uses some dozens, and NVIDIA's Vulkan cache addresses 4 GB: those files are left for the game to compile
 /// as it plays (<see cref="ManyCombos"/>), every other is read whole.</summary>
@@ -11,8 +11,17 @@ static class SourceShaders
 {
     public const int ManyCombos = 1000;
 
-    /// <summary>What the game mounts, in the order it looks: its own files, then Half-Life 2's and the platform's.</summary>
-    static readonly string[] Archives = [@"garrysmod\garrysmod_dir.vpk", @"sourceengine\hl2_misc_dir.vpk", @"platform\platform_misc_dir.vpk"];
+    static readonly EnumerationOptions Deep = new() { RecurseSubdirectories = true, MaxRecursionDepth = 5, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+
+    /// <summary>The archives in the order a game mounts them: its own, then Half-Life 2's and the platform's, which every Source
+    /// game falls back on.</summary>
+    static List<string> Archives(string exeDir) => GameFiles.EnumerateFiles(exeDir, "*_dir.vpk", new EnumerationOptions { RecurseSubdirectories = true, MaxRecursionDepth = 1, IgnoreInaccessible = true })
+        .OrderBy(p => Path.GetFileName(p) is var n && n.StartsWith("platform", StringComparison.OrdinalIgnoreCase) ? 2 : n.StartsWith("hl2", StringComparison.OrdinalIgnoreCase) ? 1 : 0)
+        .ThenBy(p => p, GameFiles.PathOrder).ToList();
+
+    /// <summary>Loose ones in &lt;mod&gt;\shaders, which win over the archives'.</summary>
+    static IEnumerable<string> Loose(string exeDir) => GameFiles.EnumerateDirectories(exeDir).Select(m => GameFiles.Find(m, "shaders")).Where(Directory.Exists)
+        .SelectMany(s => GameFiles.EnumerateFiles(s, "*.vcs", Deep)).Order(GameFiles.PathOrder);
 
     sealed record Vcs(string Name, string Archive, long Offset, int Length);
 
@@ -21,10 +30,10 @@ static class SourceShaders
     static List<Vcs> Files(string exeDir)
     {
         var all = new Dictionary<string, Vcs>(StringComparer.OrdinalIgnoreCase);
-        foreach (var rel in Archives)
+        foreach (var f in Loose(exeDir))
+            if (new FileInfo(f).Length is > 28 and < 256 << 20 and var length) all.TryAdd(Path.GetFileNameWithoutExtension(f), new Vcs(Path.GetFileNameWithoutExtension(f), f, 0, (int)length));
+        foreach (var dir in Archives(exeDir))
         {
-            var dir = GameFiles.Find(exeDir, rel);
-            if (!File.Exists(dir)) continue;
             using var pak = new ValvePak.Package();
             pak.Read(dir);
             foreach (var e in pak.Entries?.GetValueOrDefault("vcs") ?? [])

@@ -23,7 +23,7 @@ public static class Dx9Plan
     public const string WindowsOnly = "runs on DirectX 9: on Linux, Proton's DXVK compiles it (its Steam shader cache)";
     public const string NvidiaOnly = "runs on DirectX 9: SCSKiller compiles it through DXVK on NVIDIA only";
     public const string OffReason = "runs on DirectX 9: compiling it through DXVK is off in Settings";
-    public const string AntiCheatReason = "runs on DirectX 9 and has anti-cheat or VAC: SCSKiller doesn't put DXVK's d3d9.dll in its folder";
+    public const string AntiCheatReason = "runs on DirectX 9 and has anti-cheat: SCSKiller doesn't put DXVK's d3d9.dll in its folder";
 
     public const string AskVacReason = "runs on DirectX 9 and uses VAC: turn on \"Use DXVK in this game\" on its page to compile it";
 

@@ -4,9 +4,9 @@ using SCSKiller.Core.Games;
 namespace SCSKiller.Core.Dx9;
 
 /// <summary>DirectX 9 games that don't load d3d9.dll from beside their exe, so DXVK's goes elsewhere or needs help:
-///   - Garry's Mod (64-bit): bin\win64\shaderapidx9.dll imports it, and the game loads its DLLs with the search starting in
-///     their own folder. DXVK's goes in bin\win64; its dxvk.conf stays beside the exe, where DXVK looks. It uses VAC, so its
-///     page asks first (GameRecord.DxvkVac).
+///   - Source: shaderapidx9.dll, in bin or, for a 64-bit game, bin\win64 (Garry's Mod) or bin\x64, imports it, and the game
+///     loads its DLLs with the search starting in their own folder. DXVK's goes there; its dxvk.conf stays beside the exe,
+///     where DXVK looks. Black Mesa isn't one of these: it ships its own DXVK, for which its launcher has a mode.
 ///   - Terraria: XNA 4 lives in Windows' own folder and asks for "d3d9.dll" by name, which Windows never looks for beside the
 ///     game, but it gives a DLL already loaded under that name. A small .NET class (SCSKillerXna.dll), named by the game's
 ///     .exe.config as its AppDomainManager, loads DXVK's before the game's first line.</summary>
@@ -31,20 +31,31 @@ public static class Dx9Games
     static string Dir(string exe) => Path.GetDirectoryName(Path.GetFullPath(exe))!;
     static bool Named(string exe, string name) => Path.GetFileName(exe).Equals(name, StringComparison.OrdinalIgnoreCase);
 
-    public static bool IsGarrysMod(string exe) => Named(exe, "gmod_win64.exe") && Dir(exe) is var d
-        && File.Exists(GameFiles.Find(d, @"bin\win64\shaderapidx9.dll")) && File.Exists(GameFiles.Find(d, @"garrysmod\garrysmod_dir.vpk"));
+    static readonly string[] SourceBins = [@"bin\win64", @"bin\x64", "bin"];
+
+    /// <summary>The folder a Source game's renderer of the exe's bitness is in; null for a game that isn't one.</summary>
+    public static string? SourceBin(string exe)
+    {
+        if (Named(exe, "bms.exe")) return null;
+        foreach (var bin in SourceBins)
+            if (GameFiles.Find(Dir(exe), bin + @"\shaderapidx9.dll") is var dll && File.Exists(dll) && GameFiles.Is32Bit(dll) == GameFiles.Is32Bit(exe)) return Path.GetDirectoryName(dll);
+        return null;
+    }
 
     /// <summary>Terraria on XNA: its .xnb content, and neither FNA nor MonoGame (which draw another way) beside the exe.</summary>
     public static bool IsTerraria(string exe) => Named(exe, "Terraria.exe") && Dir(exe) is var d && Directory.Exists(GameFiles.Find(d, "Content"))
         && !File.Exists(GameFiles.Find(d, "FNA.dll")) && !File.Exists(GameFiles.Find(d, "MonoGame.Framework.dll"));
 
     /// <summary>The folder the game loads d3d9.dll from.</summary>
-    public static string DllDir(string exe) => IsGarrysMod(exe) ? Path.GetDirectoryName(GameFiles.Find(Dir(exe), @"bin\win64\shaderapidx9.dll"))! : Dir(exe);
+    public static string DllDir(string exe) => SourceBin(exe) ?? Dir(exe);
 
-    /// <summary>The exe's folder of a d3d9.dll placed in <see cref="DllDir"/>.</summary>
-    internal static string ExeDir(string dllDir) => new DirectoryInfo(dllDir) is { Name: var n, Parent: { Parent: { } up } bin }
-        && n.Equals("win64", StringComparison.OrdinalIgnoreCase) && bin.Name.Equals("bin", StringComparison.OrdinalIgnoreCase)
-        && File.Exists(GameFiles.Find(up.FullName, "gmod_win64.exe")) ? up.FullName : dllDir;
+    /// <summary>Where the exe of a d3d9.dll placed in <see cref="DllDir"/> may be: its folder, and the one above a bin on the way.</summary>
+    internal static IEnumerable<string> ExeDirs(string dllDir)
+    {
+        yield return dllDir;
+        for (var d = new DirectoryInfo(dllDir); d?.Parent != null && d.FullName.Length + 6 >= dllDir.Length; d = d.Parent)
+            if (d.Name.Equals("bin", StringComparison.OrdinalIgnoreCase)) yield return d.Parent.FullName;
+    }
 
     /// <summary>XNA's own assembly, whose shaders draw what a game gives none for. Null: not there.</summary>
     internal static string? XnaFramework()

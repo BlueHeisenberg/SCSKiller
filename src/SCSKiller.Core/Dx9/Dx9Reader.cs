@@ -88,7 +88,7 @@ public sealed class Dx9Reader : IEngineReader
     /// other API (D3D9On12 is DirectX 12's).</summary>
     public static string? ApiOf(Game game)
     {
-        if (Dx9Games.IsGarrysMod(game.ExePath) || Dx9Games.IsTerraria(game.ExePath)) return DxvkBeside(game.ExePath) ? ApiDxvk : Api;
+        if (Dx9Games.SourceBin(game.ExePath) != null || Dx9Games.IsTerraria(game.ExePath)) return DxvkBeside(game.ExePath) ? ApiDxvk : Api;
         string api;
         try { api = UnityReader.OldDx9Data(game) != null ? Api : UnityReader.Find(game) != null ? new UnityReader().Detect(game)?.GraphicsApi ?? "" : CarvedReader.Api(game); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { return null; }
@@ -223,15 +223,16 @@ public sealed class Dx9Reader : IEngineReader
     static long Walk(Game game, bool detect, Hit hit, Func<bool> enough, CancellationToken ct, Action<string, string>? unread = null)
     {
         long read = 0;
-        if (Dx9Games.IsGarrysMod(game.ExePath))   // its archives' .vcs files alone: the rest is maps, models and workshop content
+        if (Dx9Games.SourceBin(game.ExePath) != null)   // its .vcs files alone: the rest is maps, models and workshop content
         {
+            var any = false;
             using var handles = new Handles();
             read = SourceShaders.Blocks(Path.GetDirectoryName(game.ExePath)!, (archive, off) =>
             {
                 var id = Dx9Unpack.Id(Dx9Unpack.Lzma, off);
-                if (Dx9Unpack.Decode(handles.Of(archive), id) is { } bytes) Dx9Carver.Carve(bytes, (o, p) => hit(archive, id, o, bytes.AsSpan(o, p.Length), p));
+                if (Dx9Unpack.Decode(handles.Of(archive), id) is { } bytes) any |= Dx9Carver.Carve(bytes, (o, p) => hit(archive, id, o, bytes.AsSpan(o, p.Length), p)) > 0;
             }, enough, ct, unread);
-            return read;
+            if (any) return read;   // none: an older .vcs format, read as any other game's files
         }
         if (UnityData(game) is { } data)
             try

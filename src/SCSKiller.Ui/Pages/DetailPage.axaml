@@ -389,7 +389,7 @@
                                               IsCheckedChanged="OnDxvkVacToggled" AutomationProperties.Name="Use DXVK in this game" />
                             </Grid>
                             <c:InfoBar IsClosable="False" Severity="Warning" Title="This game uses VAC"
-                                       Message="Compiling puts DXVK's d3d9.dll in its folder. Many people play it on DXVK, but Valve doesn't say it is safe, and a VAC ban is permanent." />
+                                       Message="{x:Static m:DetailVm.DxvkVacRisk}" />
                         </StackPanel>
                         <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12" IsVisible="{Binding HasDxvkOverlay}">
                             <StackPanel Spacing="2">
