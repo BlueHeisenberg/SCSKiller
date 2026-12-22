@@ -469,6 +469,8 @@ public sealed class FakeScsKiller : IScsKiller
         return true;
     }
 
+    public Core.Vendors.PlayedCheck CheckAfterPlaying(string gameId) => new(48_212, 15_416, 0, 40, 12, 320, 96, 0, false);
+
     public void PauseQueue() => Update(() => { paused = true; return SetCurrent(q => q.Stage == QueueStage.Warming ? q with { Stage = QueueStage.Paused } : q); });
     public void ResumeQueue() => Update(() => { paused = false; return SetCurrent(q => q.Stage == QueueStage.Paused ? q with { Stage = QueueStage.Warming } : q); });
     public void StopQueue() => Update(() => { paused = running = false; return SetCurrent(q => q with { Stage = QueueStage.Stopped }); });

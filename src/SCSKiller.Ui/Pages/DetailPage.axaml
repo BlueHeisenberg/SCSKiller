@@ -151,6 +151,9 @@
                             <Button Content="Rate this compile" Click="OnSendReport" IsEnabled="{Binding CanReport}" />
                         </Panel>
                         <Button Content="Report a problem" Click="OnReportProblem" ToolTip.Tip="Send the SCSKiller team what went wrong with this game" />
+                        <Panel Background="Transparent" ToolTip.Tip="{Binding PlayedCheckTip}" IsVisible="{Binding ShowPlayedCheck}">
+                            <Button Content="Check after playing" Click="OnCheckAfterPlaying" IsEnabled="{Binding CanCheckPlayed}" />
+                        </Panel>
                         <Panel Background="Transparent" ToolTip.Tip="{Binding ClearCacheTip}" IsVisible="{Binding ShowClearCache}">
                             <Button Content="{Binding ClearCacheText}" Click="OnClearCache" IsEnabled="{Binding CanClearCache}" />
                         </Panel>

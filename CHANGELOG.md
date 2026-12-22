@@ -4,6 +4,11 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Added**
+
+- Windows, NVIDIA: **Check after playing** on a game's page shows how many of the compiled shaders the game used and how
+  many it compiled itself. On driver 621 and later it is off for DirectX 12 games.
+
 ## [1.4.10] - 2026-12-09
 
 **Fixed**

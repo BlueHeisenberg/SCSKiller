@@ -825,6 +825,11 @@ public interface IScsKiller
     /// another vendor.</summary>
     void SetCarefulCompile(string gameId, bool on);
 
+    /// <summary>NVIDIA on Windows: what the game used of its last compile and what it compiled itself since. Reads the game's
+    /// driver cache files, up to some GB: not on the UI thread. InvalidOperationException when it can't tell
+    /// (<see cref="App.ScsKiller.PlayedCheckWhyNot"/>, the game runs or compiles).</summary>
+    Vendors.PlayedCheck CheckAfterPlaying(string gameId) => throw new InvalidOperationException("not available");
+
     void SetNewShadersMode(string gameId, NewShadersMode? value);
 
     /// <summary>Sets the override On; throws InvalidOperationException when it can't install now (a running game gets it on exit).</summary>

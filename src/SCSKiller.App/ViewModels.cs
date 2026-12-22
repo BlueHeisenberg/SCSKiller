@@ -1033,6 +1033,11 @@ public sealed class DetailVm(string id) : Bindable
     public string ClearCacheTip => BaInProgressAny ? BaBusyTip : HasCache ? "Deletes this game's shader caches (the driver's and Windows', and the game's own if you choose) so its next run starts cold"
         : "SCSKiller learns this game's driver cache files the first time it compiles it or sees it running";
 
+    public bool ShowPlayedCheck => App.Core.Vendor.Vendor == GpuVendor.Nvidia && ShowClearCache;
+    string? PlayedCheckWhyNot => BaInProgressAny ? BaBusyTip : ScsKiller.PlayedCheckWhyNot(s, App.Core.Vendor.Gpu);
+    public bool CanCheckPlayed => PlayedCheckWhyNot == null;
+    public string PlayedCheckTip => PlayedCheckWhyNot ?? "After playing, shows how much of the compile the game used and what it compiled itself";
+
     // Rate this compile (CompatReport) and what players with a similar system reported (CompatFeed)
     string? ReportWhyNot => CompatReport.WhyNot(s, ScsKiller.PackGpu(App.Core.Vendor.Vendor));
     public bool CanReport => ReportWhyNot == null;

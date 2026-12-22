@@ -133,6 +133,9 @@
                             <Button Content="Rate this compile" Click="OnSendReport" IsEnabled="{x:Bind Vm.CanReport, Mode=OneWay}" />
                         </Grid>
                         <Button Content="Report a problem" Click="OnReportProblem" ToolTipService.ToolTip="Send the SCSKiller team what went wrong with this game" />
+                        <Grid Background="Transparent" ToolTipService.ToolTip="{x:Bind Vm.PlayedCheckTip, Mode=OneWay}" Visibility="{x:Bind Vm.ShowPlayedCheck, Mode=OneWay}">
+                            <Button Content="Check after playing" Click="OnCheckAfterPlaying" IsEnabled="{x:Bind Vm.CanCheckPlayed, Mode=OneWay}" />
+                        </Grid>
                         <Grid Background="Transparent" ToolTipService.ToolTip="{x:Bind Vm.ClearCacheTip, Mode=OneWay}" Visibility="{x:Bind Vm.ShowClearCache, Mode=OneWay}">
                             <Button Content="{x:Bind Vm.ClearCacheText, Mode=OneWay}" Click="OnClearCache" IsEnabled="{x:Bind Vm.CanClearCache, Mode=OneWay}" />
                         </Grid>

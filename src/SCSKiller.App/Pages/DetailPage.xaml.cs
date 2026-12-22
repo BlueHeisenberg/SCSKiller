@@ -532,6 +532,25 @@ public sealed partial class DetailPage : Page
         vm.Refresh();   // the switch shows the real state, even after a failure
     }
 
+    async void OnCheckAfterPlaying(object _, RoutedEventArgs __)
+    {
+        var id = Vm.Row.Id;
+        var text = new TextBlock { TextWrapping = TextWrapping.Wrap, Text = "Reading the driver's cache…" };
+        _ = Read();
+        await App.ShowAsync(new ContentDialog { XamlRoot = XamlRoot, Title = "Check after playing", Content = text, CloseButtonText = "Close" });
+
+        // fills in while the dialog is open: a big cache takes seconds
+        async Task Read()
+        {
+            try
+            {
+                var check = await Task.Run(() => App.Core.CheckAfterPlaying(id));
+                text.Text = string.Join("\n\n", [check.Headline, .. check.Details]);
+            }
+            catch (Exception ex) { text.Text = Describe(ex); }
+        }
+    }
+
     async void OnClearCache(object _, RoutedEventArgs __)
     {
         var (vm, id) = (Vm, Vm.Row.Id);

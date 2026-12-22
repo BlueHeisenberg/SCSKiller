@@ -725,6 +725,34 @@ public sealed partial class ScsKiller
             ? $"The {OtherApps.ToLowerInvariant()} group ({Format.Bytes(inv.Bytes(CacheGroupKind.Unattributed))}) is included: apps and games outside SCSKiller build their caches again too."
             : $"The {OtherApps.ToLowerInvariant()} group ({Format.Bytes(inv.Bytes(CacheGroupKind.Unattributed))}) is kept unless you tick it.");
 
+    /// <summary>Why <see cref="CheckAfterPlaying"/> can't tell for the game as it stands; null = it can.</summary>
+    public static string? PlayedCheckWhyNot(GameState s, GpuInfo gpu) =>
+        s.Engine is { } e && VulkanPlan.IsVulkan(e) ? "It reads DirectX shaders only, and this game runs on Vulkan"
+        : s.WarmedAt == null ? "Compile this game, then play it for a few minutes"
+        : s.WarmedDriverVersion != gpu.DriverVersion ? "The driver changed since the last compile. Compile this game again, then play it for a few minutes"
+        : KeepsD3DSCache(gpu.DriverVersion) && HasD3D12(s.Plan) ? "From driver 621, NVIDIA keeps DirectX 12 shaders where this check can't read them"
+        : null;
+
+    static bool HasD3D12(PlanStats? st) => st is not { D3D11Shaders: > 0 } || st.Recorded + st.Generated + st.MiddlewareItems > 0;
+
+    public PlayedCheck CheckAfterPlaying(string gameId)
+    {
+        var s = Find(gameId);
+        if (AppCache is not NvidiaAppCache nv) throw new InvalidOperationException("This check is for NVIDIA GPUs on Windows.");
+        if (PlayedCheckWhyNot(s, Vendor.Gpu) is { } why) throw new InvalidOperationException(why + ".");
+        lock (_lock)
+            if (_current == gameId) throw new InvalidOperationException($"{s.Game.Name} is compiling.");
+        if (CacheInUse(s.Game)) throw new InvalidOperationException($"{s.Game.Name} is running. Close it and check again.");
+        var rec = Store.LoadGame(gameId);
+        if (rec.WarmedAt is not { } at) throw new InvalidOperationException("Compile this game, then play it for a few minutes.");
+        // what a stopped compile made since would count as the game's
+        if (rec.ResumeAt > 0 || rec.StoppedCreated != null) throw new InvalidOperationException("The last compile stopped before its end. Finish it, then play the game for a few minutes.");
+        var exe = rec.WarmedExeName ?? Path.GetFileName(s.Game.ExePath);
+        return NvidiaCacheCheck.Read(nv.Dir, exe, [.. rec.WarmedKeys ?? rec.CacheKeys, .. rec.GameKeys, .. NvidiaAppCache.HintKeys(exe)], at, rec.LastWarmTime ?? default,
+            name => rec.WarmedFileUsed is { } used && used.TryGetValue(name, out var bytes) ? bytes : rec.WarmedFiles?.Contains(name) == false ? 0 : null,
+            d3d11: !HasD3D12(s.Plan), alsoD3D11: s.Plan is { D3D11Shaders: > 0 });
+    }
+
     /// <summary>The D3DSCache folders of the games running now, whose dbs the runtime holds open: never read.</summary>
     HashSet<string> RunningD3DSCache() => Games.Where(s => CacheInUse(s.Game))
         .SelectMany(s => D3DSCacheNames(Store.LoadGame(s.Game.Id)).Append(D3DSCache.FolderName(s.Game.ExePath))
