@@ -4,6 +4,8 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+- Windows: prepare Black Ops 4's DirectX 11 shaders from its Battle.net FastFiles and their binary delta patches.
+
 ## [1.4.11] - 2026-12-22
 
 **Fixed**

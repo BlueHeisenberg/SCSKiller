@@ -30,12 +30,19 @@ public sealed class BattleNetSource : IGameSource, ILeavesOut
                 if (key?.GetValue("Publisher") as string != "Blizzard Entertainment") continue;
                 if (key.GetValue("DisplayName") is not string name || name == "Battle.net") continue;
                 if (key.GetValue("InstallLocation") is not string install || leftOut(install) || !Directory.Exists(install)) continue;
-                if (GameFiles.FindExe(install) is not { } exe) continue;
-                var code = key.GetValue("UninstallString") is string uninst ? Regex.Match(uninst, @"--uid=(\S+)").Groups[1].Value : "";
-                if (code.Length == 0) code = Regex.Replace(name, @"\W+", "").ToLowerInvariant();
-                games.Add(new Game($"battlenet:{code}", name, Store.Other, install, exe));
+                if (InstalledGame(name, install, key.GetValue("UninstallString") as string) is { } game) games.Add(game);
             }
             catch (Exception e) when (e is not OperationCanceledException) { GameFiles.Skip("Battle.net", sub, e); }
         return games;
+    }
+
+    internal static Game? InstalledGame(string name, string install, string? uninstall)
+    {
+        var code = uninstall == null ? "" : Regex.Match(uninstall, @"--uid=(\S+)").Groups[1].Value;
+        if (code.Length == 0) code = Regex.Replace(name, @"\W+", "").ToLowerInvariant();
+        var exe = code == Treyarch.BlackOps4Reader.Product
+            ? Path.Combine(install, Treyarch.BlackOps4Reader.Executable)
+            : GameFiles.FindExe(install);
+        return exe != null && File.Exists(exe) ? new Game($"battlenet:{code}", name, Store.Other, install, exe) : null;
     }
 }
