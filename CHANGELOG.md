@@ -4,6 +4,11 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Linux: On Fedora Atomic systems such as Bazzite, paths in the log and the command line's output no longer show the home
+  folder as `/var~` (`/var~/.local/share/Steam`) instead of `~`.
+
 ## [1.4.11] - 2026-12-22
 
 **Fixed**

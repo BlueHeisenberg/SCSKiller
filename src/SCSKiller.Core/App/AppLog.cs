@@ -93,7 +93,7 @@ public sealed partial class AppLog : IProgress<string>
     {
         var spellings = profiles
             .OfType<string>()
-            .SelectMany(p => new[] { p, ShortPath(p), p.StartsWith("/var/home/") ? p[4..] : null })   // Fedora Atomic: /home links to /var/home
+            .SelectMany(p => new[] { p, ShortPath(p), p.StartsWith("/var/home/") ? p[4..] : p.StartsWith("/home/") ? "/var" + p : null })   // Fedora Atomic: /home links to /var/home
             .Select(p => (Rooted: p?.StartsWith('/') == true, Parts: (p ?? "").Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries)))
             .Where(p => p.Parts.Length >= (p.Rooted ? 1 : 2))   // never a bare Windows drive
             // a rooted (Linux) profile seen through Wine's drive (Z:\home\bob) takes the drive with it
