@@ -11,7 +11,7 @@
   <a href="https://github.com/BlueHeisenberg/SCSKiller/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/BlueHeisenberg/SCSKiller"></a>
   <a href="https://github.com/BlueHeisenberg/SCSKiller/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/BlueHeisenberg/SCSKiller/total"></a>
   <a href="LICENSE"><img alt="Licence: GPL-3.0-or-later" src="https://img.shields.io/badge/licence-GPL--3.0--or--later-blue"></a>
-  <a href="https://www.patreon.com/SCSKiller"><img alt="Patreon" src="https://img.shields.io/badge/Patreon-support-f96854?logo=patreon&logoColor=white"></a>
+  <a href="https://support.scskiller.com"><img alt="Patreon" src="https://img.shields.io/badge/Patreon-support-f96854?logo=patreon&logoColor=white"></a>
   <a href="https://discord.gg/st7C4yCTcN"><img alt="Discord" src="https://img.shields.io/badge/Discord-join-5865f2?logo=discord&logoColor=white"></a>
 </p>
 
@@ -20,7 +20,7 @@
   ·
   <a href="https://github.com/BlueHeisenberg/SCSKiller/releases/latest">Download</a>
   ·
-  <a href="https://www.patreon.com/SCSKiller">Patreon</a>
+  <a href="https://support.scskiller.com">Patreon</a>
   ·
   <a href="https://discord.gg/st7C4yCTcN">Discord</a>
   ·
@@ -62,8 +62,9 @@ record can still compile in game.
   apart from other hitches. They stay on your PC.
 - **Before and after** records a game cold and compiled, and reports the difference.
 - **Play button** that starts the game through its store.
-- **Community shader hash database** for Patreon supporters: other players' recordings, so your games are covered
-  without recording them first. Sharing yours is opt-in, anonymous and hash-only.
+- **Community shader hash database** for Patreon supporters: other players' recordings, so more games are covered
+  without recording them first. Sharing yours is opt-in, contains no shader code and is never
+  tied to your Patreon.
 - **Leaves anti-cheat games alone** beyond reading their files: no injecting and no recorder, except in a session you
   allow per game, at your own risk: without EasyAntiCheat for ELDEN RING and ARMORED CORE VI, or in games with
   anti-cheat once you turn on "Allow the recorder in games with anti-cheat (at your own risk)".
@@ -161,13 +162,19 @@ with the bug or game request template.
 
 ## Support the project
 
-The app is free and stays free. [Patreon](https://www.patreon.com/SCSKiller) pays for the servers behind the community
-database. Sign in with Patreon in Settings to unlock your tier.
+The app is free and stays free. Every Patreon tier or donation helps pay for the servers, AI subscriptions, app certificates
+and the time it takes to support new games and updates.
+
+**Monthly membership with perks: [Patreon](https://support.scskiller.com).** Sign in with Patreon in the app to unlock the database and the builds of your tier.
 
 | Tier | You get |
 |---|---|
-| **Patreon supporter** | The community shader hash database, and beta builds |
-| **Patreon backer** | All of that, plus alpha builds and priority on game requests |
+| **Supporter** | The community database: recordings shared by other players, so more games compile fully without recording them yourself<br>Priority support at #supporters-support on [Discord](https://discord.gg/st7C4yCTcN)<br>Beta builds<br>Supporter role on [Discord](https://discord.gg/st7C4yCTcN) |
+| **Backer** | Everything in Supporter<br>Alpha builds with the newest features first, installed through the app's updater<br>Higher Priority support at #backer-support on [Discord](https://discord.gg/st7C4yCTcN)<br>Priority for your game requests in #backers-game-request on [Discord](https://discord.gg/st7C4yCTcN)<br>Backer role on [Discord](https://discord.gg/st7C4yCTcN) |
+| **Premium** | Everything in Backer<br>Highest priority at #premium-support on [Discord](https://discord.gg/st7C4yCTcN)<br>Top priority for your game requests in #premium-game-request on [Discord](https://discord.gg/st7C4yCTcN)<br>Premium role on [Discord](https://discord.gg/st7C4yCTcN) |
+
+**Voluntary tips: [Ko-fi](https://ko-fi.com/blueheisenberg), [GitHub Sponsors](https://github.com/sponsors/BlueHeisenberg).**
+Tips are donations: they don't unlock tiers, builds, roles or anything else. If you want the perks, please use Patreon.
 
 ## Star history
 
@@ -196,7 +203,7 @@ dotnet build SCSKiller.slnx -c Release
 
 - GitHub: https://github.com/BlueHeisenberg/SCSKiller
 - Website: https://scskiller.com
-- Patreon: https://www.patreon.com/SCSKiller
+- Patreon: https://support.scskiller.com
 - Discord: https://discord.gg/st7C4yCTcN
 - X: https://x.com/SCSKiller
 
