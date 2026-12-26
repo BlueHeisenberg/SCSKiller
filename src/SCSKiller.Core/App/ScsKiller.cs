@@ -4290,6 +4290,8 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>The game's build as last read, without a look at its drive: the game page asks on the window's thread. Null: not read since the start.</summary>
     static string? BuildSeen(Game g) => g.Version ?? _exeStamps.GetValueOrDefault(g.ExePath);
 
+    static string IndexBuildStamp(Game g) => ExeStamp(g) + UnityReader.HearthstoneStamp(g);
+
     public IReadOnlyList<GameState> StaleGames() => Games.Where(s => s.Status == GameStatus.Stale).ToList();
     public IReadOnlyList<GameState> DriverStaleGames()
     {
@@ -6546,9 +6548,13 @@ public sealed partial class ScsKiller : IScsKiller
                                   || File.Exists(Path.Combine(Store.GameDir(gameId), "recording.all.db"));
 
     /// <summary>The install is the build last indexed, by what tells a game update (as <see cref="WarmChanged"/>): the
-    /// store's build id, or without one the exe's size and write time.</summary>
+    /// store's build id, or without one the index build stamp (the exe and, for Hearthstone, its Unity files).</summary>
     static bool IndexIsInstalled(Game g, GameRecord r) =>
-        g.Version != null && r.IndexGameVersion != null ? g.Version == r.IndexGameVersion : r.IndexExeStamp == ExeStamp(g);
+        g.Version != null && r.IndexGameVersion != null && !UnityReader.IsHearthstone(g)
+            ? g.Version == r.IndexGameVersion : IndexedBuild(g, r);
+
+    static bool IndexedBuild(Game g, GameRecord r) =>
+        (g.Version == null || r.IndexGameVersion == null || g.Version == r.IndexGameVersion) && r.IndexExeStamp == IndexBuildStamp(g);
 
     /// <summary>The shaders the install gives back, by the index of exactly this build (index.shaders); null when that isn't
     /// known (the game changed since it was indexed, or never was), and the recording then keeps every shader's bytes.</summary>
@@ -6646,7 +6652,7 @@ public sealed partial class ScsKiller : IScsKiller
     /// the recording without the bytes the install gives back, and the keys file naming its shaders.</summary>
     ShaderIndex Index(Game g, EngineInfo engine, GameRecord rec, CancellationToken ct)
     {
-        var stamp = ExeStamp(g);   // before the read: an update while it runs shows as another build
+        var stamp = IndexBuildStamp(g);   // before the read: an update while it runs shows as another build
         ShaderIndex index;
         if (VulkanPlan.IsVulkan(engine))   // planned from its recording alone
         {
@@ -6837,7 +6843,7 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>The exe too: a store's build id is only the listed one until the next scan, and the watcher re-arms an
     /// update before that.</summary>
-    static bool Indexed(Game g, GameRecord rec) => rec.IndexContentHash != null && IndexIsInstalled(g, rec) && rec.IndexExeStamp == ExeStamp(g);
+    static bool Indexed(Game g, GameRecord rec) => rec.IndexContentHash != null && IndexedBuild(g, rec);
 
     /// <summary>A stamped recorder of a build with no index records every shader with its bytes (about 36 KB each: thousands of
     /// them filled the recording limit within minutes) until a compile indexes it: indexed in the background instead, so the
@@ -6846,7 +6852,7 @@ public sealed partial class ScsKiller : IScsKiller
     void IndexForRecorder(Game g)
     {
         if (!ManageRecorders || Games.FirstOrDefault(s => s.Game.Id == g.Id) is not { Engine: { Unsupported: null, Encrypted: false } }
-            || Store.LoadGame(g.Id) is var rec && (Indexed(g, rec) || rec.IndexFailedStamp == ExeStamp(g)))
+            || Store.LoadGame(g.Id) is var rec && (Indexed(g, rec) || rec.IndexFailedStamp == IndexBuildStamp(g)))
         {
             _indexStops.TryRemove(g.Id, out _);
             _indexStopWhy.TryRemove(g.Id, out _);
@@ -6893,13 +6899,13 @@ public sealed partial class ScsKiller : IScsKiller
             if (own == null) return;   // a compile indexes it
             var rec = Store.LoadGame(id);
             if (Indexed(g, rec)) return;
-            stamp = ExeStamp(g);
+            stamp = IndexBuildStamp(g);
             read = true;
             var index = Index(g, engine, rec, ct);
             _indexStops.TryRemove(id, out _);
             _indexStopWhy.TryRemove(id, out _);
             Log?.Report($"{name}: {index.Shaders.Count:N0} shaders read from the game's files: the recorder records them by hash only");
-            again = Indexed(g, rec) ? null : g;   // the exe changed during the read: its re-arm found this job running
+            again = Indexed(g, rec) ? null : g;   // the build changed during the read: its re-arm found this job running
         }
         catch (OperationCanceledException)
         {
