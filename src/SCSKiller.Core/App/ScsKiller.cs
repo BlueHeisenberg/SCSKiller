@@ -224,7 +224,7 @@ public sealed partial class ScsKiller : IScsKiller
     public static string? SharedPackDir(string dataDir, GpuVendor v) => PackGpu(v) is { } gpu ? Path.Combine(dataDir, "community", "packs", gpu) : null;
 
     /// <summary>Unreal first, then the engines whose archives the carver can't see into (FromSoftware, Unity, RE Engine,
-    /// REDengine 3, Dagor, Source 2, RAGE, Naughty Dog, Santa Monica, Nixxes, Tank, Decima, Luminous, ForzaTech, BlackSpace, StarEngine, Swarm, Snowdrop, Frostbite, CryEngine) or whose pipelines and root signatures it doesn't know (Northlight), then the generic raw DXBC/DXIL carver.</summary>
+    /// REDengine 3, Dagor, Source 2, RAGE, Naughty Dog, Santa Monica, Nixxes, Tank, Treyarch, Decima, Luminous, ForzaTech, BlackSpace, StarEngine, Swarm, Snowdrop, Frostbite, CryEngine) or whose pipelines and root signatures it doesn't know (Northlight), then the generic raw DXBC/DXIL carver.</summary>
     public static IEngineReader DefaultReaders(string? dataDir = null)
     {
         dataDir ??= AppStore.DefaultDir;
@@ -237,6 +237,7 @@ public sealed partial class ScsKiller : IScsKiller
             (SantaMonica.SantaMonicaReader.Family, new SantaMonica.SantaMonicaReader()),
             (Nixxes.NixxesReader.Family, new Nixxes.NixxesReader()),
             (Tank.TankReader.Family, new Tank.TankReader()),
+            (Treyarch.BlackOps4Reader.Family, new Treyarch.BlackOps4Reader()),
             (Decima.DecimaReader.Family, new Decima.DecimaReader(dataDir)),
             (Luminous.LuminousReader.Family, new Luminous.LuminousReader()),
             (ForzaTech.ForzaTechReader.Family, new ForzaTech.ForzaTechReader()),

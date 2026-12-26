@@ -145,27 +145,58 @@ public static class StaticContainer
         int from = 0, to = 0;
         foreach (var c in b.Chunks)
         {
-            var chunk = raw.AsSpan(from, c.Encoded);
-            switch (chunk[0])
-            {
-                case (byte)'N':
-                    if (chunk.Length - 1 != c.Decoded) return null;
-                    chunk[1..].CopyTo(output.AsSpan(to));
-                    break;
-                case (byte)'Z':
-                    try
-                    {
-                        using var z = new ZLibStream(new MemoryStream(raw, from + 1, c.Encoded - 1), CompressionMode.Decompress);
-                        if (z.ReadAtLeast(output.AsSpan(to, c.Decoded), c.Decoded, throwOnEndOfStream: false) != c.Decoded) return null;
-                    }
-                    catch (InvalidDataException) { return null; }
-                    break;
-                default: return null;
-            }
+            if (!DecodeChunk(raw, from, c, output.AsSpan(to, c.Decoded))) return null;
             from += c.Encoded;
             to += c.Decoded;
         }
         return output;
+    }
+
+    static bool DecodeChunk(byte[] raw, int from, Chunk chunk, Span<byte> output)
+    {
+        switch (raw[from])
+        {
+            case (byte)'N':
+                if (chunk.Encoded - 1 != output.Length) return false;
+                raw.AsSpan(from + 1, output.Length).CopyTo(output);
+                return true;
+            case (byte)'Z':
+                try
+                {
+                    using var z = new ZLibStream(new MemoryStream(raw, from + 1, chunk.Encoded - 1), CompressionMode.Decompress);
+                    return z.ReadAtLeast(output, output.Length, throwOnEndOfStream: false) == output.Length;
+                }
+                catch (InvalidDataException) { return false; }
+            default: return false;
+        }
+    }
+
+    /// <summary>Reads a large BLTE asset one chunk at a time. The caller owns the archive handle.</summary>
+    internal static Stream OpenDecoded(SafeFileHandle handle, Blob blob, CancellationToken ct)
+    {
+        long offset = blob.Offset + blob.HeaderSize;
+        int next = 0;
+        byte[] raw = [], output = [];
+        return new BlockReadStream(blob.Chunks.Sum(chunk => (long)chunk.Decoded), ReadBlock, ct);
+
+        ReadOnlyMemory<byte> ReadBlock()
+        {
+            while (next < blob.Chunks.Length)
+            {
+                ct.ThrowIfCancellationRequested();
+                var chunk = blob.Chunks[next++];
+                if (chunk.Encoded > MaxAsset + (1 << 20) || chunk.Decoded > MaxAsset)
+                    throw new InvalidDataException("BLTE chunk exceeds the decoder's size limit.");
+                if (raw.Length < chunk.Encoded) raw = new byte[chunk.Encoded];
+                if (output.Length < chunk.Decoded) output = new byte[chunk.Decoded];
+                if (RandomAccess.Read(handle, raw.AsSpan(0, chunk.Encoded), offset) != chunk.Encoded
+                    || !DecodeChunk(raw, 0, chunk, output.AsSpan(0, chunk.Decoded)))
+                    throw new InvalidDataException("Could not decode a BLTE chunk.");
+                offset += chunk.Encoded;
+                if (chunk.Decoded > 0) return output.AsMemory(0, chunk.Decoded);
+            }
+            return default;
+        }
     }
 
     public static SafeFileHandle Open(string path) => File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);

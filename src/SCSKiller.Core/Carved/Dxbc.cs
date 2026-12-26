@@ -47,6 +47,51 @@ public static class Dxbc
         }
     }
 
+    /// <summary>Finds containers in decoded streams, including containers split across source blocks.</summary>
+    internal static IEnumerable<byte[]> Containers(Stream source, CancellationToken ct)
+    {
+        var buffer = new byte[256 << 10];
+        int available = 0;
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            available += source.ReadAtLeast(buffer.AsSpan(available), buffer.Length - available, throwOnEndOfStream: false);
+            bool ended = available < buffer.Length;
+            int consumed = 0, capacity = buffer.Length;
+            while (consumed <= available - 4)
+            {
+                int next = buffer.AsSpan(consumed, available - consumed).IndexOf("DXBC"u8);
+                if (next < 0)
+                {
+                    consumed = available - 3; // a FourCC can start in the last three bytes
+                    break;
+                }
+                int start = consumed + next, remaining = available - start;
+                if (remaining < 32 && !ended)
+                {
+                    consumed = start;
+                    break;
+                }
+                int size = HeaderSize(buffer.AsSpan(start, remaining));
+                if (size > remaining && !ended)
+                {
+                    consumed = start;
+                    capacity = Math.Max(capacity, size);
+                    break;
+                }
+                consumed = start + 1;
+                if (size == 0 || size > remaining || !Valid(buffer.AsSpan(start, size))) continue;
+                ct.ThrowIfCancellationRequested();
+                yield return buffer.AsSpan(start, size).ToArray();
+                consumed = start + size;
+            }
+            if (ended) yield break;
+            available -= consumed;
+            buffer.AsSpan(consumed, available).CopyTo(buffer);
+            if (capacity > buffer.Length) Array.Resize(ref buffer, capacity);
+        }
+    }
+
     /// <summary>Data of the first chunk named <paramref name="fourcc"/> (valid containers only), empty if none.</summary>
     public static ReadOnlySpan<byte> Part(ReadOnlySpan<byte> c, ReadOnlySpan<byte> fourcc)
     {
