@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\SCSKiller.Core\SCSKiller.Core.csproj" />
+    <PackageReference Include="Tomlyn" Version="2.11.6" />
   </ItemGroup>
 
   <PropertyGroup>

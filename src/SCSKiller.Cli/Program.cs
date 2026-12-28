@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text.Json;
 using CUE4Parse.Compression;
+using SCSKiller.Cli;
 using SCSKiller.Core;
 using SCSKiller.Core.App;
 using SCSKiller.Core.FromSoft;
@@ -45,9 +46,11 @@ const string Usage = """
       shared <game> on|off|follow                 use the shared shader hashes for the game: off, nothing is downloaded for it and its plans leave them out, follow = Settings
       key <game> <hex>                            give a game's AES key or game key (verified, stored locally only)
       index <game> --out <dir>                    debug: dump the engine reader's shader index
-      index or compile steam:2622380 --shader-mod <folder|profile.me3>
-                                                  Nightreign: prefer this package's shader files over the game's.
-                                                  Separate SCSKiller plans, same driver cache. Index also needs --out.
+      index steam:2622380 --out <dir> --shader-mod <folder|profile.me3>
+      compile steam:2622380 --shader-mod <folder|profile.me3>
+                                                  Nightreign: replace matching bundles from one mod folder.
+                                                  ME3 v1: one [[packages]] entry with only a relative path.
+                                                  Separate SCSKiller plans, same driver cache.
       rehydrate <game> <hash-only.db> --out <db> [--expect <content hash>]
                                                   add the shader bytes a hash-only recording references, from the install
       reference export <game> [--out <file>]      the game build's shader list for the community server's `admin reference import`:
@@ -94,7 +97,7 @@ try
     {
         if (args is not [CliCommands.Compile or CliCommands.Index, NightreignOverlay.GameId, ..] || args.Count(a => a == "--shader-mod") != 1)
             throw new ArgumentException("--shader-mod takes one package for index or compile steam:2622380.");
-        overlay = NightreignOverlay.Open(mod);
+        overlay = NightreignProfile.Open(mod);
     }
     code = args[0] switch
     {

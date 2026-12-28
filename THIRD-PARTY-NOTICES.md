@@ -40,6 +40,7 @@ SCSKiller's own licence: GPL-3.0-or-later (LICENSE), with an additional permissi
 | VGAudio | 2.2.1 | MIT | Copyright © 2016 Alex Barney | https://github.com/Thealexbarney/VGAudio | [L23](#l23) |
 | Zlib-ng.NET | 1.2.0 | MIT | Copyright (c) 2025 NotOfficer | https://github.com/NotOfficer/Zlib-ng.NET | [L10](#l10) |
 | ZstdSharp.Port | 0.8.8 | MIT | Copyright (c) 2021 Oleg Stepanischev | https://github.com/oleg-st/ZstdSharp | [L24](#l24) |
+| Tomlyn (CLI) | 2.11.6 | BSD-2-Clause | Copyright (c) 2019-2026, Alexandre Mutel | https://github.com/xoofx/Tomlyn | [L44](#l44) |
 | ValvePak | 6.0.0.182 | MIT | Copyright (c) 2008 Rick (rick 'at' gibbed 'dot' us), Copyright (c) 2016 ValvePak Contributors | https://github.com/ValveResourceFormat/ValvePak | [L30](#l30) |
 | zlib-ng (zlib-ng2.dll, libz-ng.so) | 2.3.2 | Zlib | (C) 1995-2024 Jean-loup Gailly and Mark Adler | https://github.com/zlib-ng/zlib-ng | [L25](#l25) |
 | Oodle Data (oodle-data-shared.dll, liboodle-data-shared.so) | 2.9.x (OodleUE build 2026-06-04-1357) | LicenseRef-Oodle-Proprietary | Epic Games Tools LLC (RAD Game Tools) | https://www.radgametools.com/oodle.htm | - |
@@ -2011,6 +2012,36 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### L44
+
+Used by: Tomlyn
+
+```text
+Copyright (c) 2019-2026, Alexandre Mutel
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification
+, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ## Trademarks
