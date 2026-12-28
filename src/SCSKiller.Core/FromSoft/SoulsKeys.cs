@@ -13,7 +13,7 @@ namespace SCSKiller.Core.FromSoft;
 /// shared: "exe &lt;SHA-256&gt; &lt;size:write time&gt;" (the exe last scanned: once per exe build), then one
 /// "&lt;archive&gt; &lt;key&gt;" line per archive (PKCS#1 DER, base64: a PEM body). A user gives the keys of a game whose exe
 /// doesn't carry them (<see cref="Add"/>), one per archive; failing that, a title that names a <see cref="Uxm"/> section
-/// (Dark Souls III, Elden Ring) downloads them from there, to this file only. Every key is checked before it's used or kept.</summary>
+/// (Dark Souls III, Sekiro, Elden Ring) downloads them from there, to this file only. Every key is checked before it's used or kept.</summary>
 /// <param name="download">fetches a URL's bytes (null on failure): <see cref="Download.Get"/>, a fake in tests</param>
 /// <param name="pinned">the download's expected SHA-256 (tests pass their fake's)</param>
 public sealed class SoulsKeys(string dataDir, Func<string, byte[]?>? download = null, string pinned = SoulsKeys.UxmSha256)

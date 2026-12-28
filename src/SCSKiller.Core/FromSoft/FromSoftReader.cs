@@ -10,9 +10,9 @@ using SCSKiller.Core.Unreal;
 
 namespace SCSKiller.Core.FromSoft;
 
-/// <summary>FromSoftware's engine (Dark Souls III, Elden Ring, Elden Ring Nightreign; Dark Souls: Remastered's loose files).
+/// <summary>FromSoftware's engine (Dark Souls III, Sekiro, Elden Ring, Elden Ring Nightreign; Dark Souls: Remastered's loose files).
 /// Shaders live in <c>shader/*.shaderbnd.dcx</c> (and <c>*.shaderbdlebnd.dcx</c> bundles): DCX-compressed BND4 binders
-/// whose files hold the DXBC/DXIL containers. In DS3 and Elden Ring they sit inside the BHD5/BDT archives (headers decrypted
+/// whose files hold the DXBC/DXIL containers. Except in Remastered they sit inside the BHD5/BDT archives (headers decrypted
 /// with the game's public RSA keys, read from its exe at run time or given by the user: <see cref="SoulsKeys"/>), found by the hash of their
 /// well-known names. Read-only and in memory: nothing is unpacked to disk, the game's own code (and its Oodle DLL) is never
 /// loaded or run. The game creates its root signatures from the 1.1 ones its shaders carry (RTS0), serialized again at
@@ -33,11 +33,12 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
     /// <param name="Uxm">its section in <see cref="SoulsKeys.Uxm"/>, downloaded when neither the exe nor the user gave a key</param>
     public sealed record Title(string Exe, string Name, string Api, bool Hash64, string[] Archives, string? Uxm = null);
 
-    /// <summary>The installs this reader knows. Sound archives (sd\) are left out: no shaders. APIs: DS3 and DSR are
+    /// <summary>The installs this reader knows. Sound archives (sd\) are left out: no shaders. APIs: DS3, Sekiro and DSR are
     /// DirectX 11 only, Elden Ring and Nightreign DirectX 12 only.</summary>
     public static readonly Title[] Titles =
     [
         new("DarkSoulsIII.exe", "Dark Souls III", "D3D11", false, ["Data1", "Data2", "Data3", "Data4", "Data5", "DLC1", "DLC2"], "DarkSouls3Keys"),
+        new("sekiro.exe", "Sekiro: Shadows Die Twice", "D3D11", false, ["Data1", "Data2", "Data3", "Data4", "Data5"], "SekiroKeys"),
         new("DarkSoulsRemastered.exe", "Dark Souls: Remastered", "D3D11", false, []),
         new("eldenring.exe", "Elden Ring", "D3D12", true, ["Data0", "Data1", "Data2", "Data3", "DLC"], "EldenRingKeys"),
         new("nightreign.exe", "Elden Ring Nightreign", "D3D12", true, ["Data0", "Data1", "Data2", "Data3"]),
