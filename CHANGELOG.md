@@ -4,6 +4,10 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Windows: SCSKiller could briefly show a game as running when another copy of SCSKiller finished compiling its shaders.
+
 ## [1.4.11] - 2026-12-22
 
 **Fixed**

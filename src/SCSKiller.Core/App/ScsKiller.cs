@@ -9524,7 +9524,7 @@ public sealed partial class ScsKiller : IScsKiller
     bool OnlyElsewhere(string name, string?[] roots) =>
         Processes(true) is var all
         && all.Where(p => Path.GetFileNameWithoutExtension(p.Exe).Equals(name, StringComparison.OrdinalIgnoreCase)).ToList() is { Count: > 0 } named
-        && named.All(p => Outside(p.Pid, roots) && !OurCopy(p, all));
+        && named.All(p => Outside(p.Pid, roots) && !OurCopy(p, all, out _));
 
     /// <summary>The process's image is known to be outside every root, also as each root resolves through junctions and
     /// symlinks (the image path is the resolved one). A path or root it can't tell: not outside.</summary>
@@ -9604,8 +9604,9 @@ public sealed partial class ScsKiller : IScsKiller
     ///   SCSKiller's <see cref="WarmJob"/> (<see cref="OwnWarm"/>: that process is opened, never the game-named one);
     /// - on Linux, a Wine process that carries this SCSKiller's job token and is a member of its job in this data folder
     ///   (WarmJob.In), read from /proc.</summary>
-    bool OurCopy((int Pid, int Parent, string Exe) p, List<(int Pid, int Parent, string Exe)> all)
+    bool OurCopy((int Pid, int Parent, string Exe) p, List<(int Pid, int Parent, string Exe)> all, out bool mayBeStaged)
     {
+        mayBeStaged = true;
         if (Hookshot.Ours(p.Pid)) return true;
         var token = false;
         CarriesOurToken(p.Pid, ref token);
@@ -9616,7 +9617,11 @@ public sealed partial class ScsKiller : IScsKiller
                 || w.Exe.Equals(p.Exe, GameFiles.Names) && all.Any(g => g.Pid == w.Parent && IsWarm(g) && OwnWarm(g.Pid))));
         var games = Path.Combine(Store.DataDir, "games");
         if (Staged(games, path) || GameFiles.FinalPath(games) is { } real && Staged(real, path)) return true;
-        if (StagedBy(path) is not { } pid) return false;
+        if (StagedBy(path) is not { } pid)
+        {
+            mayBeStaged = false;
+            return false;
+        }
         StagingWarm(p.Pid, all, ref pid);
         if (!all.Any(w => w.Pid == pid && IsWarm(w)) || ProcessPath(pid) is not { } warm) return false;
         string?[] roots = [.. Games.SelectMany(s => new[] { s.Game.InstallDir, Path.GetDirectoryName(s.Game.ExePath) })];
@@ -9672,14 +9677,14 @@ public sealed partial class ScsKiller : IScsKiller
     /// read can't be told ours any more (on Linux its path and token go first), and isn't the game either.</summary>
     bool NotOurs((int Pid, int Parent, string Exe) p, List<(int Pid, int Parent, string Exe)> all)
     {
-        if (OurCopy(p, all)) return false;
+        if (OurCopy(p, all, out var mayBeStaged)) return false;
         var exited = false;
-        ExitedNow(p.Pid, ref exited);
+        ExitedNow(p.Pid, mayBeStaged, ref exited);
         return !exited;
     }
 
-    /// <summary>The process has exited or is exiting as a whole. Linux only: elsewhere a listed process counts as running.</summary>
-    partial void ExitedNow(int pid, ref bool exited);
+    /// <summary>The process has exited or is exiting as a whole. Windows rechecks only an unreadable or staged path.</summary>
+    partial void ExitedNow(int pid, bool mayBeStaged, ref bool exited);
 
     /// <summary>The names (without extensions) of the exes in <paramref name="dirs"/>, which a running game's process may be
     /// named like (a game a launcher started under another exe name too). Null when a folder can't be listed.</summary>

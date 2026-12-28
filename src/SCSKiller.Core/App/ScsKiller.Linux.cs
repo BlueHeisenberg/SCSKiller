@@ -272,7 +272,7 @@ public sealed partial class ScsKiller
 
     partial void CarriesOurToken(int pid, ref bool ours) => ours = WarmJob.Current.In(Store.DataDir).Contains(pid);
 
-    partial void ExitedNow(int pid, ref bool exited) => exited = OperatingSystem.IsLinux() && !ProcessTree.Lives(pid);   // macOS has no /proc
+    partial void ExitedNow(int pid, bool mayBeStaged, ref bool exited) => exited = OperatingSystem.IsLinux() && !ProcessTree.Lives(pid);   // macOS has no /proc
 
     // a staged Wine process inherits its warm's Unix environment, so the job token (a run's own) pairs them
     partial void StagingWarm(int staged, List<(int Pid, int Parent, string Exe)> all, ref int pid)
