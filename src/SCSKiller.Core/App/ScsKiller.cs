@@ -156,7 +156,7 @@ public sealed partial class ScsKiller : IScsKiller
         _planner = planner;
         if (planner is Planner p) p.UsesShared = id => SharedHashesOn(id, free: true);
         _warmer = warmer;
-        Store = new AppStore(dataDir);
+        Store = new AppStore(dataDir) { ShaderMod = (reader as FromSoftReader ?? (reader as EngineReaders)?.Get<FromSoftReader>())?.Overlay };
         _earlier = new(Store);
         if (!_ledgerSet && SameDir(dataDir, AppStore.DefaultDir))
         {
@@ -196,7 +196,7 @@ public sealed partial class ScsKiller : IScsKiller
     }
 
 
-    public static partial ScsKiller CreateDefault(Func<Game, bool>? only = null);
+    public static partial ScsKiller CreateDefault(Func<Game, bool>? only = null, NightreignOverlay? overlay = null);
 
     /// <summary>The backend for <paramref name="choice"/>, else the adapter the user picked in the default data dir's settings
     /// (<see cref="Settings.Gpu"/>).</summary>
@@ -225,11 +225,11 @@ public sealed partial class ScsKiller : IScsKiller
 
     /// <summary>Unreal first, then the engines whose archives the carver can't see into (FromSoftware, Unity, RE Engine,
     /// REDengine 3, Dagor, Source 2, RAGE, Naughty Dog, Santa Monica, Nixxes, Tank, Decima, Luminous, ForzaTech, BlackSpace, StarEngine, Swarm, Snowdrop, Frostbite, CryEngine) or whose pipelines and root signatures it doesn't know (Northlight), then the generic raw DXBC/DXIL carver.</summary>
-    public static IEngineReader DefaultReaders(string? dataDir = null)
+    public static IEngineReader DefaultReaders(string? dataDir = null, NightreignOverlay? overlay = null)
     {
         dataDir ??= AppStore.DefaultDir;
         var carved = new CarvedReader();
-        return new EngineReaders([("Unreal", new UnrealReader(dataDir)), (FromSoftReader.Family, new FromSoftReader(dataDir)),
+        return new EngineReaders([("Unreal", new UnrealReader(dataDir)), (FromSoftReader.Family, new FromSoftReader(dataDir) { Overlay = overlay }),
             (UnityReader.Family, new UnityReader()), (ReEngine.ReEngineReader.Family, new ReEngine.ReEngineReader(dataDir)),
             (RedEngine.RedEngineReader.Family, new RedEngine.RedEngineReader()), (Dagor.DagorReader.Family, new Dagor.DagorReader()), (Northlight.NorthlightReader.Family, new Northlight.NorthlightReader()),
             (Source2.Source2Reader.Family, new Source2.Source2Reader()), (Rage.RageReader.Family, new Rage.RageReader()),
@@ -251,6 +251,34 @@ public sealed partial class ScsKiller : IScsKiller
 
     public IGpuVendorBackend Vendor { get; }
     public AppStore Store { get; }
+
+    /// <summary>The CLI doesn't download recordings. Give the mod its own copy of allowed downloads so a
+    /// mismatch or planning failure can't mark the stock game's data unusable.</summary>
+    public void PrepareNightreignDownloads()
+    {
+        if (Store.ShaderMod == null) return;
+        const string id = NightreignOverlay.GameId;
+        var stock = Store.StockGameDir(id);
+        var dir = Store.GameDir(id);
+        using var hold = CompileLock(id) ?? throw new InvalidOperationException("Nightreign is already compiling.");
+        using var source = new AppStore.PathGate(Path.Combine(stock, "recording.db"));
+        Directory.CreateDirectory(dir);
+        using var target = Recordings.Lock(RecordingPath(id));
+        Copy("community", SharedHashesOn(id) && Community.Downloaded(stock) is { } d && (!d.Full || FullEntries) ? d : null, Community.Downloaded(dir));
+        Copy("official", Community.DownloadedOfficial(stock) is { } o && OfficialAllowed(id, o.Visibility) ? o : null, Community.DownloadedOfficial(dir));
+
+        void Copy(string name, CommunityDownload? download, CommunityDownload? prior)
+        {
+            if (download != null && prior != null && download.Object == prior.Object && download.Full == prior.Full
+                && download.Visibility == prior.Visibility) return;
+            var meta = Path.Combine(dir, name + ".json");
+            var db = Path.Combine(dir, name + ".db");
+            File.Delete(meta);
+            if (download == null) { File.Delete(db); return; }
+            File.Copy(Path.Combine(stock, name + ".db"), db, overwrite: true);
+            Community.Write(meta, download with { MatchesNothingIn = null, PlanFailedIn = 0 });
+        }
+    }
 
     /// <summary>DXGI's adapters now (<see cref="GpuBackends.Adapters"/>); null = the GPU isn't re-detected.</summary>
     public Func<IReadOnlyList<DxgiAdapter>>? Adapters { get; set; }
@@ -5673,9 +5701,9 @@ public sealed partial class ScsKiller : IScsKiller
     /// <summary>The game's own "Use shared shader hashes", read again whenever its record changed; null = Settings.UseCommunityDb.</summary>
     bool? SharedChoice(string gameId)
     {
-        var at = File.GetLastWriteTimeUtc(Path.Combine(Store.GameDir(gameId), "state.json"));
+        var at = File.GetLastWriteTimeUtc(Path.Combine(Store.StockGameDir(gameId), "state.json"));
         if (_sharedChoice.TryGetValue(gameId, out var known) && known.At == at) return known.Choice;
-        var choice = SharedChoice(Store.LoadGame(gameId));
+        var choice = SharedChoice((Store.ShaderMod == null ? Store : new AppStore(Store.DataDir)).LoadGame(gameId));
         _sharedChoice[gameId] = (at, choice);
         return choice;
     }
@@ -11830,8 +11858,9 @@ public sealed partial class ScsKiller : IScsKiller
     /// A handle, not <see cref="AppStore.PathGate"/>: it is released on another thread after the item's awaits.</summary>
     FileStream? CompileLock(string id)
     {
-        Directory.CreateDirectory(Store.GameDir(id));
-        try { return new FileStream(Path.Combine(Store.GameDir(id), "compile.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        var dir = Store.StockGameDir(id); // same executable, even when a shader mod has its own plan
+        Directory.CreateDirectory(dir);
+        try { return new FileStream(Path.Combine(dir, "compile.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException e) when (IoErrors.HeldElsewhere(e)) { return null; }
     }
 

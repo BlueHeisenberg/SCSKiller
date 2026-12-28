@@ -25,6 +25,9 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
     public const string Family = "FromSoftware";
 
     readonly SoulsKeys keys = new(dataDir, download, pinned);
+    public NightreignOverlay? Overlay { get; init; }
+    NightreignOverlay? Mod(Game game) => game.Id == NightreignOverlay.GameId
+        && TitleOf(game)?.Exe == "nightreign.exe" ? Overlay : null;
 
     /// <param name="Exe">the process that creates the device (the Steam exe, not start_protected_game.exe)</param>
     /// <param name="Hash64">64-bit archive name hashes (Elden Ring and later)</param>
@@ -84,7 +87,7 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
         // Planner.Check runs on this, before any index: a sample (the smallest shader file) says DXBC or DXIL, and whether
         // the shaders carry their root signatures
         int programs = 0, dxil = 0, rts0 = 0;
-        foreach (var (name, bytes) in ShaderFilesOf(dir, title, archives, sample: true, null, CancellationToken.None))
+        foreach (var (name, bytes) in ShaderFilesOf(dir, title, archives, Mod(game)?.Files(), sample: true, null, CancellationToken.None))
         {
             Visit(name, bytes, (_, c) =>
             {
@@ -106,7 +109,7 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
     /// <summary>The archives present with no key stored: a key added later makes a warm stale, so the next compile indexes
     /// that archive too.</summary>
     public string IndexStamp(Game game) => TitleOf(game) is { Archives.Length: > 0 } title && Path.GetDirectoryName(game.ExePath) is { } dir
-        ? string.Join(',', keys.Unstored(game, SourceFiles(dir, title).Select(f => Path.GetFileNameWithoutExtension(f.Rel)))) : "";
+        ? string.Join(',', keys.Unstored(game, SourceFiles(dir, title).Select(f => Path.GetFileNameWithoutExtension(f.Rel)))) + Mod(game)?.Stamp() : "";
 
     /// <summary>A BHD5 header is RSA-encrypted when it doesn't start with the magic in the clear.</summary>
     static bool IsEncryptedBhd(string path)
@@ -131,6 +134,7 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
 
     /// <summary>The root signatures the game creates (SHA-1 -> blob), per game id, from the last Index.</summary>
     readonly ConcurrentDictionary<string, IReadOnlyDictionary<string, byte[]>> created = new();
+    string? indexedMod;
 
     public ShaderIndex Index(Game game, EngineInfo engine, IProgress<string>? log, CancellationToken ct)
     {
@@ -146,9 +150,20 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
         var platformOf = new Dictionary<string, string>();
         int bad = 0, files = 0;
         // ponytail: each shader file is decompressed whole (the ~30k-shader bundle: ~1 GB transient); stream the BND4 if memory bites
-        foreach (var (name, bytes) in ShaderFilesOf(dir, title, archives, sample: false, null, ct))
+        var mod = Mod(game);
+        var stamp = mod?.Stamp();
+        var overrides = mod?.Files();
+        using var content = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+        content.AppendData(Encoding.UTF8.GetBytes($"{Family} {IndexVersion}\n"));
+        foreach (var (name, bytes) in ShaderFilesOf(dir, title, archives, overrides, sample: false, null, ct))
         {
+            if (overrides?.ContainsKey(name) == true)
+            {
+                content.AppendData(Encoding.UTF8.GetBytes($"mod:{name}\n"));
+                content.AppendData(SHA256.HashData(bytes));
+            }
             files++;
+            bool parsed = false;
             Visit(name, bytes, (at, c) =>
             {
                 var sha = Convert.ToHexStringLower(SHA1.HashData(c));
@@ -172,13 +187,17 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
                     catch (Exception e) when (e is ArgumentException or IndexOutOfRangeException) { bad++; return; } // valid container, odd program
                 }
                 if (!shaders.ContainsKey(sha)) return;
+                parsed = true;
                 var pool = Pool(at);
                 if (shaders[sha].Stage == Stage.Library && pool.EndsWith(SoulsRayTracing.Bundle, StringComparison.OrdinalIgnoreCase))
                     pool += $"|p{RtCollections.OwnPayload(c)}"; // a material's closest hit and any hit pair per ray payload: one map each
                 if (!pools.TryGetValue(pool, out var list)) pools[pool] = list = [];
                 list.Add(sha);
             }, ct);
+            if (overrides?.ContainsKey(name) == true && !parsed)
+                throw new InvalidDataException($"No shaders read from mod bundle {name}.");
         }
+        if (mod != null && mod.Stamp() != stamp) throw new IOException("Mod bundles changed during indexing. Try again.");
         foreach (var (sha, part) in partOf)
             if (rootSigs[part] is { } rs) shaders[sha] = shaders[sha] with { RootSignature = rs.Sha };
 
@@ -186,9 +205,8 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
             .Select(g => new ShaderMap(CarvedReader.Sha1Hex($"{p.Key}|{g.Key}"), p.Key, g.Key, g.ToList()))).ToList();
         created[game.Id] = rootSigs.Values.OfType<(string Sha, byte[] Blob)>().DistinctBy(r => r.Sha).ToDictionary(r => r.Sha, r => r.Blob); // two 1.1 forms can become one 1.0 blob
         located[game.Id] = fileOf;
+        if (mod != null) indexedMod = stamp;
 
-        using var content = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
-        content.AppendData(Encoding.UTF8.GetBytes($"{Family} {IndexVersion}\n"));
         foreach (var (rel, f) in title.Archives.Length == 0 ? SourceFiles(dir, title) : archives.Select(a => (a.Rel, a.Bhd))) // a key found later changes it
             content.AppendData(Encoding.UTF8.GetBytes(ContentStamps.Of(GameFiles.Rel(dir, f.FullName, f.FullName, rel), f.FullName)));
         var platforms = shaders.Keys.Select(s => platformOf[s]).Distinct()
@@ -203,6 +221,9 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
     public void ReadShaders(Game game, EngineInfo engine, IReadOnlySet<string> sha1s, Action<string, byte[]> sink, CancellationToken ct)
     {
         var title = TitleOf(game) ?? throw new NotSupportedException($"{game.ExePath}: not a FromSoftware title this reader knows");
+        var mod = Mod(game);
+        if (mod != null && indexedMod != null && mod.Stamp() != indexedMod)
+            throw new IOException("Mod bundles changed after indexing. Try again.");
         if (!located.TryGetValue(game.Id, out var fileOf))
         {
             Index(game, engine, null, ct);
@@ -214,12 +235,13 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
             if (created[game.Id].TryGetValue(h, out var rs) && sent.Add(h)) sink(h, rs);
         var dir = Path.GetDirectoryName(game.ExePath)!;
         var archives = Archives(game, dir, title, null, out var why, fetch: false) ?? throw new InvalidDataException(why);
-        foreach (var (name, bytes) in ShaderFilesOf(dir, title, archives, sample: false, want, ct))
+        foreach (var (name, bytes) in ShaderFilesOf(dir, title, archives, mod?.Files(), sample: false, want, ct))
             Visit(name, bytes, (_, c) =>
             {
                 var sha = Convert.ToHexStringLower(SHA1.HashData(c));
                 if (sha1s.Contains(sha) && sent.Add(sha)) sink(sha, c);
             }, ct);
+        if (mod != null && mod.Stamp() != indexedMod) throw new IOException("Mod bundles changed during readback. Try again.");
     }
 
     /// <summary>The pool a container pairs in: the binder holding its file (a material's .shaderbdle inside a bundle, or a
@@ -263,7 +285,8 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
 
     /// <summary>The title's shader files (name, raw bytes). <paramref name="sample"/>: smallest archive and file first (the
     /// caller stops when it has enough). <paramref name="only"/>: just these names.</summary>
-    static IEnumerable<(string Name, byte[] Bytes)> ShaderFilesOf(string dir, Title title, IEnumerable<(FileInfo Bhd, string Rel, string Key)> archives, bool sample,
+    static IEnumerable<(string Name, byte[] Bytes)> ShaderFilesOf(string dir, Title title, IEnumerable<(FileInfo Bhd, string Rel, string Key)> archives,
+        Dictionary<string, FileInfo>? overrides, bool sample,
         IReadOnlySet<string>? only, CancellationToken ct)
     {
         if (title.Archives.Length == 0)
@@ -276,10 +299,12 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
             }
             yield break;
         }
-        var byHash = ShaderFiles.Where(n => only?.Contains(n) != false).ToDictionary(n => Souls.NameHash(n, title.Hash64), n => n);
+        // A loose bundle shadows the whole virtual path, even when it contains fewer shaders than the archive.
+        var byHash = ShaderFiles.Where(n => only?.Contains(n) != false && overrides?.ContainsKey(n) != true)
+            .ToDictionary(n => Souls.NameHash(n, title.Hash64), n => n);
         foreach (var (bhd, _, key) in sample ? archives.OrderBy(a => a.Bhd.Length) : archives)
         {
-            if (byHash.Count == 0) yield break;
+            if (byHash.Count == 0) break;
             var entries = Souls.ParseBhd(Souls.DecryptBhd(File.ReadAllBytes(bhd.FullName), key), title.Hash64).Where(e => byHash.ContainsKey(e.Hash)).ToList();
             using var bdt = File.OpenHandle(GameFiles.ChangeExtension(bhd.FullName, ".bdt"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             foreach (var e in sample ? entries.OrderBy(e => e.Size) : entries.OrderBy(e => e.Offset))
@@ -289,6 +314,15 @@ public sealed class FromSoftReader(string dataDir, Func<string, byte[]?>? downlo
                 byHash.Remove(e.Hash); // a name lives in one archive: don't decrypt the rest once all are found
                 yield return (name, Souls.Read(bdt, e));
             }
+        }
+        if (overrides == null) yield break;
+        foreach (var (name, file) in overrides.OrderBy(p => p.Value.Length).ThenBy(p => p.Key, StringComparer.Ordinal))
+        {
+            if (only?.Contains(name) == false) continue;
+            ct.ThrowIfCancellationRequested();
+            var bytes = File.ReadAllBytes(file.FullName);
+            if (!Souls.IsDcx(bytes)) throw new InvalidDataException($"Not a DCX mod bundle: {name}");
+            yield return (name, bytes);
         }
     }
 

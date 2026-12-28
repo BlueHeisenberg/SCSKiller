@@ -119,6 +119,22 @@ If a game needs a recording, turn on **Record**, play it for a few minutes, then
   <img src=".github/assets/queue.webp" alt="The compile queue: one game compiling with pipelines per second, games waiting, one finished.">
 </p>
 
+### Nightreign shader mods (Steam, command line)
+
+With the game closed, point `--shader-mod` at the mod folder that contains `shader/` or at a Nightreign ME3 v1 profile.
+
+```text
+scskiller index steam:2622380 --shader-mod "Daybreak/mod" --out "daybreak-index"
+scskiller compile steam:2622380 --shader-mod "Daybreak/profile.me3"
+```
+
+A profile must have exactly one `[[packages]]` entry containing only a `path` relative to the profile and inside its folder.
+SCSKiller ignores native extensions and doesn't combine packages. For a more complex profile, select one mod folder directly.
+Each recognized mod bundle replaces the entire game bundle at the same path. Other bundles still come from the game.
+
+Omit `--shader-mod` to use the stock game. Each mod folder has a separate index and compile plan, but the game uses the
+same GPU driver cache. DirectX 12 may still need recorded pipeline data, including shared data already downloaded by the app.
+
 ## FAQ
 
 **Can I get banned?** SCSKiller only reads the files of games with anti-cheat and adds its recorder to them only in a

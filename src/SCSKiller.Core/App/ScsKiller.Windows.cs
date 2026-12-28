@@ -8,13 +8,13 @@ namespace SCSKiller.Core.App;
 
 public sealed partial class ScsKiller
 {
-    public static partial ScsKiller CreateDefault(Func<Game, bool>? only)
+    public static partial ScsKiller CreateDefault(Func<Game, bool>? only, FromSoft.NightreignOverlay? overlay)
     {
         var vendor = DetectGpu();
         var steam = SteamSource.Root();
         var k = new ScsKiller([new SteamSource(), new EpicSource(), new XboxSource(), new GogSource(), new UbisoftSource(), new BattleNetSource(), new PurpleSource(), new HoYoPlaySource(), new GryphlineSource(), new WeGameSource(), new EaSource(), new GaijinSource(), new RiotSource(),
                 new ManualSource(new AppStore(AppStore.DefaultDir))],
-            vendor, DefaultReaders(), new Planner(Path.Combine(AppStore.DefaultDir, "packs"), SharedPackDir(AppStore.DefaultDir, vendor.Vendor)), new Warmer(vendor),
+            vendor, DefaultReaders(overlay: overlay), new Planner(Path.Combine(AppStore.DefaultDir, "packs"), SharedPackDir(AppStore.DefaultDir, vendor.Vendor)), new Warmer(vendor),
             AppStore.DefaultDir, NativeTools.Find("d3d12.dll"), only) { Adapters = GpuBackends.Adapters, AgsDll = NativeTools.Find("scskiller_ags.dll"), SteamRoot = steam };
         k.RedetectGpu();   // DriverId from DXGI before anything compares it
         return k;

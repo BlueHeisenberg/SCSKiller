@@ -4,6 +4,11 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Added**
+
+- The CLI's `index` and `compile` commands for Elden Ring Nightreign accept `--shader-mod` with a mod folder
+  or a single-package ME3 profile. Modded plans are kept separately. DirectX 12 may still need recorded pipeline data.
+
 ## [1.4.11] - 2026-12-22
 
 **Fixed**
