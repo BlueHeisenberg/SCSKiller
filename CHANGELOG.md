@@ -4,6 +4,10 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Added**
+
+- Windows: SCSKiller can read the DirectX 11 shaders in Sekiro: Shadows Die Twice.
+
 ## [1.4.11] - 2026-12-22
 
 **Fixed**
