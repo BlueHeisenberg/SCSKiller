@@ -82,6 +82,13 @@ try
     Reject<ArgumentException>(() => NightreignProfile.Open(profile));
     File.WriteAllText(profile, text.Replace("sample mod", "../elsewhere"));
     Reject<ArgumentException>(() => NightreignProfile.Open(profile));
+    foreach (var rooted in new[] { @"/mod", @"\mod", @"D:\mod", @"\\host\share\mod" })
+    {
+        File.WriteAllText(profile, text.Replace("sample mod", rooted));
+        Reject<ArgumentException>(() => NightreignProfile.Open(profile));
+    }
+    File.WriteAllText(profile, "[[packages");
+    Reject<ArgumentException>(() => NightreignProfile.Open(profile));
     // Replace a two-shader stock bundle with a strict subset. An unrelated stock bundle stays visible.
     var kept = Bundle(bundle, 4);
     var removed = Bundle(dlc, 5);

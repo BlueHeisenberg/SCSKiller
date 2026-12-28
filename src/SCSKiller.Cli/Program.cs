@@ -95,8 +95,10 @@ try
 {
     if (Opt("--shader-mod") is { } mod)
     {
-        if (args is not [CliCommands.Compile or CliCommands.Index, NightreignOverlay.GameId, ..] || args.Count(a => a == "--shader-mod") != 1)
+        if (args is not [CliCommands.Compile or CliCommands.Index, _, ..] || args.Count(a => a == "--shader-mod") != 1
+            || !args[1].Replace('_', ':').Equals(NightreignOverlay.GameId, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("--shader-mod takes one package for index or compile steam:2622380.");
+        args[1] = NightreignOverlay.GameId;
         overlay = NightreignProfile.Open(mod);
     }
     code = args[0] switch
