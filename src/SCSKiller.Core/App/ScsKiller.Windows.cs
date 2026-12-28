@@ -20,6 +20,18 @@ public sealed partial class ScsKiller
         return k;
     }
 
+    // Another warm can exit and remove its staged exe during OurCopy. Check the list again without opening the process.
+    partial void ExitedNow(int pid, bool mayBeStaged, ref bool exited)
+    {
+        if (!mayBeStaged) return;
+        try
+        {
+            var now = Processes(true);
+            exited = now.Count > 0 && !now.Any(p => p.Pid == pid);
+        }
+        catch (System.ComponentModel.Win32Exception) { }   // can't confirm exit: still count it
+    }
+
     private static partial string LedgerText(string ledgerDir) => Path.GetFullPath(ledgerDir);
 
     internal static partial void WriteKey(string temp, string text) => File.WriteAllText(temp, text);
