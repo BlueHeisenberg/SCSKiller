@@ -14,7 +14,7 @@ public sealed partial class ScsKiller
     /// listed only), and Heroic's, Lutris's and Faugus's Windows games, warmed in their launcher's prefix, and the games added by hand in a Proton prefix: no
     /// recorder for a sandboxed Steam's games (<see cref="SteamSandboxSkip"/>), and no compile for the Flatpak Steam's where
     /// none of them can be (<see cref="SteamSandboxCompile"/>).</summary>
-    public static partial ScsKiller CreateDefault(Func<Game, bool>? only)
+    public static partial ScsKiller CreateDefault(Func<Game, bool>? only, FromSoft.NightreignOverlay? overlay)
     {
         var vendor = DetectGpu();
         var steam = SteamSource.Root();
@@ -26,7 +26,7 @@ public sealed partial class ScsKiller
                 : vulkan ? FlatpakVulkanManualLine(grant, a.App, a.Launcher) : FlatpakManualLine(grant, a.App, a.Launcher) : null;
         // macOS: no game until its stores and a compile there exist
         var k = new ScsKiller(OperatingSystem.IsMacOS() ? [] : [new SteamSource(steam), new SteamShortcutSource(steam), .. HeroicSource.Runners.Select(r => new HeroicSource(r, steamRoot: steam)), new LutrisSource(steamRoot: steam), new FaugusSource(steamRoot: steam), new ManualSource(new AppStore(AppStore.DefaultDir))],
-            vendor, DefaultReaders(), new Planner(Path.Combine(AppStore.DefaultDir, "packs"), SharedPackDir(AppStore.DefaultDir, vendor.Vendor)), new Warmer(vendor) { SteamRoot = steam },
+            vendor, DefaultReaders(overlay: overlay), new Planner(Path.Combine(AppStore.DefaultDir, "packs"), SharedPackDir(AppStore.DefaultDir, vendor.Vendor)), new Warmer(vendor) { SteamRoot = steam },
             AppStore.DefaultDir, NativeTools.Find("d3d12.dll"), only) { Adapters = GpuBackends.Adapters, AgsDll = NativeTools.Find("scskiller_ags.dll"), SteamRoot = steam };
         k.RedetectGpu();   // DriverId from Vulkan before anything compares it
         SessionIdle.Log = line => k.Log?.Report(line);

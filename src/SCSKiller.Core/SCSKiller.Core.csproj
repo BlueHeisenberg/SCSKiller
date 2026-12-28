@@ -29,6 +29,7 @@
     <!-- Ed25519 for the signed update feed (App/Updates.cs): the BCL has none; the same package the origin signs tokens with -->
     <PackageReference Include="NSec.Cryptography" Version="26.4.0" />
     <PackageReference Include="ValvePak" Version="6.0.0.182" />
+    <PackageReference Include="Tomlyn" Version="2.11.6" />
     <!-- installer and updater: per-user install, deltas, channels -->
     <PackageReference Include="Velopack" Version="1.2.158" />
   </ItemGroup>

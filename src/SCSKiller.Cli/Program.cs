@@ -5,6 +5,7 @@ using System.Text.Json;
 using CUE4Parse.Compression;
 using SCSKiller.Core;
 using SCSKiller.Core.App;
+using SCSKiller.Core.FromSoft;
 using SCSKiller.Core.Unreal;
 using SCSKiller.Core.Vendors;
 
@@ -44,6 +45,9 @@ const string Usage = """
       shared <game> on|off|follow                 use the shared shader hashes for the game: off, nothing is downloaded for it and its plans leave them out, follow = Settings
       key <game> <hex>                            give a game's AES key or game key (verified, stored locally only)
       index <game> --out <dir>                    debug: dump the engine reader's shader index
+      index or compile steam:2622380 --shader-mod <folder|profile.me3>
+                                                  Nightreign: prefer this package's shader files over the game's.
+                                                  Separate SCSKiller plans, same driver cache. Index also needs --out.
       rehydrate <game> <hash-only.db> --out <db> [--expect <content hash>]
                                                   add the shader bytes a hash-only recording references, from the install
       reference export <game> [--out <file>]      the game build's shader list for the community server's `admin reference import`:
@@ -83,8 +87,15 @@ if (args[0] != "fetch-codecs" && args is not ["record", "remove-all", ..] and no
     return 1;
 }
 int code;
+NightreignOverlay? overlay = null;
 try
 {
+    if (Opt("--shader-mod") is { } mod)
+    {
+        if (args is not [CliCommands.Compile or CliCommands.Index, NightreignOverlay.GameId, ..] || args.Count(a => a == "--shader-mod") != 1)
+            throw new ArgumentException("--shader-mod takes one package for index or compile steam:2622380.");
+        overlay = NightreignOverlay.Open(mod);
+    }
     code = args[0] switch
     {
         CliCommands.Scan => Stray(1, "scan [--rescan]") ?? await Scan(args.Contains("--rescan")),
@@ -145,16 +156,20 @@ static bool Confirm(string question)
 
 /// <param name="game">a game's id or name: only the games <see cref="Match"/> may pick are read</param>
 /// <param name="collection">and the other games of their collections: a compile's import splits the shared recording into each</param>
-static async Task<ScsKiller> Open(bool rescan = false, string? game = null, bool collection = false)
+async Task<ScsKiller> Open(bool rescan = false, string? game = null, bool collection = false)
 {
     bool Asked(string id, string name) => id.Equals(game, StringComparison.OrdinalIgnoreCase) || id.Equals(game!.Replace(':', '_'), StringComparison.OrdinalIgnoreCase) || name.Contains(game, StringComparison.OrdinalIgnoreCase);
     var k = ScsKiller.CreateDefault(game == null ? null : g => Asked(g.Id, g.Name)
-        || collection && SCSKiller.Core.Games.Collections.Member(g.Id) is { } m && m.All.Any(e => Asked(e.Id, e.Name)));
+        || collection && SCSKiller.Core.Games.Collections.Member(g.Id) is { } m && m.All.Any(e => Asked(e.Id, e.Name)), overlay);
     k.Log = new StderrLog();   // synchronous: a message logged just before exit still prints
     k.AwaitWelcome();
     var account = new Account(AppStore.DefaultDir);
     k.DbEntitled = () => account.SignedIn;   // entitlements are never read here: signed in counts as entitled
+    if (overlay != null && args[0] == CliCommands.Compile) k.PrepareNightreignDownloads();
     await (rescan ? k.RescanAsync(CancellationToken.None) : k.ScanAsync(CancellationToken.None));
+    if (overlay != null && !k.Games.Any(s => s.Game.Id == NightreignOverlay.GameId
+        && FromSoftReader.TitleOf(s.Game)?.Exe == "nightreign.exe" && s.Engine?.Family == FromSoftReader.Family))
+        throw new InvalidOperationException("The Nightreign shader mod needs the Steam game and FromSoftware reader.");
     return k;
 }
 
@@ -561,7 +576,7 @@ async Task<int> CachePage()
 async Task<int> Compile()
 {
     if (args.Length < 2) return Fail("compile <game|--all-ready> [--threads N] [--idle | --when-idle] [--careful | --fast] [--rt-only]");
-    Only("--all-ready", "--threads", "--idle", "--when-idle", "--careful", "--fast", "--rt-only");
+    Only("--all-ready", "--threads", "--idle", "--when-idle", "--careful", "--fast", "--rt-only", "--shader-mod");
     int? threads = Opt("--threads") is { } t ? int.TryParse(t, out var n) && n > 0 ? n : throw new ArgumentException("--threads takes a number of threads") : null;
     using var awake = KeepAwake.Start();   // before the first await: still on the main thread
     var k = await Open(game: args[1] == "--all-ready" ? null : args[1], collection: true);
@@ -794,11 +809,11 @@ async Task<int> Key()
     return 0;
 }
 
-static async Task<(ScsKiller K, GameState G, IEngineReader Reader, EngineInfo Engine, ShaderIndex Index)> OpenIndex(string query, IProgress<string>? log = null)
+async Task<(ScsKiller K, GameState G, IEngineReader Reader, EngineInfo Engine, ShaderIndex Index)> OpenIndex(string query, IProgress<string>? log = null)
 {
     var k = await Open(game: query);
     var g = Match(k.Games, query);
-    var reader = ScsKiller.DefaultReaders();
+    var reader = ScsKiller.DefaultReaders(overlay: overlay);
     var engine = g.Engine ?? reader.Detect(g.Game) ?? throw new InvalidOperationException($"{g.Game.Name}: engine not supported");
     using (SCSKiller.Core.Games.ContentStamps.Cached(k.Store.GameDir(g.Game.Id))) return (k, g, reader, engine, reader.Index(g.Game, engine, log, CancellationToken.None));
 }

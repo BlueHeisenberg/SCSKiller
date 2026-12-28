@@ -358,6 +358,9 @@ public sealed record Evaluation(string Key, EngineInfo? Engine, AntiCheat AntiCh
 /// <summary>%LOCALAPPDATA%\SCSKiller, or the portable build's data\: settings.json, scan.json, dismissed.json + games\&lt;id&gt;\state.json.</summary>
 public sealed class AppStore(string dataDir)
 {
+    internal FromSoft.NightreignOverlay? ShaderMod { get; init; }
+    string ProfileDir => ShaderMod == null ? DataDir : Path.Combine(DataDir, "shader-mods", ShaderMod.Id);
+
     /// <summary>%LOCALAPPDATA%\SCSKiller, or data\ beside the portable build's SCSKiller.exe; SCSKILLER_DATA_DIR (tests on
     /// a PC whose own data must stay untouched) moves either. SCSKiller's uninstall knows only the default folder, so with it
     /// moved a recorder goes into a game only with SCSKILLER_TEST_RECORDER=1 too (<see cref="ScsKiller"/>'s install), and the
@@ -650,8 +653,8 @@ public sealed class AppStore(string dataDir)
             Save(InisFile, all);
         }, wait);
 
-    public Dictionary<string, Evaluation> LoadScan() => Load<Dictionary<string, Evaluation>>(Path.Combine(DataDir, "scan.json")) ?? [];
-    public void SaveScan(Dictionary<string, Evaluation> scan) => Save(Path.Combine(DataDir, "scan.json"), scan);
+    public Dictionary<string, Evaluation> LoadScan() => Load<Dictionary<string, Evaluation>>(Path.Combine(ProfileDir, "scan.json")) ?? [];
+    public void SaveScan(Dictionary<string, Evaluation> scan) => Save(Path.Combine(ProfileDir, "scan.json"), scan);
 
     string FindingsPath => Path.Combine(DataDir, "anticheat-found.json");
 
@@ -761,8 +764,13 @@ public sealed class AppStore(string dataDir)
     /// name) may hold separators or "..": such an id gets '%' and its <see cref="Segment"/> instead, which a plain name
     /// never starts with, so the two kinds never meet and existing folders keep their names. <see cref="GameId"/> reverses it.</summary>
     public string GameDir(string gameId)
+        => GameDirUnder(gameId == FromSoft.NightreignOverlay.GameId ? ProfileDir : DataDir, gameId);
+
+    internal string StockGameDir(string gameId) => GameDirUnder(DataDir, gameId);
+
+    static string GameDirUnder(string root, string gameId)
     {
-        var games = Path.Combine(DataDir, "games");
+        var games = Path.Combine(root, "games");
         var plain = gameId.Replace(':', '_');
         var dir = Path.Combine(games, IsPlainName(plain) ? plain : EncodedPrefix + Segment(gameId));
         if (!string.Equals(Path.GetDirectoryName(Path.GetFullPath(dir)), Path.GetFullPath(games), StringComparison.OrdinalIgnoreCase))
