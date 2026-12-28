@@ -492,7 +492,10 @@ stages a warm covers.
 
 - **NVIDIA, Intel:** state doesn't matter, every stage is warmed. On Intel a state change costs under 1 ms.
 - **AMD:** a VS recompiles per read input element and topology class, so one with vertex inputs is warmed only from
-  recorded layouts (`'D'`, `Draws11`). GS and HS compile with their VS and aren't warmed. PS and CS are warmed behind a
+  recorded layouts (`'D'`, `Draws11`) except in Sekiro. For Sekiro, a VS without a recorded pair first tries layouts
+  inferred from its input signature, then compatible recorded layouts, up to four distinct AMD keys altogether.
+  Skinning layouts account for 8- and 16-bit bone indices and the separate tangent stream on morph meshes.
+  Predictions stay in the plan as `'3'` items. GS and HS compile with their VS and aren't warmed. PS and CS are warmed behind a
   generated VS.
 - **Packed games** (`Planner.Recorded11`, AMD and NVIDIA on Windows): files with no readable shader give no index, so the
   signed `shaders=1` has the recorder keep every shader the game creates, and `PlanBuilder` takes those blobs as the
