@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using SCSKiller.Core.Carved;
@@ -6825,9 +6826,14 @@ public sealed partial class ScsKiller : IScsKiller
                 {
                     if (lowIo) BackgroundBegin();
                     (ours, Thread.CurrentThread.Priority) = (true, ThreadPriority.BelowNormal);
-                    foreach (var t in tasks.GetConsumingEnumerable()) TryExecuteTask(t);
+                    while (true) RunNext();
                 }) { IsBackground = true, Name = "SCSKiller background index" }.Start();
         }
+
+        // A consuming enumerator keeps Current while it waits. Even a plain Take loop can keep the last task
+        // (and its shader index) on the worker's stack with tiered JIT. Drop the whole frame before waiting again.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        void RunNext() => TryExecuteTask(tasks.Take());
 
         public override int MaximumConcurrencyLevel => threads;
         protected override void QueueTask(Task task) => tasks.Add(task);
