@@ -7,6 +7,7 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 **Added**
 
 - Windows: SCSKiller can read the DirectX 11 shaders in Sekiro: Shadows Die Twice.
+- Windows on AMD: SCSKiller estimates vertex input layouts for Sekiro so it can warm vertex shaders before the first recording.
 
 ## [1.4.11] - 2026-12-22
 

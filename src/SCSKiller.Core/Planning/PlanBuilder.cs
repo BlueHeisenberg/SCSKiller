@@ -626,7 +626,8 @@ sealed class PlanBuilder
         // a VS without vertex input needs no layout: its '1' item draws it as the game does (a triangle list behind a PS)
         d3d11 = maps11.SelectMany(m => m).Where(s => s.Stage is not (Stage.Hull or Stage.Domain)
             && (stages11.Contains(s.Stage) || s.Stage == Stage.Vertex && s.Inputs.All(i => i.SysValue != 0))).Select(s => s.Sha1).Distinct().ToList();
-        if (!stages11.Contains(Stage.Vertex) && draws11.Count > 0)
+        bool sekiro = FromSoft.SekiroLayouts.Applies(game, engine, caps);
+        if (!stages11.Contains(Stage.Vertex) && (draws11.Count > 0 || sekiro))
         {
             ShaderInfo? Info(string h)
             {
@@ -634,9 +635,12 @@ sealed class PlanBuilder
                 try { return recBlobs.TryGetValue(h, out var b) ? Unreal.ShaderContainer.Parse(b, h, new ResourceCounts(0, 0, 0, 0)) : null; }
                 catch (Exception) { return null; }   // a malformed blob
             }
-            var r = Draws11.Plan(draws11, Info, maps11.SelectMany(m => m).Where(s => s.Stage == Stage.Vertex).Select(s => s.Sha1));
+            var vss = maps11.SelectMany(m => m).Where(s => s.Stage == Stage.Vertex).Select(s => s.Sha1);
+            var r = Draws11.Plan(draws11, Info, vss, sekiro ? FromSoft.SekiroLayouts.Guess : null);
             items11 = r.Items;
-            log?.Report($"D3D11 vertex stages: {r.Exact} from {draws11.Count} recorded draws, {r.Projected} more for {r.VssProjected} unrecorded vertex shaders from the recorded layouts");
+            log?.Report(sekiro
+                ? $"D3D11 vertex stages: {r.Exact} recorded, {r.Projected} guesses for {r.VssProjected} unrecorded vertex shaders"
+                : $"D3D11 vertex stages: {r.Exact} from {draws11.Count} recorded draws, {r.Projected} more for {r.VssProjected} unrecorded vertex shaders from the recorded layouts");
         }
         if (!stages11.Contains(Stage.Hull)) return;
         var paired = new HashSet<string>();

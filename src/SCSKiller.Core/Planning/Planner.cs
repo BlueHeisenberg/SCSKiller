@@ -102,7 +102,7 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
     /// <summary>Bump when the plan for the same game and inputs changes (new pipeline kinds, root-signature rules, D3D11):
     /// the app then rebuilds plans (warmed games' when idle, ScsKiller.CheckPlans) and offers a re-warm only where the new
     /// plan has records the warm didn't replay.</summary>
-    public const int Version = 1002;   // the 1.4.x line numbers from 1000: main has used 59 and 60
+    public const int Version = 1003;   // the 1.4.x line numbers from 1000: main has used 59 and 60
 
     /// <summary>The vendor's D3D11 driver cache persists across processes, is keyed on the exe file name and caches per
     /// shader, whatever the state or the other stages (measured on NVIDIA and Intel, proxy/probe11.cpp): a staged warm
@@ -221,6 +221,8 @@ public sealed class Planner(string? packDir = null, string? sharedPackDir = null
         // GraphicsApi: "D3D12[ (why)]", "D3D11[ (why)]", "Vulkan…", or "D3D11 or D3D12" when the game offers both (UnrealRhi)
         var api = engine.GraphicsApi;
         var dx11 = api.StartsWith("D3D11") && D3D11Cache(caps);
+        if (FromSoft.SekiroLayouts.Applies(game, engine, caps))
+            return new(Readiness.Ready, "compiles DirectX 11 shaders with estimated vertex input layouts where recordings are missing");
         // a vendor whose VS needs the game's layouts (AMD): they come from a D3D11 recording ('D' draws)
         var noVs = !D3D11CoversVs(caps) && !(dx11 && recording != null && HasDraws11(recording));
         var all11 = "compiles every DirectX 11 shader" + (noVs ? " but the vertex shaders" : "");

@@ -9,7 +9,7 @@ namespace SCSKiller.Core.Planning;
 /// recorded: AMD compiles them with the VS before them.</summary>
 public static class Draws11
 {
-    /// <summary>Recorded layouts tried per unrecorded VS, the most drawn first: each one is a whole VS compile.</summary>
+    /// <summary>Layouts tried per unrecorded VS. Each one is a whole VS compile.</summary>
     public const int MaxGuesses = 4;
     public const uint TriangleList = 4;
 
@@ -18,6 +18,10 @@ public static class Draws11
     /// <param name="info">a shader's signatures by its hash; null = not known (not in the index nor the recording)</param>
     /// <param name="vss">the game's D3D11 vertex shaders</param>
     public static Result Plan(IEnumerable<Draw11> recorded, Func<string, ShaderInfo?> info, IEnumerable<string> vss)
+        => Plan(recorded, info, vss, null);
+
+    internal static Result Plan(IEnumerable<Draw11> recorded, Func<string, ShaderInfo?> info, IEnumerable<string> vss,
+        Func<IReadOnlyList<SigElement>, IEnumerable<List<LayoutElem>>>? predict)
     {
         var items = new List<Draw11>();
         var keys = new HashSet<string>();
@@ -50,7 +54,11 @@ public static class Draws11
             var inputs = vs.Inputs.Where(i => i.SysValue == 0).ToList();
             if (inputs.Count == 0) continue;   // a '1' item already: no layout to guess
             var n = 0;
-            foreach (var l in ranked.Where(l => Fits(l, inputs)))
+            var layouts = ranked.Where(l => Fits(l, inputs));
+            // Exact recorded pairs have already been taken. Try the game's predictions before borrowing
+            // other shaders' layouts, under the same per-VS limit and AMD key.
+            if (predict != null) layouts = predict(inputs).Concat(layouts);
+            foreach (var l in layouts)
                 if (Add(new(h, Zero, Zero, Zero, TriangleList, true, ExactLayouts.ReadLayout(l, vs)), vs) && ++n == MaxGuesses) break;
             projected += n;
             vssProjected += n > 0 ? 1 : 0;
