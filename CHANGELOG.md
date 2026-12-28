@@ -4,6 +4,10 @@ All notable changes to the SCSKiller app and command line. Versions follow [Sema
 
 ## [Unreleased]
 
+**Fixed**
+
+- Windows, Linux: Idle worker threads no longer keep a finished compile's shader index in memory.
+
 ## [1.4.11] - 2026-12-22
 
 **Fixed**
